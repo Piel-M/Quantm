@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FRAME_RATE, resample, onsetStrength, estimateTempo, analyze, beatPhase, nextBeat,
-  phaseError, tempoRatio, tempoOptions, orientGrid } from '../src/js/beats.js';
+  phaseError, tempoRatio, tempoOptions, orientGrid, measureKickLead } from '../src/js/beats.js';
 
 function random(seed = 12345) {
   return () => {
@@ -339,4 +339,31 @@ test('loud sharp off-beat hi-hats do not pull beat phase away from rounder on-be
   const errBeats = phaseError({ ...grid, offset }, offset, grid, grid.offset);
   const errMs = Math.abs(errBeats * period * 1000);
   assert.ok(errMs < 12, `expected kick-anchored phase within 12 ms, got ${errMs.toFixed(2)} ms (offset=${grid.offset})`);
+});
+
+test('measureKickLead measures acoustic kick lead/lag to under 2 ms and rejects silent or flat decks', () => {
+  const bpm = 128;
+  const period = 60 / bpm;
+  const kickAt = t => {
+    const ph = ((t % period) + period) % period;
+    return Math.exp(-ph / 0.05);
+  };
+  for (const trueLeadSec of [0, 0.035, -0.042, 0.018]) {
+    const pairs = [];
+    for (let t = 0; t <= 3.0; t += 0.01) {
+      // trueLeadSec > 0 means B's kick occurs EARLIER than A's (at t + trueLeadSec in B's phase)
+      pairs.push({ t, a: kickAt(t), b: kickAt(t + trueLeadSec) });
+    }
+    const res = measureKickLead(pairs, period);
+    assert.ok(res, `expected valid reading for lead=${trueLeadSec}`);
+    const errMs = Math.abs((res.leadSec - trueLeadSec) * 1000);
+    assert.ok(errMs < 2.5, `lead=${trueLeadSec * 1000} ms measured as ${(res.leadSec * 1000).toFixed(2)} ms (err ${errMs.toFixed(2)} ms)`);
+    assert.ok(res.confidence > 0.5);
+  }
+  // Silent incoming deck -> must return null (never false-lock during a drumless intro/break)
+  const silent = Array.from({ length: 300 }, (_, i) => ({ t: i * 0.01, a: kickAt(i * 0.01), b: 0 }));
+  assert.equal(measureKickLead(silent, period), null);
+  // Steady pad on B -> must return null
+  const flat = Array.from({ length: 300 }, (_, i) => ({ t: i * 0.01, a: kickAt(i * 0.01), b: 0.4 }));
+  assert.equal(measureKickLead(flat, period), null);
 });

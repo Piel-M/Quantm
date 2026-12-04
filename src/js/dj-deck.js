@@ -220,6 +220,90 @@ export function drawDualWaveforms(canvas, snap) {
   drawLane(snap.deckA, 0, midY - 1, '#38bdf8', '#7dd3fc', false);
   drawLane(snap.deckB, midY + 1, midY - 1, '#ff6b2b', '#fdba74', true);
 
+  // 3) Real-time < 180 Hz kick overlay along the center divider (Deck A above, Deck B below):
+  // lets you visually verify kick-to-kick alignment between the two real Web Audio streams!
+  const kicks = snap.kickTrace;
+  if (Array.isArray(kicks) && kicks.length >= 4) {
+    let maxA = 0, maxB = 0;
+    for (let i = 0; i < kicks.length; i++) {
+      if (kicks[i].a > maxA) maxA = kicks[i].a;
+      if (kicks[i].b > maxB) maxB = kicks[i].b;
+    }
+    const maxKickH = Math.max(12, midY * 0.42);
+    const drawKickRibbon = (key, maxVal, dir, fillCol, strokeCol, tickCol) => {
+      if (!(maxVal > 1e-7)) return;
+      const scale = 1 / Math.sqrt(maxVal);
+      // Smooth envelope ribbon anchored to midY
+      ctx.beginPath();
+      let started = false;
+      let lastX = playheadX;
+      for (let i = 0; i < kicks.length; i++) {
+        const x = playheadX + kicks[i].dt * pxPerSec;
+        if (x < -4 || x > playheadX + 2) continue;
+        const amp = Math.min(1, Math.sqrt(Math.max(0, kicks[i][key])) * scale);
+        const y = midY + dir * (1 + amp * maxKickH);
+        if (!started) { ctx.moveTo(x, midY); ctx.lineTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+        lastX = x;
+      }
+      if (!started) return;
+      ctx.lineTo(lastX, midY);
+      ctx.closePath();
+      ctx.fillStyle = fillCol;
+      ctx.fill();
+
+      // Highlight individual kick transient peaks right on the center divider so A & B line up face-to-face
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      let prevDrawn = false;
+      for (let i = 0; i < kicks.length; i++) {
+        const x = playheadX + kicks[i].dt * pxPerSec;
+        if (x < -4 || x > playheadX + 2) continue;
+        const amp = Math.min(1, Math.sqrt(Math.max(0, kicks[i][key])) * scale);
+        const y = midY + dir * (1 + amp * maxKickH);
+        if (!prevDrawn) { ctx.moveTo(x, y); prevDrawn = true; }
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      // Sharp vertical tick at each real kick onset peak
+      let lastPeakDt = -99;
+      ctx.strokeStyle = tickCol;
+      ctx.fillStyle = tickCol;
+      ctx.lineWidth = 2;
+      for (let i = 2; i < kicks.length - 1; i++) {
+        const curr = Math.sqrt(Math.max(0, kicks[i][key])) * scale;
+        const prev = Math.sqrt(Math.max(0, kicks[i - 1][key])) * scale;
+        const prev2 = Math.sqrt(Math.max(0, kicks[i - 2][key])) * scale;
+        const next = Math.sqrt(Math.max(0, kicks[i + 1][key])) * scale;
+        const rise = curr - Math.min(prev, prev2);
+        if (curr >= 0.45 && rise >= 0.14 && curr >= prev && curr >= next && kicks[i].dt - lastPeakDt >= 0.18) {
+          lastPeakDt = kicks[i].dt;
+          const x = playheadX + kicks[i].dt * pxPerSec;
+          if (x < 0 || x > playheadX + 1) continue;
+          const tickH = Math.max(8, curr * maxKickH * 0.92);
+          ctx.beginPath();
+          ctx.moveTo(x, midY);
+          ctx.lineTo(x, midY + dir * tickH);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(x, midY + dir * 2.5, 2.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    };
+
+    // Deck A kicks grow UP from center divider; Deck B kicks grow DOWN from center divider — meeting face-to-face!
+    drawKickRibbon('a', maxA, -1, 'rgba(56, 189, 248, 0.28)', 'rgba(186, 230, 253, 0.85)', '#e0f2fe');
+    drawKickRibbon('b', maxB, +1, 'rgba(251, 146, 60, 0.30)', 'rgba(254, 240, 138, 0.88)', '#fef08a');
+
+    // Subtle legend tag so the listener knows what the center kick trace shows
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.font = '600 9px system-ui, -apple-system, sans-serif';
+    ctx.fillText(maxB > 1e-7 ? 'LIVE KICKS A / B' : 'LIVE KICKS A', 6, midY - 4);
+  }
+
   // Horizontal deck separator
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
   ctx.lineWidth = 1;
@@ -579,7 +663,7 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
         phaseState.textContent = `Bridging ${snap.bridge.bpmOut.toFixed(0)} → ${snap.bridge.nativeBpmIn.toFixed(0)} BPM`;
         tone = snap.locked ? 'good' : 'warn';
       } else if (snap.locked) {
-        phaseState.textContent = 'Beat locked';
+        phaseState.textContent = snap.audioLocked ? 'Audio kick locked' : 'Beat locked';
         tone = 'good';
       } else if (snap.phaseMs != null) {
         phaseState.textContent = 'Aligning';

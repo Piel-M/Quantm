@@ -401,3 +401,119 @@ export function tempoRatio(bpmOut, bpmIn, maxStretch = 0.08) {
   }
   return best;
 }
+
+/**
+ * Measure the true acoustic phase lead (in real seconds) of Deck B's kicks over Deck A's kicks
+ * from synchronous real-clock < 180 Hz energy samples `{ t, a, b }`.
+ * Convention matches phaseError(): leadSec > 0 means B's kicks arrive EARLY (before A's);
+ * leadSec < 0 means B's kicks arrive LATE (after A's, e.g. Chromium WSOLA decoder delay).
+ * Returns { leadSec, confidence, correlation } or null when either deck lacks clear kicks.
+ */
+export function measureKickLead(pairs, periodSec, frameRate = FRAME_RATE) {
+  if (!Array.isArray(pairs) || pairs.length < 30 || !positive(periodSec) || !positive(frameRate)) return null;
+  const pts = [];
+  for (const p of pairs) {
+    if (!p || !Number.isFinite(p.t) || !Number.isFinite(p.a) || !Number.isFinite(p.b)) continue;
+    const last = pts.at(-1);
+    if (last && p.t < last.t) continue;
+    const item = { t: p.t, a: clamp(p.a, 0, 3.4e38), b: clamp(p.b, 0, 3.4e38) };
+    if (last && p.t === last.t) pts[pts.length - 1] = item;
+    else pts.push(item);
+  }
+  if (pts.length < 30) return null;
+  const start = pts[0].t, span = pts.at(-1).t - start;
+  if (span < Math.max(1.2, periodSec * 2.5)) return null;
+  const length = Math.floor(span * frameRate + 1e-7) + 1;
+  if (!Number.isSafeInteger(length) || length < 100 || length > 20000) return null;
+
+  const va = new Float32Array(length);
+  const vb = new Float32Array(length);
+  let j = 1;
+  for (let i = 0; i < length; i++) {
+    const t = start + i / frameRate;
+    while (j < pts.length - 1 && pts[j].t < t) j++;
+    const p0 = pts[j - 1], p1 = pts[j];
+    if (Math.abs(t - p0.t) < 1e-9) { va[i] = p0.a; vb[i] = p0.b; }
+    else if (Math.abs(t - p1.t) < 1e-9) { va[i] = p1.a; vb[i] = p1.b; }
+    else if (p1.t - p0.t <= 0.25) {
+      const f = (t - p0.t) / (p1.t - p0.t);
+      va[i] = p0.a + (p1.a - p0.a) * f;
+      vb[i] = p0.b + (p1.b - p0.b) * f;
+    }
+  }
+
+  const oa = onsetStrength(va, frameRate);
+  const ob = onsetStrength(vb, frameRate);
+
+  // Require real kick transients on both decks (reject silence, steady pads, or single-click glitches)
+  const countPeaks = arr => {
+    let max = 0;
+    for (let i = 0; i < arr.length; i++) if (arr[i] > max) max = arr[i];
+    if (max <= 1e-4) return 0;
+    const thresh = max * 0.3;
+    const minSep = Math.max(4, Math.floor(periodSec * 0.4 * frameRate));
+    let count = 0, lastPeak = -minSep;
+    for (let i = 1; i < arr.length - 1; i++) {
+      if (arr[i] >= thresh && arr[i] >= arr[i - 1] && arr[i] >= arr[i + 1] && i - lastPeak >= minSep) {
+        count++;
+        lastPeak = i;
+      }
+    }
+    return count;
+  };
+  if (countPeaks(oa) < 2 || countPeaks(ob) < 2) return null;
+
+  // Search strictly inside +/- 45% of one beat (capped at 220 ms) so we never lock onto a neighboring beat
+  const maxLag = Math.min(Math.floor(Math.min(0.22, periodSec * 0.45) * frameRate), Math.floor(length / 4));
+  if (maxLag < 2) return null;
+
+  const prefixA = new Float64Array(length + 1);
+  const prefixB = new Float64Array(length + 1);
+  for (let i = 0; i < length; i++) {
+    prefixA[i + 1] = prefixA[i] + oa[i] * oa[i];
+    prefixB[i + 1] = prefixB[i] + ob[i] * ob[i];
+  }
+
+  // Cosine similarity at lag: corr(lag) = <oa[i], ob[i - lag]> / (||oa|| * ||ob||)
+  // Positive lag means ob's peak occurred earlier than oa's -> B leads A by +lag frames.
+  const size = maxLag * 2 + 1;
+  const scores = new Float64Array(size);
+  let bestIdx = 0, bestVal = -1;
+  for (let lag = -maxLag; lag <= maxLag; lag++) {
+    const iStart = lag >= 0 ? lag : 0;
+    const iEnd = lag >= 0 ? length : length + lag;
+    const ea = prefixA[iEnd] - prefixA[iStart];
+    const eb = prefixB[iEnd - lag] - prefixB[iStart - lag];
+    let val = 0;
+    if (ea > 1e-18 && eb > 1e-18) {
+      let dot = 0;
+      for (let i = iStart; i < iEnd; i++) dot += oa[i] * ob[i - lag];
+      val = dot / Math.sqrt(ea * eb);
+    }
+    const idx = lag + maxLag;
+    scores[idx] = val;
+    if (val > bestVal) { bestVal = val; bestIdx = idx; }
+  }
+
+  if (bestVal < 0.28) return null;
+  // Compare peak against background away from the peak lobe (> 40 ms away) to reject flat/noisy correlation
+  const lobe = Math.max(4, Math.round(0.04 * frameRate));
+  let bgSum = 0, bgCount = 0;
+  for (let idx = 0; idx < size; idx++) {
+    if (Math.abs(idx - bestIdx) > lobe) { bgSum += scores[idx]; bgCount++; }
+  }
+  const bg = bgCount > 0 ? bgSum / bgCount : 0;
+  if (bestVal < bg * 1.55) return null;
+
+  // Parabolic sub-frame refinement (< 1 ms precision at 100 Hz)
+  let refined = bestIdx - maxLag;
+  if (bestIdx > 0 && bestIdx < size - 1) {
+    const left = scores[bestIdx - 1], center = scores[bestIdx], right = scores[bestIdx + 1];
+    const curv = left - 2 * center + right;
+    if (curv < -1e-12) refined += clamp((left - right) / (2 * curv), -0.5, 0.5);
+  }
+  const leadSec = refined / frameRate;
+  const sharpness = bg > 1e-6 ? clamp((bestVal / bg - 1.5) / 2.5, 0, 1) : 1;
+  const confidence = clamp((bestVal - 0.22) / 0.5, 0, 1) * (0.5 + 0.5 * sharpness);
+  return { leadSec, confidence, correlation: bestVal };
+}

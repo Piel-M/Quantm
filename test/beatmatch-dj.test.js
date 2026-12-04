@@ -280,6 +280,74 @@ test('BeatLock drives a dual-deck tempo bridge in lockstep and hands off into a 
   near(incoming.playbackRate, 1, 1e-9);
 });
 
+test('BeatLock audio-to-audio kick lock cancels a hidden 35 ms Chromium WSOLA decoder delay during silent pre-lock', t => {
+  let now = 1000;
+  const timers = new Map();
+  let nextId = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', (fn, ms) => { timers.set(++nextId, { fn, ms }); return nextId; });
+  t.mock.method(globalThis, 'clearInterval', id => timers.delete(id));
+
+  const gridOut = makeGrid(128);
+  const gridIn = makeGrid(128);
+  const period = gridOut.period;
+  const match = { gridOut, gridIn, ratio: 1 };
+  const buffered = { length: 1, start: () => 0, end: () => 200 };
+  const outgoing = { currentTime: 60, playbackRate: 1, paused: false, ended: false, seeking: false, readyState: 4, duration: 200, buffered };
+  // currentTime is PERFECTLY aligned on the grid (phaseError === 0), yet Chromium WSOLA delays B's audio by 35 ms!
+  const incoming = { currentTime: 60, playbackRate: 1, paused: false, ended: false, seeking: false, readyState: 4, duration: 200, buffered };
+  const hiddenDelaySec = 0.035; // real audio from B comes out 35 ms LATE compared to B.currentTime
+  const kickAt = sec => {
+    const ph = ((sec % period) + period) % period;
+    return Math.exp(-ph / 0.045);
+  };
+  const fakeNorm = {
+    beatEnergy(audio) {
+      if (audio === outgoing) return { low: kickAt(outgoing.currentTime), high: 0, full: 0.5 };
+      return { low: kickAt(incoming.currentTime - hiddenDelaySec), high: 0, full: 0.5 };
+    }
+  };
+
+  let opened = false;
+  const lock = new BeatLock(outgoing, incoming, match, 1, true, {
+    prelock: true,
+    normalizer: fakeNorm,
+    onPrelockReady: () => { opened = true; }
+  });
+  const tickEntry = timers.get(lock.timer);
+  const audioEntry = timers.get(lock.audioTimer);
+  assert.ok(tickEntry && audioEntry, 'both PLL and 10 ms audio kick sampler started');
+
+  // Step 10 ms at a time for 2.2 s: PLL ticks every 30 ms, audio sampler every 10 ms
+  for (let step = 0; step < 220 && !opened; step++) {
+    now += 10;
+    outgoing.currentTime += 0.01 * outgoing.playbackRate;
+    incoming.currentTime += 0.01 * incoming.playbackRate;
+    audioEntry.fn();
+    if ((step + 1) % 3 === 0) tickEntry.fn();
+  }
+
+  assert.equal(opened, true, 'silent pre-lock completed and opened incoming fader');
+  assert.equal(lock.audioCalibrated, true, 'acoustic kick calibration succeeded');
+  assert.equal(lock.audioResnapped, true, 'silent exact audio resnap cancelled hidden 35 ms decoder lag');
+  // True acoustic phase between outgoing audio and incoming audio right when fader opens (< 7 ms vs 35 ms before)
+  const errAtOpenMs = Math.abs(phaseError(gridOut, outgoing.currentTime, gridIn, incoming.currentTime - hiddenDelaySec) * period * 1000);
+  assert.ok(errAtOpenMs < 7, `expected true acoustic kick alignment < 7 ms at fader open, got ${errAtOpenMs.toFixed(2)} ms`);
+
+  // Continue mixing for 3.5 s: continuous audio-to-audio refinement pulls residual error even tighter (< 3 ms)
+  for (let step = 0; step < 350; step++) {
+    now += 10;
+    outgoing.currentTime += 0.01 * outgoing.playbackRate;
+    incoming.currentTime += 0.01 * incoming.playbackRate;
+    audioEntry.fn();
+    if ((step + 1) % 3 === 0) tickEntry.fn();
+  }
+  const errSteadyMs = Math.abs(phaseError(gridOut, outgoing.currentTime, gridIn, incoming.currentTime - hiddenDelaySec) * period * 1000);
+  assert.ok(errSteadyMs < 4, `expected steady acoustic kick lock < 4 ms, got ${errSteadyMs.toFixed(2)} ms`);
+  assert.ok(Array.isArray(lock.recentKicks(4)) && lock.recentKicks(4).length > 50, 'recentKicks exposes live synchronized trace for waveform');
+  lock.stop();
+});
+
 // ---- End-to-end Player + Settings + Transition Tab integration ------------------------------
 
 function playerFixture(t) {

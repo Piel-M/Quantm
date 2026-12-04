@@ -31,7 +31,17 @@ const RATE_EPS = 0.0004;          // minimum playbackRate delta before writing t
 const RELEASE_SECONDS = 8;        // fallback release length if adaptive duration is unavailable
 const PRELOCK_TOLERANCE = 0.012;  // 12 ms: kicks must sit within this window before opening the incoming fader
 const PRELOCK_TICKS = 4;          // 4 consecutive ticks (~120 ms) of stable kick lock before opening gain
-const PRELOCK_MAX_MS = 2200;      // safety ceiling so a slow stream never stalls the transition
+const PRELOCK_MAX_MS = 2800;      // safety ceiling so a slow stream or drumless intro never stalls the transition
+const AUDIO_SAMPLE_MS = 10;       // 100 Hz synchronous pre-fader kick sampling during active lock
+const AUDIO_RING_SEC = 4.5;       // seconds of synchronized real-clock kick envelopes kept for correlation & scope
+const AUDIO_PRELOCK_MIN_SEC = 1.4;// minimum audio kick window to measure WSOLA/decoder lag during silent prelock
+const AUDIO_PRELOCK_WAIT_MS = 1850;// max time prelock waits for an acoustic kick reading before trusting the grid
+const AUDIO_CHECK_MS = 350;       // interval between continuous audio-to-audio kick phase refinements
+
+const wrapSigned = (sec, period) => {
+  if (!(period > 0)) return sec;
+  return ((((sec / period) + 0.5) % 1) + 1) % 1 * period - period * 0.5;
+};
 
 const KEY_EVERY = 0.15;           // media seconds between spectra fed to key detection (a few times a second is plenty)
 const KEY_EDGE = 10;              // the first and last seconds are intro noise, fades and outros: not the song's key
@@ -474,6 +484,13 @@ export class BeatLock {
     this.prelockTicks = 0;
     this.prelockDone = !this.prelock;
     this.onPrelockReady = typeof opts.onPrelockReady === 'function' ? opts.onPrelockReady : null;
+    this.normalizer = typeof opts.normalizer?.beatEnergy === 'function' ? opts.normalizer : null;
+    this.audioSamples = [];
+    this.audioPhaseBias = 0;
+    this.audioCalibrated = false;
+    this.audioResnapped = false;
+    this.audioLeadMs = null;
+    this.lastAudioCheckAt = 0;
     this.outTarget = baseRate * (this.bridge?.outStart ?? 1);
     this.target = baseRate * (this.bridge?.inStart ?? match.ratio);
     this.startedAt = null;
@@ -487,7 +504,65 @@ export class BeatLock {
     this.glide = null;
     this.glideInfo = null;
     this.timer = lock ? setInterval(() => this.tick(), LOCK_MS) : null;
+    this.audioTimer = lock && this.normalizer ? setInterval(() => this.sampleAudio(), AUDIO_SAMPLE_MS) : null;
     if (lock) incoming.playbackRate = this.target;
+  }
+
+  /** Sample both decks' pre-fader < 180 Hz kick energy on the same real clock (cancels WSOLA & currentTime lag). */
+  sampleAudio() {
+    const { outgoing, incoming, normalizer } = this;
+    if (!normalizer || incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking || outgoing.seeking) return;
+    const eA = normalizer.beatEnergy(outgoing);
+    const eB = normalizer.beatEnergy(incoming);
+    if (!eA || !eB) return;
+    const t = performance.now() / 1000;
+    const list = this.audioSamples;
+    if (list.length && t <= list.at(-1).t) return;
+    list.push({ t, a: eA.low, b: eB.low });
+    const cutoff = t - AUDIO_RING_SEC;
+    if (list[0].t < cutoff - 0.5) {
+      const keep = list.findIndex(s => s.t >= cutoff);
+      if (keep > 0) list.splice(0, keep);
+    }
+  }
+
+  /** Recent synchronized real-clock kick samples `{ dt, a, b }` (dt <= 0 seconds from now) for the live DJ waveform. */
+  recentKicks(windowSec = 4) {
+    const list = this.audioSamples;
+    if (!list.length) return null;
+    const nowSec = performance.now() / 1000;
+    const cutoff = nowSec - windowSec;
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (s.t >= cutoff) out.push({ dt: s.t - nowSec, a: s.a, b: s.b });
+    }
+    return out.length >= 2 ? out : null;
+  }
+
+  /** Silent exact seek by deltaSec of incoming media time when buffered (used to cancel measured acoustic kick lag). */
+  resnapAudioSilent(leadSec) {
+    const { incoming } = this;
+    if (!this.timer || this.audioResnapped || incoming.paused || incoming.seeking) return false;
+    const inRate = incoming.playbackRate || this.target || 1;
+    const target = incoming.currentTime - leadSec * inRate;
+    const dur = Number.isFinite(incoming.duration) && incoming.duration > 0 ? incoming.duration : Infinity;
+    if (!(target >= 0 && target < dur - 0.5)) return false;
+    const buf = incoming.buffered;
+    let ok = !buf;
+    if (buf) {
+      for (let i = 0; i < buf.length; i++) {
+        if (target >= buf.start(i) + 0.05 && target <= buf.end(i) - 0.2) { ok = true; break; }
+      }
+    }
+    if (!ok) return false;
+    incoming.currentTime = target;
+    this.audioSamples.length = 0;
+    this.error = 0;
+    this.integral = 0;
+    this.prelockTicks = 0;
+    this.audioResnapped = true;
+    return true;
   }
 
   /** Whether the silent pre-lock phase has finished and the incoming fader may open */
@@ -514,6 +589,7 @@ export class BeatLock {
     });
     if (!snap) return null;
     incoming.currentTime = snap.target;
+    this.audioSamples.length = 0;
     this.error = 0;
     this.integral = 0;
     this.prelockTicks = 0;
@@ -547,7 +623,44 @@ export class BeatLock {
     const ahead = beats.phaseError(match.gridOut, outgoing.currentTime, match.gridIn, incoming.currentTime);
     if (!Number.isFinite(ahead)) return;
     const outRate = outgoing.playbackRate || 1;
-    const raw = ahead * match.gridOut.period / outRate;
+    const beatSec = match.gridOut.period / outRate;
+    const gridRaw = ahead * beatSec;
+    const maxBias = Math.min(0.18, beatSec * 0.44);
+
+    // Real-time audio-to-audio kick cross-correlation: measures the TRUE acoustic lag between
+    // outgoing and incoming < 180 Hz kicks (cancelling Chromium WSOLA delay & grid offset drift).
+    if (this.normalizer && this.audioSamples.length >= 40) {
+      const span = this.audioSamples.at(-1).t - this.audioSamples[0].t;
+      const inPrelock = this.prelock && !this.prelockDone;
+      const minSpan = inPrelock ? AUDIO_PRELOCK_MIN_SEC : 1.8;
+      const interval = inPrelock ? 220 : AUDIO_CHECK_MS;
+      if (span >= minSpan && now - this.lastAudioCheckAt >= interval) {
+        this.lastAudioCheckAt = now;
+        const winStart = this.audioSamples.at(-1).t - 3.5;
+        const slice = this.audioSamples[0].t >= winStart ? this.audioSamples : this.audioSamples.filter(s => s.t >= winStart);
+        const res = beats.measureKickLead(slice, beatSec);
+        if (res && res.confidence >= 0.22) {
+          this.audioLeadMs = res.leadSec * 1000;
+          const measuredBias = Math.max(-maxBias, Math.min(maxBias, wrapSigned(res.leadSec - gridRaw, beatSec)));
+          if (inPrelock && !this.audioCalibrated) {
+            this.audioPhaseBias = measuredBias;
+            this.audioCalibrated = true;
+            // While incoming gain is still 0, snap out any acoustic lag > 12 ms directly before opening the fader
+            if (Math.abs(res.leadSec) > PRELOCK_TOLERANCE && this.resnapAudioSilent(res.leadSec)) {
+              return;
+            }
+          } else if (!this.audioCalibrated) {
+            this.audioPhaseBias = measuredBias;
+            this.audioCalibrated = true;
+          } else {
+            const step = wrapSigned(measuredBias - this.audioPhaseBias, beatSec) * 0.35;
+            this.audioPhaseBias = Math.max(-maxBias, Math.min(maxBias, this.audioPhaseBias + step));
+          }
+        }
+      }
+    }
+
+    const raw = wrapSigned(gridRaw + this.audioPhaseBias, beatSec);
 
     // Silent pre-lock phase: verify kicks are locked within 12 ms before the incoming fader ever opens
     if (this.prelock && !this.prelockDone) {
@@ -556,7 +669,8 @@ export class BeatLock {
         const snapped = this.resnapIfSilent();
         if (snapped) return; // let the seek settle before measuring lock stability
       }
-      if ((incoming.readyState ?? 4) >= 3 && Math.abs(raw) <= PRELOCK_TOLERANCE) {
+      const waitingForAudio = !!this.normalizer && !this.audioCalibrated && (now - this.prelockStartedAt < AUDIO_PRELOCK_WAIT_MS);
+      if (!waitingForAudio && (incoming.readyState ?? 4) >= 3 && Math.abs(raw) <= PRELOCK_TOLERANCE) {
         this.prelockTicks++;
       } else {
         this.prelockTicks = 0;
@@ -615,10 +729,12 @@ export class BeatLock {
   /** The mix is over: ease the incoming song seamlessly back to its native tempo (pause-aware, C2/Hermite) */
   release(onDone = () => {}, opts = {}) {
     clearInterval(this.timer);
+    clearInterval(this.audioTimer);
     clearInterval(this.glide);
     this.glide = null;
     this.glideInfo = null;
     this.timer = null;
+    this.audioTimer = null;
     this.onReleased = onDone;
     const done = () => {
       const callback = this.onReleased;
@@ -690,11 +806,13 @@ export class BeatLock {
   /** Drop it now (a skip, or the song changed): the deck goes straight back to normal speed */
   stop(rate = this.baseRate) {
     clearInterval(this.timer);
+    clearInterval(this.audioTimer);
     clearInterval(this.glide);
     this.glide = null;
     this.glideInfo = null;
     this.onReleased = null;
     this.timer = null;
+    this.audioTimer = null;
     this.incoming.playbackRate = rate;
     if (this.bridge?.dualRamp && this.outgoing && !this.outgoing.ended) {
       this.outgoing.playbackRate = rate;

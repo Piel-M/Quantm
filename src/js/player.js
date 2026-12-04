@@ -771,7 +771,17 @@ class Player extends Emitter {
     const keyRel = trackA && trackB ? this.keyRelationTo(trackB, trackA) : null;
 
     const ahead = activeLock ? phaseError(L.match.gridOut, L.outgoing.currentTime, L.match.gridIn, L.incoming.currentTime) : 0;
-    const phaseMs = activeLock && Number.isFinite(ahead) ? ahead * L.match.gridOut.period / (L.outgoing.playbackRate || 1) * 1000 : null;
+    const gridPhaseMs = activeLock && Number.isFinite(ahead) ? (ahead * L.match.gridOut.period / (L.outgoing.playbackRate || 1) + (L.audioPhaseBias || 0)) * 1000 : null;
+    const audioPhaseMs = activeLock && Number.isFinite(L.audioLeadMs) ? L.audioLeadMs : null;
+    const phaseMs = audioPhaseMs != null ? audioPhaseMs : gridPhaseMs;
+    let kickTrace = activeLock && typeof L.recentKicks === 'function' ? L.recentKicks(4.2) : null;
+    if (!kickTrace && audioA && this.beats.isWatching(audioA)) {
+      const nowA = audioA.currentTime || 0;
+      const recentA = this.beats.since(audioA, nowA - 4.4 * rateA);
+      if (recentA.length >= 2) {
+        kickTrace = recentA.map(s => ({ dt: (s.t - nowA) / rateA, a: s.v, b: 0 }));
+      }
+    }
     const durA = isFinite(audioA?.duration) && audioA.duration > 0 ? audioA.duration : ((trackA?.duration || 0) / 1000);
     const durB = isFinite(audioB?.duration) && audioB.duration > 0 ? audioB.duration : ((trackB?.duration || 0) / 1000);
     const mixInSec = !f && this.mixAt?.loadId === this.loadId && audioA ? Math.max(0, (this.mixAt.at - audioA.currentTime) / rateA) : null;
@@ -795,6 +805,9 @@ class Player extends Emitter {
       bassSwapCenter: swapCenter,
       bassSwapped: !!(f?.bass && progress >= swapCenter),
       phaseMs,
+      audioPhaseMs,
+      audioLocked: !!(activeLock && L.audioCalibrated),
+      kickTrace,
       prelocking: !!(f && activeLock && !L.isPrelocked()),
       locked: activeLock && L.isPrelocked() && phaseMs != null && Math.abs(phaseMs) < 10,
       bridging: !!(activeLock && L.bridge?.dualRamp),
@@ -994,6 +1007,8 @@ class Player extends Emitter {
         nudge: active ? L.incoming.playbackRate / (L.target || 1) - 1 : 0,
         integral: L.integral || 0,
         errorMs: active ? ahead * L.match.gridOut.period / (L.outgoing.playbackRate || 1) * 1000 : 0,
+        audioErrorMs: active && Number.isFinite(L.audioLeadMs) ? L.audioLeadMs : null,
+        audioBiasMs: active ? (L.audioPhaseBias || 0) * 1000 : 0,
         masterBpm: L.masterBpm ?? null,
         bridging: !!(active && L.bridge?.dualRamp),
         bridge: L.bridge ? { bpmOut: L.bridge.bpmOut, bpmIn: L.bridge.nativeBpmIn, bpmBridge: L.bridge.bpmBridge, dualRamp: L.bridge.dualRamp } : null,
@@ -2479,6 +2494,7 @@ class Player extends Emitter {
           glideProfile: normalizeGlideProfile(settings.beatmatchGlide),
           snapBars: !!selected.beatmatch,
           prelock: !!selected.beatmatch,
+          normalizer: norm,
           onPrelockReady: () => { if (this.fading === fading) this.beginFade(); }
         });
       }

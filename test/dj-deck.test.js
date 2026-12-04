@@ -17,6 +17,7 @@ const { player } = await import('../src/js/player.js');
 const { settings, saveSettings } = await import('../src/js/store.js');
 const { Normalizer } = await import('../src/js/normalizer.js');
 const { createTransitionTab } = await import('../src/js/transition-tab.js');
+const { render: renderDjBooth } = await import('../src/js/views/dj.js');
 const mixmemory = await import('../src/js/mixmemory.js');
 const mixlearn = await import('../src/js/mixlearn.js');
 const cues = await import('../src/js/cues.js');
@@ -232,4 +233,75 @@ test('player.jumpToTransition seeks right before the planned transition in Seaml
   saveSettings({ transitionStyle: 'blend' });
   assert.equal(p.jumpToTransition(), false);
   near(p.audio.currentTime, 15, 0.01);
+});
+
+test('DJ Booth Up next crate displays live and pre-analyzed BPMs and refreshes when preroll completes', async t => {
+  const prevQueue = player.queue;
+  const prevIndex = player.index;
+  const prevPrepared = player.prepared;
+  const prevLoadId = player.loadId;
+  const hadRemoveAttr = typeof document.documentElement.removeAttribute === 'function';
+  if (!hadRemoveAttr) {
+    document.documentElement.removeAttribute = k => document.documentElement.attributes.delete(k);
+  }
+  const hadCreateNS = typeof document.createElementNS === 'function';
+  if (!hadCreateNS) document.createElementNS = (_, tag) => document.createElement(tag);
+  const hadRaf = 'requestAnimationFrame' in globalThis;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  t.mock.method(globalThis, 'setInterval', () => 1);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+
+  const a = { id: 8101, title: 'Current Cut', duration: 210000, user: { username: 'DJ A' } };
+  const b = { id: 8102, title: 'Next Cut', duration: 195000, user: { username: 'DJ B' } };
+  player.queue = [a, b];
+  player.index = 0;
+  player.loadId = 99;
+  const makeSnap = (state, bpmA, bpmB) => ({
+    state, style: 'beatmatch', progress: 0, crossfader: 0, swapCenter: 0.5,
+    bridging: false, gliding: false, locked: false, prelocking: false,
+    phaseMs: null, masterBpm: bpmA, mixInSec: null, keyRelation: null, reason: null, canMixNow: false,
+    deckA: { track: a, nativeBpm: bpmA, bpm: bpmA, rate: 1, currentTime: 10, duration: 210, playing: true, key: null, telemetry: { fade: 1, high: 0, mid: 0, bass: 0, lowpass: 20000, vu: 0.5 } },
+    deckB: { track: b, nativeBpm: bpmB, bpm: bpmB, rate: 1, currentTime: 0, duration: 195, playing: false, key: null, telemetry: { fade: 0, high: 0, mid: 0, bass: 0, lowpass: 20000, vu: 0 } }
+  });
+  let snapState = makeSnap('preroll', 124.2, null);
+  t.mock.method(player, 'djSnapshot', () => snapState);
+  t.mock.method(player, 'mixFeatures', () => ({ bpm: null }));
+  t.mock.method(player, 'blendNote', () => null);
+
+  const page = document.createElement('div');
+  const cleanup = await renderDjBooth(page);
+  t.after(() => {
+    cleanup();
+    player.queue = prevQueue;
+    player.index = prevIndex;
+    player.prepared = prevPrepared;
+    player.loadId = prevLoadId;
+    if (!hadRemoveAttr) delete document.documentElement.removeAttribute;
+    if (!hadCreateNS) delete document.createElementNS;
+    if (hadRaf) { globalThis.requestAnimationFrame = prevRaf; globalThis.cancelAnimationFrame = prevCancelRaf; }
+    else { delete globalThis.requestAnimationFrame; delete globalThis.cancelAnimationFrame; }
+  });
+
+  const bpmCells = () => {
+    const out = [];
+    const walk = node => {
+      if (!node) return;
+      if (node.className?.split(' ').includes('dj-crate-bpm')) {
+        out.push(node.textContent || (node.childNodes || []).map(c => c.textContent || '').join(''));
+      }
+      for (const ch of node.childNodes || []) walk(ch);
+    };
+    walk(page);
+    return out;
+  };
+
+  assert.deepEqual(bpmCells(), ['124 BPM', 'Scan…'], 'shows live Deck A BPM and Scan… while Deck B prerolls');
+
+  // Preroll finishes and discovers 133.8 BPM on Deck B
+  snapState = makeSnap('standby', 124.2, 133.8);
+  player.emit('automix');
+  assert.deepEqual(bpmCells(), ['124 BPM', '134 BPM'], 'refreshes Up next row with Deck B pre-analyzed BPM');
 });
