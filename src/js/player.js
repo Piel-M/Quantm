@@ -88,6 +88,9 @@ class Player extends Emitter {
     this.queueScanToken = 0;        // cancels stale background queue scans when queue/index changes
     this.consecutiveSkips = 0;      // safety cap for Skip unanalyzable tracks
     this.pinnedNextId = null;       // manual Play next / drag-to-next override respected by Smart Match
+    this.recentSmartIds = [];       // last 20 played track IDs so Smart Match avoids ping-pong loops
+    this.smartVerifiedLoadId = -1;  // loadId whose upcoming track passed initial ensureSmartNextReady check
+    this.smartFinalCheckedLoadId = -1; // loadId whose upcoming track passed pre-mix (<= 45 s) safety check
     this._pausedByUser = false;     // tracks explicit user pause vs transient seek buffering
     // Auto mix learning: the last transition, until it is rated or we know it was kept (the setter keeps the rating control in sync)
     this._mixOutcome = null;
@@ -118,9 +121,11 @@ class Player extends Emitter {
     this.syncSpeed();
     this.mixSettingsKey = `${settings.autoMix}|${settings.transitionStyle}`;
     this.masterBpmKey = normalizeMasterBpmSetting(settings.beatmatchMasterBpm);
+    this.smartMatchKey = settings.djSmartMatch === true;
     store.on('settings', () => {
       const key = `${settings.autoMix}|${settings.transitionStyle}`;
       const masterKey = normalizeMasterBpmSetting(settings.beatmatchMasterBpm);
+      const smartKey = settings.djSmartMatch === true;
       if (key !== this.mixSettingsKey) {
         if (settings.autoMix !== true) {
           this.mixAt = null;
@@ -142,6 +147,7 @@ class Player extends Emitter {
           }
           this.mixSettingsKey = key;
           this.masterBpmKey = masterKey;
+          this.smartMatchKey = smartKey;
           this.syncSpeed();
           this.syncMasterBpm();
           this.normalizer.setEqualizer(settings.eq);
@@ -161,6 +167,7 @@ class Player extends Emitter {
         this.mixAt = null;
         this.mixSettingsKey = key;
         this.masterBpmKey = masterKey;
+        this.smartMatchKey = smartKey;
         if (masterKey === 'smart') this.updateSmartMasterBpm({ apply: false });
         this.syncSpeed();
         this.syncMasterBpm({ smooth: true, preferCalm: masterKey === 'smart' });
@@ -176,6 +183,14 @@ class Player extends Emitter {
         this.mixPlan = null;
         if (masterKey === 'smart') this.updateSmartMasterBpm({ apply: false });
         this.syncMasterBpm({ smooth: true, preferCalm: masterKey === 'smart' });
+        this.emit('automix');
+      }
+      if (smartKey !== this.smartMatchKey) {
+        this.smartMatchKey = smartKey;
+        if (smartKey && this.autoMix && this.beatmatchActive() && this.current && !this.fading) {
+          this.ensureSmartNextReady();
+          this.scanUpcomingQueue();
+        }
         this.emit('automix');
       }
       this.syncSpeed(); this.normalizer.setEqualizer(settings.eq);
@@ -512,7 +527,10 @@ class Player extends Emitter {
     if (this.shuffle) this.shuffleWholeCollection();
     else if (this.autoMix && settings.djSmartMatch === true && this.context?.loadAll) {
       this.ensureFullCollectionLoaded({ silent: true }).then(({ added }) => {
-        if (added > 0 && this.autoMix && settings.djSmartMatch === true) this.scanUpcomingQueue();
+        if (added > 0 && this.autoMix && settings.djSmartMatch === true) {
+          this.applySmartMatch();
+          this.scanUpcomingQueue();
+        }
       });
     }
     return started;
@@ -697,9 +715,10 @@ class Player extends Emitter {
     this.loading = false;
     this.consecutiveSkips = 0;
     this.pinnedNextId = null;
+    this.noteRecentTrack(track);
     if (this.autoMix && stream && !stream.snipped) {
       this.analyzeTrack(track, stream, { full: true });
-      this.applySmartMatch();
+      this.ensureSmartNextReady();
       this.scanUpcomingQueue();
     }
     if (!autoplay) this.emit('buffering', false);
@@ -948,6 +967,20 @@ class Player extends Emitter {
     if (plan?.doubleDrop && !(prep?.preroll?.done && prep.selected?.doubleDrop)) { if (mixAt - audio.currentTime <= 0) return; }
     this.mixAt = { loadId: this.loadId, at: mixAt };
     const until = mixAt - audio.currentTime;
+    // Continuous Smart Match safety gate: verify queue[index + 1] is genuinely a strong match both once the
+    // transition is planned AND again ~45 s out (well before the 18 s pre-cue lock window), hydrating IndexedDB if needed.
+    if (auto && settings.djSmartMatch === true && this.beatmatchActive() && !t.custom) {
+      const mixInSec = until / (audio.playbackRate || 1);
+      if (mixInSec > PRECUE_LEAD_SEC + 4) {
+        if (this.smartVerifiedLoadId !== this.loadId) {
+          this.smartVerifiedLoadId = this.loadId;
+          this.ensureSmartNextReady();
+        } else if (mixInSec <= 45 && this.smartFinalCheckedLoadId !== this.loadId) {
+          this.smartFinalCheckedLoadId = this.loadId;
+          this.ensureSmartNextReady();
+        }
+      }
+    }
     if (auto && t.custom && until < AUTO_LISTEN) this.beats.watch(audio); // custom mixes get beat-matched too
     // the look-ahead counts from the earlier of the special ending and its plain blend fallback
     const prepareIn = special && plan.ending.kind !== 'fallback' ? Math.min(until, fallbackAt - audio.currentTime) : until;
@@ -1407,10 +1440,18 @@ class Player extends Emitter {
     return true;
   }
 
+  /** Mirror a diagnostic line to the rolling disk log (~/.config/Quantm/logs/dj-mix.log) when running in Electron. */
+  writeDjLog(line) {
+    try {
+      if (typeof window !== 'undefined') window.native?.dj?.log?.(line);
+    } catch { /* non-fatal */ }
+  }
+
   /** Add a line to the Auto mix activity log (kind: plan, listen, mix, memory, good, bad) */
   logMix(kind, text) {
     this.mixLog.unshift({ at: Date.now(), kind, text });
     if (this.mixLog.length > 40) this.mixLog.length = 40;
+    this.writeDjLog(`[${kind}] ${text}`);
     this.emit('automix');
   }
 
@@ -2978,10 +3019,20 @@ class Player extends Emitter {
     });
   }
 
+  /** Record a played track ID in the recent-play ring buffer so Smart Match avoids short ping-pong repeats. */
+  noteRecentTrack(track) {
+    const id = track?.id;
+    if (id == null) return;
+    const idx = this.recentSmartIds.indexOf(id);
+    if (idx !== -1) this.recentSmartIds.splice(idx, 1);
+    this.recentSmartIds.push(id);
+    if (this.recentSmartIds.length > 20) this.recentSmartIds.shift();
+  }
+
   /**
-   * Smart Match (easy Auto-DJ mode): looks ahead across up to 20 queued tracks and automatically promotes
-   * the best BPM + Camelot-key match into `queue[index + 1]` well before the transition (while leaving the
-   * final 18 s pre-cue window and any manual `playNext` override untouched).
+   * Smart Match (continuous Auto-DJ mode): looks across the ENTIRE upcoming queue (e.g. all 823 Likes) and
+   * automatically promotes the best BPM + Camelot-key match into `queue[index + 1]` well before the transition
+   * (while respecting the final 18 s pre-cue window and any manual `playNext` override).
    */
   applySmartMatch({ force = false } = {}) {
     if (settings.djSmartMatch !== true || !this.current || this.fading) return false;
@@ -2995,22 +3046,25 @@ class Player extends Emitter {
 
     const currentFeat = this.smartFeatures(this.current);
     if (!currentFeat?.bpm) return false;
-    // Search across the ENTIRE upcoming queue when Shuffle is ON (e.g. all 823 SoundCloud Likes!),
-    // or up to 200 upcoming tracks when Shuffle is OFF — never capped at just 20 tracks!
-    const lookEnd = this.shuffle ? this.queue.length : Math.min(this.queue.length, this.index + 201);
+    // Always search the ENTIRE upcoming queue (both Shuffle ON and OFF!): tracks beyond index + 30 are included
+    // only when they already have a real BPM so scanning 800+ cached tracks stays O(N) (< 0.3 ms).
+    const recent = new Set(this.recentSmartIds);
     const candidates = [];
-    for (let idx = this.index + 1; idx < lookEnd; idx++) {
+    for (let idx = this.index + 1; idx < this.queue.length; idx++) {
       const t = this.queue[idx];
       if (!t || t.id === this.current.id) continue;
       const analysis = this.trackAnalyses.get(t.id);
       const feat = this.smartFeatures(t);
-      // Beyond the first 30 tracks, only include tracks that already have a real BPM so huge 800-track queues stay O(N) & fast!
       if (idx > this.index + 30 && !(feat?.bpm > 0)) continue;
       const c = cues.getCues(t.id);
+      let farPenalty = 0;
+      if (recent.has(t.id)) farPenalty += 25;
+      else if (!this.shuffle && idx > this.index + 25) farPenalty += 2;
       candidates.push({
         idx,
         track: t,
         feat,
+        farPenalty,
         hasDrop: !!(c?.dropIn != null || analysis?.firstDrop != null),
         analyzed: !!(analysis?.grid?.bpm || this.liveGridCache.has(t.id))
       });
@@ -3020,7 +3074,7 @@ class Player extends Emitter {
     const pick = pickBestSmartCandidate(currentFeat, candidates, {
       maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
       history: mixpairs.history(),
-      minGain: force ? 4 : 6
+      minGain: force ? 2 : 3
     });
     if (!pick.shouldPromote || !pick.best) return false;
 
@@ -3042,6 +3096,55 @@ class Player extends Emitter {
     this.emit('automix');
     if (this.autoMix && !this.fading) this.prepareNext();
     return true;
+  }
+
+  /**
+   * Continuous Smart Match guarantee: synchronously verifies `queue[index + 1]`, and if it is unanalyzed or
+   * below a great match (< 78%), pulls the full collection (if still on page 1) + hydrates IndexedDB across
+   * the entire queue (< 25 ms, zero network) and promotes the best match before the 18 s pre-cue window!
+   */
+  ensureSmartNextReady({ force = false } = {}) {
+    if (settings.djSmartMatch !== true || !this.current || this.fading || this.index < 0) return false;
+    const curNext = this.queue[this.index + 1];
+    if (!curNext) return false;
+    if (!force && this.pinnedNextId != null && curNext.id === this.pinnedNextId) return false;
+    const rate = this.audio?.playbackRate || 1;
+    const mixIn = this.mixAt?.loadId === this.loadId && this.audio ? (this.mixAt.at - this.audio.currentTime) / rate : null;
+    if (!force && mixIn != null && mixIn <= PRECUE_LEAD_SEC + 3) return false;
+
+    const promotedNow = this.applySmartMatch({ force });
+    const nextNow = this.queue[this.index + 1];
+    const scoreNow = nextNow ? this.smartMatchScore(nextNow) : null;
+    if (scoreNow && scoreNow.ok && scoreNow.score >= 78) return promotedNow;
+
+    const expectedLoad = this.loadId;
+    (async () => {
+      const ctx = this.context || this.restoredContext;
+      if (ctx && (ctx.loadAll || ctx.href) && this.queue.length < 60 && !this.fullLoadPromise) {
+        await this.ensureFullCollectionLoaded({ silent: true }).catch(() => {});
+      }
+      if (this.loadId !== expectedLoad || this.fading || settings.djSmartMatch !== true) return;
+      const missingIds = [];
+      for (let i = this.index + 1; i < this.queue.length; i++) {
+        const t = this.queue[i];
+        if (t && !this.trackAnalyses.has(t.id)) missingIds.push(t.id);
+      }
+      if (missingIds.length) {
+        const cachedMap = await getCachedAnalyses(missingIds).catch(() => new Map());
+        if (this.loadId !== expectedLoad || this.fading || settings.djSmartMatch !== true) return;
+        for (let i = this.index + 1; i < this.queue.length; i++) {
+          const t = this.queue[i];
+          const prof = t ? cachedMap.get(t.id) : null;
+          if (prof && !this.trackAnalyses.has(t.id)) {
+            this.ingestAnalysis(t, prof, { persist: false, replan: false });
+          }
+        }
+      }
+      if (this.loadId !== expectedLoad || this.fading || settings.djSmartMatch !== true) return;
+      this.applySmartMatch({ force });
+      this.updateSmartMasterBpm({ apply: true });
+    })().catch(() => {});
+    return promotedNow;
   }
 
   /** Cancel an in-progress "Organiser la playlist (Smart Match)" job cleanly. */
@@ -3326,9 +3429,9 @@ class Player extends Emitter {
           hydrated++;
         }
       }
-      if (hydrated && smart) {
+      if (smart) {
         this.applySmartMatch();
-        this.updateSmartMasterBpm({ apply: true });
+        if (hydrated) this.updateSmartMasterBpm({ apply: true });
       }
       // Pause background network scanning while rate-limited or while Organiser is already running
       if (Date.now() < (this.apiRateLimitedUntil || 0) || this.smartOrganize?.active) {
@@ -3718,6 +3821,10 @@ class Player extends Emitter {
     const attachLock = () => {
       if (!match || dropcut) return;
       if (baseDelay > 0) norm.setPhaseDelay(incoming.audio, baseDelay, { duck: false });
+      const outBpmTxt = match.gridOut?.bpm ? match.gridOut.bpm.toFixed(1) : '?';
+      const inBpmTxt = (fading.bridge?.nativeBpmIn || match.gridIn?.bpm) ? (fading.bridge?.nativeBpmIn || match.gridIn?.bpm).toFixed(1) : '?';
+      const bridgeTxt = fading.bridge ? describeBridge(fading.bridge) : `ratio=${match.ratio.toFixed(3)}`;
+      this.writeDjLog(`START ${quote(from)} (${outBpmTxt} BPM) -> ${quote(track)} (${inBpmTxt} BPM) | ${bridgeTxt} | delayIn=${Math.round(baseDelay * 1000)}ms | span=${seconds.toFixed(1)}s`);
       this.lock = new BeatLock(audio, incoming.audio, match, this.rate, true, {
         bridge: fading.bridge,
         progress: () => this.fadeProgress(fading),
@@ -3733,7 +3840,16 @@ class Player extends Emitter {
           this.logMix('mix', `Recalage net des kicks (${sign}${info.leadMs} ms · ${via} · deck ${info.deck === 'incoming' ? 'entrant' : 'sortant'})`);
           this.emit('automix');
         },
-        onPrelockReady: () => { if (this.fading === fading) this.beginFade(); }
+        onTelemetry: (t) => {
+          this.writeDjLog(`LOCK t=${t.elapsedSec}s | grid=${t.gridMs}ms raw=${t.rawMs}ms audio=${t.audioMs ?? '-'}ms bias=${t.biasMs}ms rateBias=${t.rateBiasPct}% int=${t.intPct}% delay=${t.delayInMs}ms snaps=${t.snaps}`);
+        },
+        onPrelockReady: () => {
+          const l = this.lock;
+          if (l) {
+            this.writeDjLog(`PRELOCK ready | gridSnaps=${l.resnapCount} audioSnaps=${l.audioResnapCount} bias=${Math.round((l.audioPhaseBias || 0) * 1000)}ms delayIn=${Math.round((norm.getPhaseDelay?.(incoming.audio) || 0) * 1000)}ms`);
+          }
+          if (this.fading === fading) this.beginFade();
+        }
       });
     };
     if (pre) {
@@ -4247,9 +4363,12 @@ class Player extends Emitter {
     if (this.lock?.incoming === f.incoming.audio) this.releaseLock();
     this.pinnedNextId = null;
     this.smartPromotedId = null;
-    if (this.current) this.ensureDeckAnalysis(this.current, { full: true });
+    if (this.current) {
+      this.noteRecentTrack(this.current);
+      this.ensureDeckAnalysis(this.current, { full: true });
+    }
     if (this.autoMix && this.beatmatchActive()) {
-      this.applySmartMatch();
+      this.ensureSmartNextReady();
       this.scanUpcomingQueue();
     }
   }
@@ -4258,6 +4377,7 @@ class Player extends Emitter {
   releaseLock() {
     const lock = this.lock;
     if (!lock) return;
+    this.writeDjLog(`END mix | snaps=${lock.hardSnapCount || 0} maxAudio=${Math.round(lock.maxObservedAudioMs || 0)}ms finalBias=${Math.round((lock.audioPhaseBias || 0) * 1000)}ms rateBias=${((lock.audioBiasRate || 0) * 100).toFixed(2)}% int=${((lock.integral || 0) * 100).toFixed(2)}%`);
     this.lock = null;
     this.tempoRelease?.stop(this.rate);
     this.tempoRelease = lock;
@@ -4568,6 +4688,9 @@ class Player extends Emitter {
       this.original = null;
     }
     saveSettings({ shuffle: this.shuffle });
+    if (this.autoMix && settings.djSmartMatch === true && this.current && !this.fading) {
+      this.ensureSmartNextReady();
+    }
     this.emit('queue');
     this.emit('modes');
   }
@@ -4616,7 +4739,10 @@ class Player extends Emitter {
       this.emit('queue');
       if (missing.length) {
         toast(`Shuffling all ${tracks.length} tracks`);
-        if (this.autoMix && settings.djSmartMatch === true) this.scanUpcomingQueue();
+        if (this.autoMix && settings.djSmartMatch === true) {
+          this.ensureSmartNextReady();
+          this.scanUpcomingQueue();
+        }
       }
       return;
     }
@@ -4631,7 +4757,10 @@ class Player extends Emitter {
     this.queueRev++;
     this.emit('queue');
     toast(`Shuffling all ${tracks.length} tracks`);
-    if (this.autoMix && settings.djSmartMatch === true) this.scanUpcomingQueue();
+    if (this.autoMix && settings.djSmartMatch === true) {
+      this.ensureSmartNextReady();
+      this.scanUpcomingQueue();
+    }
   }
 
   /** The un-shuffled copy for a whole list: the objects already queued (so the current song is found by identity), plus anything queued by hand */
@@ -4675,7 +4804,10 @@ class Player extends Emitter {
     this.emit('queue');
     if (missing.length) {
       toast(`Shuffling all ${tracks.length} tracks`);
-      if (this.autoMix && settings.djSmartMatch === true) this.scanUpcomingQueue();
+      if (this.autoMix && settings.djSmartMatch === true) {
+        this.ensureSmartNextReady();
+        this.scanUpcomingQueue();
+      }
     }
   }
 

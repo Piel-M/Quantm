@@ -20,6 +20,8 @@ import {
   findCalmWindow,
   computeSmartMasterBpm,
   planSmartPlaylistOrder,
+  scoreSmartMatch,
+  pickBestSmartCandidate,
   MAX_OUT_DRIFT,
   BEATMATCH_STYLE
 } from '../src/js/beatmatch.js';
@@ -1261,4 +1263,206 @@ test('SoundCloud HTTP 429 immediately pauses background scans and stops failLoad
   t.mock.method(globalThis, 'setTimeout', (_fn, ms) => { if (ms === 800) scheduledSkip = true; return 0; });
   player.failLoad(player.queue[0], player.loadId, Object.assign(new Error('429'), { status: 429 }));
   assert.equal(scheduledSkip, false, 'failLoad did not schedule auto-skip during HTTP 429 rate-limit');
+});
+
+test('BeatLock post-snap stability: 100% bias sync prevents self-desync, preserves integral, ignores 55 ms transient, emits telemetry', (t) => {
+  let now = 50000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', () => 99);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+
+  const bpm = 160;
+  const period = 60 / bpm; // 0.375 s
+  const delays = new Map();
+  const outEl = { currentTime: 40, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  const inEl = { currentTime: 10.18, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  delays.set(outEl, 0);
+  delays.set(inEl, 0.18);
+
+  // Track B's true audio kicks occur 60 ms EARLY relative to gridIn; speaker output is shifted by delayIn.
+  const kickPulse = (phaseSec) => {
+    const mod = ((phaseSec % period) + period) % period;
+    return mod < 0.035 ? 200 * (1 - mod / 0.035) : 5;
+  };
+  const norm = {
+    beatEnergy: (el) => {
+      const spk = el.currentTime - (delays.get(el) || 0) * (el.playbackRate || 1);
+      if (el === outEl) return { low: kickPulse(spk) };
+      // B's real audio is 60 ms early relative to its grid time
+      return { low: kickPulse(spk + 0.060) };
+    },
+    hasPhaseDelay: (el) => delays.has(el),
+    getPhaseDelay: (el) => delays.get(el) || 0,
+    setPhaseDelay: (el, sec) => { delays.set(el, sec); return sec; }
+  };
+
+  const gA = makeGrid(bpm);
+  const gB = makeGrid(bpm);
+  const snaps = [];
+  const telemetry = [];
+  const lock = new BeatLock(outEl, inEl, { ratio: 1, gridOut: gA, gridIn: gB }, 1, true, {
+    prelock: false,
+    normalizer: norm,
+    progress: () => 0.25,
+    bassCenter: () => 0.5,
+    onHardSnap: (info) => snaps.push(info),
+    onTelemetry: (info) => telemetry.push(info)
+  });
+  t.after(() => lock.stop());
+
+  // Already calibrated at 0 bias with a learned BPM trim integral = +0.006
+  lock.audioCalibrated = true;
+  lock.audioPhaseBias = 0;
+  lock.integral = 0.006;
+
+  // Feed 2.0 s of kick samples (at 20 ms spacing -> 100 samples)
+  for (let i = 0; i <= 100; i++) {
+    outEl.currentTime = 40 + i * 0.02;
+    inEl.currentTime = 10.18 + i * 0.02;
+    now = 50000 + i * 20;
+    lock.sampleAudio();
+  }
+
+  // Trigger audio check inside tick(): must detect ~+60 ms early, set 100% bias, and DelayNode-snap!
+  lock.tick();
+  assert.equal(snaps.length, 1, 'instant DelayNode hard snap fired on +60 ms kick lead');
+  assert.equal(snaps[0].method, 'delay');
+  near(delays.get(inEl), 0.240, 0.010);
+  near(lock.audioPhaseBias, 0.060, 0.010); // 100% aligned bias (NOT old 35% = 0.021!)
+  near(lock.integral, 0.006, 1e-6);        // learned BPM trim preserved across snap!
+
+  // During the 55 ms transient window after DelayNode step, sampleAudio() must ignore pre-step samples
+  now += 20;
+  lock.sampleAudio();
+  assert.equal(lock.audioSamples.length, 0, 'pre-step samples ignored during 55 ms transient window');
+
+  // Right after the snap (next 10 ticks = 300 ms): gridRaw_new + audioPhaseBias must be ~0 ms,
+  // so the PLL does NOT pull the cleanly-locked kicks back out of sync!
+  for (let k = 1; k <= 10; k++) {
+    now += 30;
+    outEl.currentTime += 0.03;
+    inEl.currentTime += 0.03;
+    lock.tick();
+    assert.ok(Math.abs(lock.error) < 0.008, `post-snap tick ${k} stayed locked (error=${(lock.error * 1000).toFixed(1)} ms)`);
+  }
+
+  // After 5 s, onTelemetry fires with structured diagnostic metrics
+  now += 5000;
+  outEl.currentTime += 5;
+  inEl.currentTime += 5;
+  lock.tick();
+  assert.ok(telemetry.length >= 1, '5 s lock telemetry emitted');
+  assert.equal(telemetry[0].snaps, 1);
+  assert.ok(Number.isFinite(telemetry[0].delayInMs) && telemetry[0].delayInMs >= 230);
+});
+
+test('BeatLock Master Lock learns a real 1.2% BPM mismatch via OLS while keeping Master BPM display locked', (t) => {
+  let now = 80000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', () => 99);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+
+  const bpm = 160;
+  const period = 60 / bpm;
+  const outEl = { currentTime: 40, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  const inEl = { currentTime: 10, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  // Real audio of Track B is actually 1.2% faster than its estimated 160 BPM grid
+  const trueExtraRate = 0.012;
+  const kickPulse = (sec) => {
+    const mod = ((sec % period) + period) % period;
+    return mod < 0.035 ? 200 * (1 - mod / 0.035) : 5;
+  };
+  const norm = {
+    beatEnergy: (el) => {
+      if (el === outEl) return { low: kickPulse(el.currentTime) };
+      return { low: kickPulse((el.currentTime - 10) * (1 + trueExtraRate)) };
+    }
+  };
+  const gA = makeGrid(bpm);
+  const gB = makeGrid(bpm);
+  const bridge = planTempoBridge(gA, gB, { masterBpm: 160 });
+  const lock = new BeatLock(outEl, inEl, { ratio: 1, gridOut: gA, gridIn: gB }, 1, true, {
+    bridge,
+    prelock: false,
+    normalizer: norm
+  });
+  t.after(() => lock.stop());
+
+  // Simulate 7 seconds at 20 ms steps with closed-loop playbackRate applied to inEl
+  for (let i = 0; i < 350; i++) {
+    const dt = 0.02;
+    now += 20;
+    outEl.currentTime += dt * outEl.playbackRate;
+    inEl.currentTime += dt * inEl.playbackRate;
+    lock.sampleAudio();
+    if (i % 2 === 0) lock.tick();
+  }
+  assert.ok(lock.audioBiasRate > 0.007, `Master Lock learned >0.7% real BPM mismatch via OLS (got ${(lock.audioBiasRate * 100).toFixed(2)}%)`);
+  assert.equal(lock.masterBpm, 160, 'displayed Master BPM remains locked at 160');
+});
+
+test('Continuous Smart Match sharp BPM priority, full-queue search without shuffle, anti-ping-pong, and dj:log mirroring', (t) => {
+  const cur = { id: 1, bpm: 160, bpmConfidence: 0.9, key: { tonic: 0, mode: 'minor', confidence: 0.85 } };
+  const farSameKey = { id: 2, bpm: 172, bpmConfidence: 0.9, key: { tonic: 0, mode: 'minor', confidence: 0.85 } }; // +7.5% (+12 BPM)
+  const exactNoKey = { id: 3, bpm: 161, bpmConfidence: 0.9, key: null }; // +0.6% (+1 BPM)
+  const wayOff = { id: 4, bpm: 144, bpmConfidence: 0.9, key: { tonic: 0, mode: 'minor', confidence: 0.85 } }; // -10%
+
+  const sFar = scoreSmartMatch(cur, farSameKey, { maxStretch: 'any', analyzed: true, hasDrop: true });
+  const sExact = scoreSmartMatch(cur, exactNoKey, { maxStretch: 'any', analyzed: true });
+  const sWayOff = scoreSmartMatch(cur, wayOff, { maxStretch: 'any', analyzed: true });
+  assert.ok(sExact.score > sFar.score + 10, `exact +1 BPM (${sExact.score}) beats +12 BPM same-key (${sFar.score})`);
+  assert.equal(sWayOff.ok, false, '10% BPM gap is never marked ok in Smart Match even with maxStretch="any"');
+
+  // pickBestSmartCandidate promotes analyzed match over unanalyzed or <78% currentNext
+  const pick = pickBestSmartCandidate(cur, [
+    { idx: 1, feat: farSameKey, analyzed: true, hasDrop: true },
+    { idx: 2, feat: exactNoKey, analyzed: true, hasDrop: false }
+  ], { maxStretch: 'any' });
+  assert.equal(pick.shouldPromote, true);
+  assert.equal(pick.best.idx, 2);
+
+  // Player searches full queue even with shuffle OFF, penalizes recently played tracks, and mirrors logMix to window.native.dj.log
+  const prevQueue = player.queue;
+  const prevIndex = player.index;
+  const prevShuffle = player.shuffle;
+  const prevRecent = player.recentSmartIds.slice();
+  const prevAnalyses = new Map(player.trackAnalyses);
+  const prevSmart = settings.djSmartMatch;
+  const prevAuto = settings.autoMix;
+  const prevNativeDj = window.native?.dj;
+  const prevMixAt = player.mixAt;
+  t.after(() => {
+    player.queue = prevQueue;
+    player.index = prevIndex;
+    player.shuffle = prevShuffle;
+    player.recentSmartIds = prevRecent;
+    player.trackAnalyses = prevAnalyses;
+    player.mixAt = prevMixAt;
+    saveSettings({ djSmartMatch: prevSmart, autoMix: prevAuto });
+    if (window.native) window.native.dj = prevNativeDj;
+  });
+
+  const logged = [];
+  window.native = window.native || {};
+  window.native.dj = { ...(prevNativeDj || {}), log: (line) => logged.push(line) };
+  saveSettings({ djSmartMatch: true, autoMix: true });
+  player.shuffle = false;
+  player.mixAt = null;
+  player.trackAnalyses.clear();
+  const list = Array.from({ length: 300 }, (_, i) => ({ id: 88000 + i, title: `Song ${i}`, duration: 240000 }));
+  player.queue = list;
+  player.index = 0;
+  player.decks[player.active].track = list[0];
+  player.ingestAnalysis(list[0], { grid: makeGrid(170), bpm: 170, confidence: 0.9, duration: 240, full: true }, { persist: false, replan: false });
+  player.ingestAnalysis(list[1], { grid: makeGrid(135), bpm: 135, confidence: 0.9, duration: 240, full: false }, { persist: false, replan: false });
+  // Track at idx 10 is 170 BPM but was JUST played -> penalized; track at idx 260 is fresh 170 BPM -> wins!
+  const freshTrack = list[260];
+  player.ingestAnalysis(list[10], { grid: makeGrid(170), bpm: 170, confidence: 0.9, duration: 240, full: false }, { persist: false, replan: false });
+  player.ingestAnalysis(freshTrack, { grid: makeGrid(170), bpm: 170, confidence: 0.9, duration: 240, full: false }, { persist: false, replan: false });
+  player.recentSmartIds = [list[10].id];
+
+  const promoted = player.applySmartMatch();
+  assert.equal(promoted, true, 'Smart Match promotes beyond index 200 even with shuffle OFF');
+  assert.equal(player.queue[1].id, freshTrack.id, 'fresh 170 BPM match beats recently played track at index 10');
+  assert.ok(logged.some(l => l.includes('Smart Match')), 'logMix mirrors to window.native.dj.log');
 });

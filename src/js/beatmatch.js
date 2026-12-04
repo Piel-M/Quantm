@@ -602,12 +602,16 @@ export function scoreSmartMatch(currentFeat, candFeat, {
   maxStretch = 0.12,
   hasDrop = false,
   analyzed = false,
-  history = null
+  history = null,
+  farPenalty = 0
 } = {}) {
-  const limit = maxStretch === 'any' || maxStretch === Infinity ? 0.14 : clamp(Number(maxStretch) || 0.12, 0.04, 0.25);
+  const rawLimit = maxStretch === 'any' || maxStretch === Infinity ? 0.14 : clamp(Number(maxStretch) || 0.12, 0.04, 0.25);
+  // Smart Match's own clean-compatibility gate caps at +/-8% even when maxStretch === 'any' so a +/-18 BPM
+  // track is never marked "ok" and left at queue[index + 1] when a genuinely close BPM match exists.
+  const cleanLimit = Math.min(rawLimit, 0.08);
   const bpmA = currentFeat?.bpm;
   const bpmB = candFeat?.bpm;
-  const fit = bpmA > 0 && bpmB > 0 ? tempoFit(bpmA, bpmB, limit) : null;
+  const fit = bpmA > 0 && bpmB > 0 ? tempoFit(bpmA, bpmB, rawLimit) : null;
   const halfOrDouble = !!(fit && Math.abs(fit.ratio - bpmA / bpmB) > 1e-6);
 
   let score = 0;
@@ -615,14 +619,17 @@ export function scoreSmartMatch(currentFeat, candFeat, {
   let ok = false;
   if (fit) {
     stretchPct = Math.round(fit.stretch * 1000) / 10;
-    ok = fit.ok;
-    if (fit.stretch <= 0.015) score += 65;
-    else if (fit.stretch <= 0.04) score += 65 - (fit.stretch - 0.015) * 400;
-    else if (fit.stretch <= limit) score += 55 - ((fit.stretch - 0.04) / Math.max(0.01, limit - 0.04)) * 25;
-    else score += Math.max(0, 20 - (fit.stretch - limit) * 140);
+    ok = fit.ok && fit.stretch <= cleanLimit + 1e-9;
+    // Sharp BPM curve: exact BPM match (+/-1.5%) dominates key bonus so a +/-10 BPM track
+    // never beats a +/-1 BPM match just because it shares a key.
+    if (fit.stretch <= 0.015) score += 70;
+    else if (fit.stretch <= 0.035) score += 70 - ((fit.stretch - 0.015) / 0.02) * 16;
+    else if (fit.stretch <= 0.065) score += 54 - ((fit.stretch - 0.035) / 0.03) * 26;
+    else if (fit.stretch <= rawLimit) score += 28 - ((fit.stretch - 0.065) / Math.max(0.01, rawLimit - 0.065)) * 16;
+    else score += Math.max(0, 10 - (fit.stretch - rawLimit) * 120);
     if (halfOrDouble) score -= 6;
   } else {
-    score += 12;
+    score += 10;
   }
 
   // Camelot harmonic compatibility (-12 .. +25 pts)
@@ -654,6 +661,8 @@ export function scoreSmartMatch(currentFeat, candFeat, {
     }
   }
 
+  if (farPenalty > 0) score -= farPenalty;
+
   const finalScore = Math.round(clamp(score, 0, 100));
   return {
     score: finalScore,
@@ -669,12 +678,13 @@ export function scoreSmartMatch(currentFeat, candFeat, {
 /**
  * Choose the best-matching upcoming track among `candidates` (`[{ idx, feat, hasDrop, analyzed }]`).
  * Candidate 0 is assumed to be the track currently lined up next (`queue[index + 1]`).
- * Promotes another candidate only when it is strictly better by `minGain` points (or replaces a non-matching track).
+ * Promotes another compatible candidate whenever `currentNext` is incompatible, unanalyzed, below a great match
+ * threshold (< 78%), or beaten by at least `minGain` points.
  */
 export function pickBestSmartCandidate(currentFeat, candidates, {
   maxStretch = 0.12,
   history = null,
-  minGain = 6
+  minGain = 3
 } = {}) {
   if (!currentFeat || !Array.isArray(candidates) || !candidates.length) {
     return { best: null, currentNext: null, shouldPromote: false, scored: [] };
@@ -686,7 +696,8 @@ export function pickBestSmartCandidate(currentFeat, candidates, {
       maxStretch,
       hasDrop: !!c.hasDrop,
       analyzed: !!c.analyzed,
-      history
+      history,
+      farPenalty: c.farPenalty || 0
     })
   }));
   const currentNext = scored[0];
@@ -698,7 +709,10 @@ export function pickBestSmartCandidate(currentFeat, candidates, {
     }
   }
   const shouldPromote = best !== currentNext && best.match.ok && (
-    !currentNext.match.ok || best.match.score >= currentNext.match.score + minGain
+    !currentNext.match.ok ||
+    (!currentNext.analyzed && best.analyzed) ||
+    (currentNext.match.score < 78 && best.match.score > currentNext.match.score) ||
+    best.match.score >= currentNext.match.score + minGain
   );
   return { best, currentNext, shouldPromote, scored };
 }

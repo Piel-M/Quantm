@@ -1409,6 +1409,23 @@ handle('lab:recipes', () => {
   }
 });
 
+// Rolling Seamless DJ diagnostic log (~/.config/Quantm/logs/dj-mix.log, capped at 200 KB) so kick-lock
+// offsets, hard snaps, and Smart Match decisions can be inspected directly from disk.
+const DJ_LOG_MAX_BYTES = 200 * 1024;
+function appendDjMixLog(line) {
+  try {
+    const dir = crashlog.folder();
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'dj-mix.log');
+    try {
+      if (fs.statSync(file).size > DJ_LOG_MAX_BYTES) fs.renameSync(file, file + '.old');
+    } catch { /* file does not exist yet */ }
+    const clean = String(line ?? '').replace(/[\r\n]+/g, ' ').slice(0, 500);
+    if (!clean) return;
+    fs.appendFileSync(file, `[${new Date().toISOString()}] ${clean}\n`, 'utf8');
+  } catch { /* disk full / read-only: never disturb playback */ }
+}
+
 // Seamless DJ DSP worker sources (read from app.asar so file:// renderer runs a classic Blob worker
 // without weakening CSP) + MTG Essentia.js WASM analyzer running in dedicated Node worker_threads.
 let djAssetsCache = null;
@@ -1427,6 +1444,10 @@ handle('dj:assets', () => {
   }
 });
 handle('dj:essentia', (_event, { pcm, sampleRate, full } = {}) => djEssentia.analyze(pcm, sampleRate, full));
+ipcMain.on('dj:log', (event, line) => {
+  if (!fromApp(event)) return;
+  appendDjMixLog(line);
+});
 handle('app:openCrashLogs', () => shell.openPath(crashlog.folder()));
 
 // resource usage of all Quantm processes (Settings → Performance shows it)
