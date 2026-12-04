@@ -23,6 +23,7 @@ import * as lab from './lab.js';
 import { genreTransition, mellowHint, doubleDropPlan, quickCutOptions, QUICK_CUT_BEATS, FILTER_MAX_SECONDS, FILTER_OPEN, lowpassHz, styleName } from './transitions.js';
 import { licenseXhrSetup } from './drm.js';
 import { isExternal, isAudius, isBandcamp, sourceLabel, audiusStreamUrl } from './sources.js';
+import { analyzeStream } from './track-analyzer.js';
 
 /** The name of a transition style as the feed and the thumbs messages say it (learning keys: blend, dropcut and the genre styles) */
 const styleLabel = (style) => ({ dropcut: 'drop cut', quickcut: 'quick cut', doubledrop: 'double drop', filterfade: 'filter fade', beatmatch: 'Seamless DJ blend' })[style] || 'smooth blend';
@@ -74,6 +75,11 @@ class Player extends Emitter {
     this.mixPlan = null;    // Auto mix: { loadId, grid, span, choice } for the current song's ending
     this.listening = new Map(); // Auto mix song memory: <audio> → { trackId, listener, after, duration }
     this.waves = new Map();     // track id → structure guessed from SoundCloud's waveform (first plays)
+    this.trackAnalyses = new Map(); // track id → offline 3-band + BPM + drop profile (track-analyzer.js)
+    this.analysisJobs = new Map();  // track id → in-flight offline analysis promise
+    this.liveGridCache = new Map(); // track id → last confident live grid (never lose outgoing BPM on breaks)
+    this.queueScanToken = 0;        // cancels stale background queue scans when queue/index changes
+    this.consecutiveSkips = 0;      // safety cap for Skip unanalyzable tracks
     // Auto mix learning: the last transition, until it is rated or we know it was kept (the setter keeps the rating control in sync)
     this._mixOutcome = null;
     this._ratingShown = null;   // the outcome the thumbs control is showing for
@@ -456,6 +462,11 @@ class Player extends Emitter {
     if (stream.snipped) toast('Only a 30 second preview is available for this track');
     this.attach(stream, autoplay, startAt, this.deck, track, used > 0 ? track.alternates[used - 1] : track);
     this.loading = false;
+    this.consecutiveSkips = 0;
+    if (this.autoMix && stream && !stream.snipped) {
+      this.analyzeTrack(track, stream, { full: true });
+      this.scanUpcomingQueue();
+    }
     if (!autoplay) this.emit('buffering', false);
     this.updateMediaSession();
     this.emit('track', track);
@@ -502,7 +513,7 @@ class Player extends Emitter {
     }
 
     if ((stream.protocol === 'hls' || stream.drm) && window.Hls && window.Hls.isSupported()) {
-      const options = { maxBufferLength: 30, enableWorker: true };
+      const options = { maxBufferLength: 60, enableWorker: true };
       if (stream.drm) {
         // the browser's own Widevine module through EME, with SoundCloud's license server
         options.emeEnabled = true;
@@ -759,10 +770,21 @@ class Player extends Emitter {
 
     const structA = trackA ? this.structureOf(trackA.id) : null;
     const structB = trackB ? this.structureOf(trackB.id) : null;
-    const gridA = f ? (L?.match?.gridOut || this.mixPlan?.grid || structA?.grid) :
-      (this.mixPlan?.loadId === this.loadId && this.mixPlan.grid) || structA?.grid ||
-      (trackA && this.beats.isWatching(audioA) ? orientGrid(this.beats.grid(audioA, 20, structA?.grid?.bpm), tempoOptions(trackA, structA?.grid?.bpm)) : null);
-    const gridB = f ? (L?.match?.gridIn || structB?.grid) : (pre?.grid || structB?.grid);
+    const analysisA = trackA ? this.trackAnalyses.get(trackA.id) : null;
+    const analysisB = trackB ? this.trackAnalyses.get(trackB.id) : null;
+    const durA = isFinite(audioA?.duration) && audioA.duration > 0 ? audioA.duration : ((trackA?.duration || 0) / 1000);
+    const durB = isFinite(audioB?.duration) && audioB.duration > 0 ? audioB.duration : ((trackB?.duration || 0) / 1000);
+    const liveGridA = trackA && this.beats.isWatching(audioA)
+      ? orientGrid(this.beats.grid(audioA, 20, structA?.grid?.bpm), tempoOptions(trackA, structA?.grid?.bpm)) : null;
+    if (trackA && liveGridA?.bpm > 0) this.liveGridCache.set(trackA.id, liveGridA);
+    const listeningGridA = trackA && audioA ? this.listening.get(audioA)?.listener.summary(durA)?.grid : null;
+    if (trackA && listeningGridA?.bpm > 0 && !this.liveGridCache.has(trackA.id)) this.liveGridCache.set(trackA.id, listeningGridA);
+    const cachedGridA = trackA ? this.liveGridCache.get(trackA.id) : null;
+    const cachedGridB = trackB ? this.liveGridCache.get(trackB.id) : null;
+    const gridA = f ? (L?.match?.gridOut || this.mixPlan?.grid || analysisA?.grid || structA?.grid || cachedGridA) :
+      (this.mixPlan?.loadId === this.loadId && this.mixPlan.grid) || analysisA?.grid || structA?.grid || listeningGridA || liveGridA || cachedGridA;
+    const gridB = f ? (L?.match?.gridIn || analysisB?.grid || structB?.grid || cachedGridB) :
+      (pre?.grid || analysisB?.grid || structB?.grid || cachedGridB);
 
     const nativeBpmA = gridA?.bpm || (trackA ? this.mixFeatures(trackA)?.bpm : null) || null;
     const nativeBpmB = (f && L?.bridge?.nativeBpmIn) || gridB?.bpm || (trackB ? this.mixFeatures(trackB)?.bpm : null) || null;
@@ -782,8 +804,6 @@ class Player extends Emitter {
         kickTrace = recentA.map(s => ({ dt: (s.t - nowA) / rateA, a: s.v, b: 0 }));
       }
     }
-    const durA = isFinite(audioA?.duration) && audioA.duration > 0 ? audioA.duration : ((trackA?.duration || 0) / 1000);
-    const durB = isFinite(audioB?.duration) && audioB.duration > 0 ? audioB.duration : ((trackB?.duration || 0) / 1000);
     const mixInSec = !f && this.mixAt?.loadId === this.loadId && audioA ? Math.max(0, (this.mixAt.at - audioA.currentTime) / rateA) : null;
 
     const state = f ? 'mixing' : gliding ? 'gliding' : (pre && !pre.done) || this.mixNowPending === this.loadId ? 'preroll' : this.autoMix ? 'standby' : 'off';
@@ -830,6 +850,7 @@ class Player extends Emitter {
         key: keyA ? { camelot: camelot(keyA), name: keyName(keyA) } : null,
         telemetry: telA,
         waveform: waveOf(trackA),
+        bands: analysisA?.bands || null,
         playing: !!audioA && !audioA.paused,
         role: f ? 'outgoing' : 'on-air'
       },
@@ -844,6 +865,8 @@ class Player extends Emitter {
         key: keyB ? { camelot: camelot(keyB), name: keyName(keyB) } : null,
         telemetry: telB,
         waveform: waveOf(trackB),
+        bands: analysisB?.bands || null,
+        firstDrop: analysisB?.firstDrop ?? null,
         kickSamples: (f ? f.inKickSamples : pre?.kickSamples) || null,
         playing: !!audioB && !audioB.paused,
         role: f ? 'incoming' : pre && !pre.done ? 'preroll' : trackB ? 'queued' : 'empty'
@@ -1163,10 +1186,15 @@ class Player extends Emitter {
     const cached = this.mixFeatureCache.get(track.id);
     if (cached) return cached;
     const mem = mixmemory.get(track.id, tempoOptions(track));
+    const offline = this.trackAnalyses.get(track.id);
+    const live = this.liveGridCache.get(track.id);
     const wave = this.waveSamples.get(track.id);
+    const memInfo = mem ? { bpm: mem.bpm, confidence: mem.confidence, drumsIn: mem.drumsIn, beatToEnd: mem.beatToEnd, outroStart: mem.outroStart, drop: mem.drop, key: mem.key } :
+      offline?.grid ? { bpm: offline.grid.bpm, confidence: offline.grid.confidence, drumsIn: offline.drumsIn, beatToEnd: offline.beatToEnd, outroStart: offline.outroStart } :
+        live?.bpm > 0 ? { bpm: live.bpm, confidence: live.confidence || 0.5 } : null;
     const f = mixorder.features(track, {
       // tempo, plus where the beat starts and stops: Mix order scores how good each transition will sound
-      memory: mem ? { bpm: mem.bpm, confidence: mem.confidence, drumsIn: mem.drumsIn, beatToEnd: mem.beatToEnd, outroStart: mem.outroStart, drop: mem.drop, key: mem.key } : null,
+      memory: memInfo,
       waveform: Array.isArray(wave) ? wave : null
     });
     this.mixFeatureCache.set(track.id, f);
@@ -2237,8 +2265,33 @@ class Player extends Emitter {
       ? rawPreKicks.map(s => ({ t: s.t, v: s.v })) : null;
     this.beats.unwatch(pre.deck.audio);
     if (pre.deck.track !== pre.track) return;
+    // Merge offline full-track analysis grid when available (more accurate than a short intro listen)
+    const offlineProfile = this.trackAnalyses.get(pre.track.id);
+    if (offlineProfile?.grid && (!pre.grid || offlineProfile.confidence > pre.grid.confidence)) {
+      pre.grid = offlineProfile.grid;
+    }
+    if (pre.grid?.bpm > 0) {
+      this.liveGridCache.set(pre.track.id, pre.grid);
+      this.mixFeatureCache.delete(pre.track.id);
+    }
     this.logMix('listen', `Listened silently to the start of ${quote(pre.track)}: ${pre.grid ? pre.grid.bpm.toFixed(1) + ' BPM' : 'no beat yet'}${pre.startAt > 0 ? ', will start it at ' + mmss(pre.startAt) : ''}`);
     pre.deck.audio.pause();
+    // Optional Seamless DJ mode: skip queued tracks that have no analyzable BPM/beat at all
+    if (!pre.grid && settings.beatmatchSkipNoBeat === true && this.beatmatchActive() && this.prepared?.preroll === pre) {
+      const pendingJob = this.analysisJobs.get(pre.track.id);
+      if (pendingJob) {
+        const prepRef = this.prepared;
+        pendingJob.finally(() => {
+          if (this.prepared === prepRef && !this.fading) {
+            const p = this.trackAnalyses.get(pre.track.id);
+            if (p?.grid) { pre.grid = p.grid; this.emit('automix'); }
+            else this.skipUnanalyzableNext(prepRef);
+          }
+        });
+      } else if (this.skipUnanalyzableNext(this.prepared)) {
+        return;
+      }
+    }
     // Stage the seek early enough for HLS to fetch its pre-roll and drop. The final launch
     // position is recomputed on the outgoing clock, and must be inside one buffered range.
     const gridOut = this.mixPlan?.grid || this.structureOf(this.current.id).grid;
@@ -2280,6 +2333,89 @@ class Player extends Emitter {
     if (!busy && pre.deck.track === pre.track) this.releaseDeck(pre.deck);
   }
 
+  /**
+   * Fast offline audio analysis (3-band waveform, Peak/RMS, multi-window BPM, and drop/bass-return detection).
+   * Runs off the audio playback path via decodeAudioData() so BPMs never disappear and official waveforms show real frequencies ahead.
+   */
+  analyzeTrack(track, stream, { full = true } = {}) {
+    if (!track || !stream || stream.drm || stream.snipped) return Promise.resolve(null);
+    const existing = this.trackAnalyses.get(track.id);
+    if (existing && (existing.full || !full)) return Promise.resolve(existing);
+    if (this.analysisJobs.has(track.id)) return this.analysisJobs.get(track.id);
+    if (!this.normalizer?.ctx) this.normalizer?.init?.();
+    const ctx = this.normalizer?.ctx;
+    if (!ctx || typeof ctx.decodeAudioData !== 'function') return Promise.resolve(null);
+
+    const job = analyzeStream(stream, track, { ctx, full }).then(profile => {
+      if (!profile) return null;
+      this.trackAnalyses.set(track.id, profile);
+      if (this.trackAnalyses.size > 24) this.trackAnalyses.delete(this.trackAnalyses.keys().next().value);
+      if (profile.grid?.bpm > 0) {
+        this.liveGridCache.set(track.id, profile.grid);
+        mixmemory.learn(track.id, {
+          grid: profile.grid,
+          drumsIn: profile.drumsIn,
+          outroStart: profile.outroStart,
+          beatToEnd: profile.beatToEnd
+        }, tempoOptions(track));
+        this.mixFeatureCache.delete(track.id);
+        // Feed directly into an active preroll for this track if one is waiting
+        if (this.prepared?.track?.id === track.id && this.prepared.preroll) {
+          this.prepared.preroll.grid = profile.grid;
+        }
+      }
+      this.emit('automix');
+      return profile;
+    }).catch(() => null).finally(() => {
+      this.analysisJobs.delete(track.id);
+    });
+    this.analysisJobs.set(track.id, job);
+    return job;
+  }
+
+  /** Background-scan the next 3 queued tracks (index + 2..4) so Up next BPMs fill in automatically. */
+  scanUpcomingQueue() {
+    if (!this.autoMix || !this.normalizer?.ctx || typeof this.normalizer.ctx.decodeAudioData !== 'function') return;
+    const token = ++this.queueScanToken;
+    const startIdx = this.index + 2;
+    const targets = this.queue.slice(startIdx, startIdx + 3);
+    if (!targets.length) return;
+    (async () => {
+      for (const t of targets) {
+        if (token !== this.queueScanToken || !this.autoMix) return;
+        if (!t || this.trackAnalyses.has(t.id) || this.analysisJobs.has(t.id)) continue;
+        const mem = mixmemory.get(t.id, tempoOptions(t));
+        if (mem?.bpm > 0 && mem.confidence >= 0.4) continue;
+        try {
+          const stream = await this.streamOf(t);
+          if (token !== this.queueScanToken) return;
+          if (stream && !stream.drm && !stream.snipped) {
+            await this.analyzeTrack(t, stream, { full: false });
+          }
+        } catch { /* ignore unplayable tracks during background scan */ }
+      }
+    })();
+  }
+
+  /** Optional Seamless DJ mode: skip a queued next track whose BPM/beat cannot be analyzed at all. */
+  skipUnanalyzableNext(prep) {
+    if (!prep || this.prepared !== prep || this.fading || prep.wrap) return false;
+    if (settings.beatmatchSkipNoBeat !== true || !this.beatmatchActive()) return false;
+    if (this.consecutiveSkips >= 5 || this.index + 2 >= this.queue.length) return false;
+    const nextIdx = this.index + 1;
+    if (this.queue[nextIdx] !== prep.track) return false;
+    this.consecutiveSkips++;
+    const skipped = prep.track;
+    this.queue.splice(nextIdx, 1);
+    this.queueRev++;
+    this.dropPreroll(prep);
+    this.prepared = null;
+    this.logMix('plan', `Skipped ${quote(skipped)} (no analyzable BPM)`);
+    this.emit('queue');
+    this.prepareNext();
+    return true;
+  }
+
   /** Work out what next() would play, without moving there yet, and resolve its stream */
   async prepareNext() {
     const prep = { loadId: this.loadId, from: this.index, track: null, stream: null, failed: false, wrap: false, order: null, auto: this.autoMix, preroll: null };
@@ -2307,7 +2443,9 @@ class Player extends Emitter {
       if (this.prepared !== prep) return;
       prep.stream = stream;
       if (prep.auto) {
+        if (!stream.drm && !stream.snipped) this.analyzeTrack(prep.track, stream, { full: true });
         this.preroll(prep);
+        if (this.beatmatchActive()) this.scanUpcomingQueue();
         // A slow waveform must still start analysis when it arrives after stream resolution.
         wave?.then(() => {
           if (this.prepared === prep && !prep.preroll) this.preroll(prep);
@@ -2454,10 +2592,47 @@ class Player extends Emitter {
     // an ordinary blend swaps the bass on a beat: a crossover of about one beat (never wider than the swap window above), snapped to a bar line in beginFade
     const beatSwap = bass && !labBlend && !ddBlend && !!bar;
     if (beatSwap) bassWidth = Math.min(bassWidth, bar / 4 / seconds * (clashing ? 0.6 : 1));
+
+    // Seamless DJ drop-aligned bass swap:
+    //  1) If outgoing A has a bass-cut -> bass-return (drop) coming during this blend AND incoming B has a 1st drop,
+    //     align B's start so B's 1st drop hits EXACTLY when A's bass was supposed to return, and bring B's lows in right there!
+    //  2) If A is already past its last drop (no bass return ahead):
+    //     - If A already lost its bass (past outroStart), bring B's bass up early so there's never a bassless hole;
+    //     - Otherwise align the bass swap with B's 1st drop if it lands cleanly inside the blend window.
+    let bmBassCenter = null;
+    if (bass && selected.beatmatch && match && !labBlend && !ddBlend && !transition.custom) {
+      const analysisA = this.trackAnalyses.get(from.id);
+      const analysisB = this.trackAnalyses.get(track.id);
+      const outStruct = this.structureOf(from.id);
+      const dropB = analysisB?.firstDrop;
+      const nextDropA = analysisA?.bassReturns?.find(d =>
+        d.time > audio.currentTime + 2 * rate && d.time < audio.currentTime + seconds * rate * 0.88);
+      if (nextDropA && dropB != null && dropB >= 4) {
+        const dropOffsetSec = (nextDropA.time - audio.currentTime) / rate;
+        const targetStartB = dropB - dropOffsetSec * rate * match.ratio;
+        if (targetStartB >= 0 && dropB - targetStartB >= 2) {
+          startAt = targetStartB;
+          bmBassCenter = Math.max(0.15, Math.min(0.85, dropOffsetSec / seconds));
+          if (bar > 0) bassWidth = Math.min(bassWidth, bar / 4 / seconds);
+          selected.reason = (selected.reason ? `${selected.reason} · ` : '') + "drop-swap on B's 1st drop";
+        }
+      } else {
+        // Past A's last drop: ignore bass-return hunting; avoid a bassless gap if A already dropped its lows
+        const aAlreadyBassless = outStruct?.outroStart != null && audio.currentTime >= outStruct.outroStart - 1;
+        if (dropB != null && dropB >= startAt + 2 && dropB <= startAt + seconds * rate * match.ratio * 0.82) {
+          bmBassCenter = Math.max(0.18, Math.min(0.8, (dropB - startAt) / (seconds * rate * match.ratio)));
+        } else if (aAlreadyBassless) {
+          bmBassCenter = 0.14;
+        }
+      }
+    }
+
     const fading = this.fading = { from, to: track, outgoing, incoming, seconds, bass, bassWidth, shapeIn: null, shapeOut: null,
       inKickSamples: pre?.kickSamples || null,
-      bassOpts: labBlend ? { center: labBlend.center, corner: labBlend.corner, keepBoth: true } : ddBlend && { center: ddBlend.center, corner: 90, keepBoth: true },
-      swapGrid: beatSwap && ending?.kind !== 'loop' ? grid : null, swapRate: rate,
+      bassOpts: labBlend ? { center: labBlend.center, corner: labBlend.corner, keepBoth: true } :
+        ddBlend ? { center: ddBlend.center, corner: 90, keepBoth: true } :
+          bmBassCenter != null ? { bassCenter: bmBassCenter, center: bmBassCenter } : null,
+      swapGrid: bmBassCenter != null ? null : (beatSwap && ending?.kind !== 'loop' ? grid : null), swapRate: rate,
       genre: selected.genre || null, filter: !!selected.filter, bridge: selected.beatmatch ? match : null,
       progress: 0, startedAt: null, timer: null, fallback: null, style: selected.style, reason: selected.reason,
       variant: ending?.kind === 'echo-out' ? 'echo-out' : null, ending, echoGrid: ending?.kind === 'echo-out' ? match.gridOut : null, looper: null,

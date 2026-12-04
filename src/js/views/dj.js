@@ -29,6 +29,12 @@ export async function render(page) {
     onclick: () => saveSettings({ autoMix: settings.autoMix !== true })
   }, 'Auto mix');
 
+  const skipNoBpmToggle = h('button.dj-chip', {
+    type: 'button',
+    title: 'Automatically skip queued tracks with no analyzable BPM (Seamless DJ)',
+    onclick: () => saveSettings({ beatmatchSkipNoBeat: settings.beatmatchSkipNoBeat !== true })
+  }, 'Skip no-BPM');
+
   const styleChips = QUICK_STYLES.map(s => h('button.dj-chip', {
     type: 'button',
     dataset: { style: s.id },
@@ -37,9 +43,14 @@ export async function render(page) {
 
   const syncControls = () => {
     const on = settings.autoMix === true;
+    const skipOn = settings.beatmatchSkipNoBeat === true;
     autoToggle.classList.toggle('active', on);
     autoToggle.setAttribute('aria-pressed', String(on));
     autoToggle.textContent = on ? 'Auto mix: On' : 'Auto mix: Off';
+    skipNoBpmToggle.hidden = !(on && settings.transitionStyle === 'beatmatch');
+    skipNoBpmToggle.classList.toggle('active', skipOn);
+    skipNoBpmToggle.setAttribute('aria-pressed', String(skipOn));
+    skipNoBpmToggle.textContent = skipOn ? 'Skip no-BPM: On' : 'Skip no-BPM';
     styleChips.forEach(chip => {
       const active = on && settings.transitionStyle === chip.dataset.style;
       chip.classList.toggle('active', active);
@@ -55,6 +66,7 @@ export async function render(page) {
       h('span.muted.small', 'Live beatmatch, EQ and tempo glide')),
     h('div.dj-booth-controls',
       autoToggle,
+      skipNoBpmToggle,
       h('div.dj-chip-group', styleChips),
       h('a.btn.btn-outline.btn-sm', { href: '#/settings/automix' }, 'Auto mix settings')));
 

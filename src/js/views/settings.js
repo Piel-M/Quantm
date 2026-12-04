@@ -906,7 +906,10 @@ async function autoMixTab(cleanups) {
       v => saveSettings({ beatmatchGlide: v })),
     toggleRow('Dual-deck tempo ramp', 'Glide both songs together during the blend so the incoming song arrives closer to its native BPM without breaking beat lock.',
       settings.beatmatchDualRamp !== false,
-      on => saveSettings({ beatmatchDualRamp: on }))
+      on => saveSettings({ beatmatchDualRamp: on })),
+    toggleRow('Skip unanalyzable tracks', 'Automatically skip a queued song when no reliable BPM or beat can be analyzed (e.g. spoken skits or beatless interludes).',
+      settings.beatmatchSkipNoBeat === true,
+      on => saveSettings({ beatmatchSkipNoBeat: on }))
   );
   const syncBmVisibility = () => { bmControls.hidden = !isBeatmatchStyle(settings.transitionStyle); };
   syncBmVisibility();

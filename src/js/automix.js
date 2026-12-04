@@ -503,6 +503,9 @@ export class BeatLock {
     this.masterBpm = (this.bridge?.bpmStart ?? match.gridOut?.bpm ?? null);
     this.rampProgress = 0;
     this.resnapped = false;
+    this.resnapCount = 0;
+    this.lastResnapAt = 0;
+    this.incomingStartPos = incoming.currentTime || 0;
     this.glide = null;
     this.glideInfo = null;
     this.timer = lock ? setInterval(() => this.tick(), LOCK_MS) : null;
@@ -564,6 +567,7 @@ export class BeatLock {
     incoming.currentTime = target;
     this.audioSamples.length = 0;
     this.audioBiasHistory.length = 0;
+    this.audioLeadMs = 0;
     this.error = 0;
     this.integral = 0;
     this.prelockTicks = 0;
@@ -582,12 +586,16 @@ export class BeatLock {
   }
 
   /**
-   * Silent pre-fade phase re-snap: cancels HTMLAudioElement.play() startup latency (typically 30-120 ms)
+   * Silent pre-fade phase re-snap: cancels HTMLAudioElement.play() / HLS startup latency (typically 30-200 ms)
    * while the incoming deck's gain is still 0, so the very first audible beat is already locked.
+   * Allows up to 2 silent snaps spaced >= 220 ms apart in case HLS buffers settle after the initial start.
    */
   resnapIfSilent() {
     const { outgoing, incoming, match } = this;
-    if (!this.timer || this.resnapped || incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking) return null;
+    const now = performance.now();
+    if (!this.timer || this.resnapCount >= 2 || incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking) return null;
+    if (this.resnapCount > 0 && now - this.lastResnapAt < 220) return null;
+    if ((incoming.readyState ?? 4) < 3) return null;
     const snap = computePhaseResnap(match, outgoing.currentTime, incoming.currentTime, {
       outRate: outgoing.playbackRate || 1,
       buffered: incoming.buffered,
@@ -596,10 +604,14 @@ export class BeatLock {
     if (!snap) return null;
     incoming.currentTime = snap.target;
     this.audioSamples.length = 0;
+    this.audioBiasHistory.length = 0;
+    this.audioLeadMs = null;
     this.error = 0;
     this.integral = 0;
     this.prelockTicks = 0;
     this.resnapped = true;
+    this.resnapCount++;
+    this.lastResnapAt = now;
     return snap;
   }
 
@@ -702,7 +714,8 @@ export class BeatLock {
     // Silent pre-lock phase: verify kicks are locked within 12 ms before the incoming fader ever opens
     if (this.prelock && !this.prelockDone) {
       if (this.prelockStartedAt === null) this.prelockStartedAt = now;
-      if (!this.resnapped && Math.abs(raw) > 0.018) {
+      const incomingMoving = incoming.currentTime > this.incomingStartPos + 0.015 || (now - this.prelockStartedAt >= 350);
+      if (this.resnapCount < 2 && incomingMoving && Math.abs(raw) > 0.018) {
         const snapped = this.resnapIfSilent();
         if (snapped) return; // let the seek settle before measuring lock stability
       }

@@ -591,5 +591,54 @@ test('Seamless DJ settings persist Any default and clamp out-of-range numeric va
   assert.equal(settings.beatmatchDualRamp, true);
 
   // Restore defaults
-  saveSettings({ transitionStyle: 'blend', beatmatchMaxStretch: 'any', beatmatchGlide: 'balanced', beatmatchDualRamp: true });
+  saveSettings({ transitionStyle: 'blend', beatmatchMaxStretch: 'any', beatmatchGlide: 'balanced', beatmatchDualRamp: true, beatmatchSkipNoBeat: false });
+});
+
+test('Seamless DJ drop-swap aligns B 1st drop onto A bass return, ignores drops past A last drop, and skipUnanalyzableNext skips beatless tracks when enabled', t => {
+  const { p, from, to, outgoing, incoming } = playerFixture(t);
+  const gA = makeGrid(128, { downbeat: 0, offset: 0 });
+  const gB = makeGrid(128, { downbeat: 0, offset: 0 });
+  mixmemory.learn(from.id, { grid: gA });
+  mixmemory.learn(to.id, { grid: gB });
+
+  // Case 1: A has a bass-cut -> bass-return at t = 190 s, B has its 1st drop at t = 16 s; mix starts at 180 s (24 s span)
+  p.trackAnalyses.set(from.id, { grid: gA, bpm: 128, bassReturns: [{ time: 190, contrast: 3 }], firstDrop: 30, bands: null });
+  p.trackAnalyses.set(to.id, { grid: gB, bpm: 128, bassReturns: [{ time: 16, contrast: 3 }], firstDrop: 16, bands: null });
+  outgoing.audio.currentTime = 180;
+  p.mixPlan = {
+    loadId: p.loadId, setting: BEATMATCH_STYLE, nextId: to.id, clashKey: '', grid: gA,
+    span: 24, at: 180, bars: 12, choice: { bucket: '120-135:house', style: 'beatmatch', params: { dj: 1, stretch: 1, length: 1 } }
+  };
+  p.prepared = {
+    loadId: p.loadId, from: 0, auto: true, track: to, stream: { track: {} },
+    preroll: { deck: incoming, track: to, done: true, grid: gB, startAt: 0 }
+  };
+  p.startCrossfade();
+  assert.ok(p.fading, 'crossfade launched');
+  // B's 1st drop (16 s) must align to A's bass return (190 - 180 = 10 s into the 24 s mix -> startAt ~ 6 s, bassCenter ~ 10/24 = 0.417)
+  near(p.fading.bassOpts.bassCenter, 10 / 24, 0.03);
+  assert.match(p.fading.reason, /drop-swap/);
+  p.cutFade();
+  p.stopLock();
+
+  // Case 2: Skip unanalyzable tracks option (off by default -> keeps; on -> skips to next track)
+  const skit = { id: 950, title: 'Spoken Skit (No Beat)', duration: 40000 };
+  const third = { id: 951, title: 'Track C (128 BPM)', duration: 200000 };
+  p.queue = [from, skit, third];
+  p.index = 0;
+  p.loadId = 7;
+  const prep = { loadId: p.loadId, from: 0, auto: true, track: skit, stream: { track: {} }, wrap: false, preroll: null };
+  p.prepared = prep;
+  let prepareCalls = 0;
+  t.mock.method(p, 'prepareNext', () => { prepareCalls++; });
+
+  saveSettings({ transitionStyle: BEATMATCH_STYLE, beatmatchSkipNoBeat: false });
+  assert.equal(p.skipUnanalyzableNext(prep), false, 'does not skip beatless track when option is off');
+  assert.equal(p.queue[1], skit);
+
+  saveSettings({ beatmatchSkipNoBeat: true });
+  assert.equal(p.skipUnanalyzableNext(prep), true, 'skips beatless track when option is enabled');
+  assert.equal(p.queue[1], third, 'next track in queue is now the analyzable track');
+  assert.equal(prepareCalls, 1, 'immediately prepares the replacement track');
+  saveSettings({ beatmatchSkipNoBeat: false });
 });

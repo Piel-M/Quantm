@@ -150,6 +150,7 @@ const defaults = {
   beatmatchMaxStretch: DEFAULT_MAX_BRIDGE,   // Seamless DJ: max tempo bridge (+/-8% to +/-16%)
   beatmatchGlide: DEFAULT_GLIDE_PROFILE,     // Seamless DJ: tempo return speed (slow | balanced | brisk)
   beatmatchDualRamp: true,                   // Seamless DJ: dual-deck synchronized tempo ramp during blend
+  beatmatchSkipNoBeat: false,                // Seamless DJ: optionally skip queued tracks with no analyzable BPM
   djDockAuto: true,                          // Auto-open the live Serato-style DJ Deck during transitions
   djWaveStyle: 'serato',                     // DJ Deck waveform style: serato | rekordbox | minimeters | overlay
   transitionTab: true,      // a small tab drops in during a transition and shows the fades (transition-tab.js)
@@ -168,6 +169,7 @@ settings.transitionStyle = transitionStyles().includes(settings.transitionStyle)
 settings.beatmatchMaxStretch = normalizeBridgeStretch(settings.beatmatchMaxStretch);
 settings.beatmatchGlide = normalizeGlideProfile(settings.beatmatchGlide);
 settings.beatmatchDualRamp = settings.beatmatchDualRamp !== false;
+settings.beatmatchSkipNoBeat = settings.beatmatchSkipNoBeat === true;
 settings.djDockAuto = settings.djDockAuto !== false;
 settings.djWaveStyle = normalizeDjWaveStyle(settings.djWaveStyle);
 // 1.2.2-dev.3 saved 'auto' as the default; smooth blend is the default now unless 'auto' was picked on purpose
@@ -180,6 +182,7 @@ export function saveSettings(patch) {
   if ('beatmatchMaxStretch' in patch) patch = { ...patch, beatmatchMaxStretch: normalizeBridgeStretch(patch.beatmatchMaxStretch) };
   if ('beatmatchGlide' in patch) patch = { ...patch, beatmatchGlide: normalizeGlideProfile(patch.beatmatchGlide) };
   if ('beatmatchDualRamp' in patch) patch = { ...patch, beatmatchDualRamp: !!patch.beatmatchDualRamp };
+  if ('beatmatchSkipNoBeat' in patch) patch = { ...patch, beatmatchSkipNoBeat: !!patch.beatmatchSkipNoBeat };
   if ('djDockAuto' in patch) patch = { ...patch, djDockAuto: !!patch.djDockAuto };
   if ('djWaveStyle' in patch) patch = { ...patch, djWaveStyle: normalizeDjWaveStyle(patch.djWaveStyle) };
   if (patch.eq) patch = { ...patch, eq: normalizeEqualizer(patch.eq) };

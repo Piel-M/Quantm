@@ -409,7 +409,7 @@ export function tempoRatio(bpmOut, bpmIn, maxStretch = 0.08) {
  * leadSec < 0 means B's kicks arrive LATE (after A's, e.g. Chromium WSOLA decoder delay).
  * Returns { leadSec, confidence, correlation } or null when either deck lacks clear kicks.
  */
-export function measureKickLead(pairs, periodSec, frameRate = FRAME_RATE) {
+export function measureKickLead(pairs, periodSec, frameRate = FRAME_RATE, maxLagSec = 0.16) {
   if (!Array.isArray(pairs) || pairs.length < 30 || !positive(periodSec) || !positive(frameRate)) return null;
   const pts = [];
   for (const p of pairs) {
@@ -463,8 +463,9 @@ export function measureKickLead(pairs, periodSec, frameRate = FRAME_RATE) {
   };
   if (countPeaks(oa) < 2 || countPeaks(ob) < 2) return null;
 
-  // Search strictly inside +/- 45% of one beat (capped at 220 ms) so we never lock onto a neighboring beat
-  const maxLag = Math.min(Math.floor(Math.min(0.22, periodSec * 0.45) * frameRate), Math.floor(length / 4));
+  // Search strictly inside +/- maxLagSec (default 160 ms, and < 40% of one beat) so we capture real WSOLA/decoder
+  // latency and BPM drift cleanly while staying well below half-beat offbeat false locks (~200-235 ms)
+  const maxLag = Math.min(Math.floor(Math.min(maxLagSec, periodSec * 0.40) * frameRate), Math.floor(length / 4));
   if (maxLag < 2) return null;
 
   const prefixA = new Float64Array(length + 1);
