@@ -13,6 +13,7 @@ const {
   phaseOffsetFrac,
   knobArcPath,
   drawDualWaveforms,
+  snapToNearestKick,
   WAVE_STYLES
 } = await import('../src/js/dj-deck.js');
 const { player } = await import('../src/js/player.js');
@@ -350,4 +351,71 @@ test('djWaveStyle persists valid styles and drawDualWaveforms renders all 4 styl
     drawDualWaveforms(canvas, snap, st.id);
     assert.ok(draws > before + 20, `${st.id} rendered waveform and kicks (${draws - before} draw calls)`);
   }
+});
+
+test('snapToNearestKick snaps onto <200 Hz kick attacks and falls back to beatgrid lines', () => {
+  const rate = 40; // 40 Hz (25 ms per sample), matching track-analyzer.js
+  const low = new Uint8Array(400).fill(12);
+  // Put a strong kick spike at t = 4.00 s (index 160)
+  low[159] = 45;
+  low[160] = 240;
+  low[161] = 150;
+  const deckWithBands = { bands: { low, rate, duration: 10 }, grid: null };
+  // Clicking 60 ms off the kick snaps onto the kick peak
+  near(snapToNearestKick(4.06, deckWithBands), 4.00, 0.03);
+  near(snapToNearestKick(3.94, deckWithBands), 4.00, 0.03);
+
+  // Without bands, falls back to the beatgrid (120 BPM => beats every 0.5 s)
+  const deckGridOnly = { bands: null, grid: { bpm: 120, period: 0.5, offset: 0 } };
+  near(snapToNearestKick(8.46, deckGridOnly), 8.50, 0.001);
+  // Outside snap window: stays untouched
+  near(snapToNearestKick(8.25, deckGridOnly, 0.1), 8.25, 0.001);
+});
+
+test('player.djSnapshot alternates Left A <-> Right B by default and pins to Left A when djAlternateDecks is false', t => {
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  t.mock.method(globalThis, 'setTimeout', () => 0);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    p.fading = null;
+    saveSettings({ djAlternateDecks: true, transitionStyle: 'blend' });
+  });
+  cues._reset(); mixmemory.reset(); mixlearn.reset();
+
+  const a = { id: 8201, title: 'Left Track', duration: 200000 };
+  const b = { id: 8202, title: 'Right Track', duration: 200000 };
+  p.queue = [a, b]; p.index = 0; p.active = 1; p.loadId = 5;
+  for (const deck of p.decks) {
+    Object.assign(deck.audio, {
+      readyState: 4, paused: false, seeking: false, duration: 200, playbackRate: 1, currentTime: 30,
+      pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); }
+    });
+  }
+  p.decks[1].track = a; // active deck is physical slot 1 (Right B)
+  p.decks[0].track = b; // inactive deck is physical slot 0 (Left A)
+  p.normalizer = { ctx: { currentTime: 10 }, addDeck: () => true, setEqualizer() {} };
+  t.mock.method(p.beats, 'grid', () => null);
+  t.mock.method(p, 'waveformOf', () => Promise.resolve(null));
+
+  saveSettings({ djAlternateDecks: true, transitionStyle: 'beatmatch' });
+  const altSnap = p.djSnapshot();
+  assert.equal(altSnap.activeSide, 'B', 'slot 1 plays on physical Right deck B');
+  assert.equal(altSnap.incomingSide, 'A', 'next track loads on physical Left deck A');
+  assert.equal(altSnap.mixDirection, 'B->A');
+  assert.equal(altSnap.deckB.track.id, 8201);
+  assert.equal(altSnap.deckA.track.id, 8202);
+  near(altSnap.crossfader, 1, 1e-6);
+
+  saveSettings({ djAlternateDecks: false });
+  const fixedSnap = p.djSnapshot();
+  assert.equal(fixedSnap.activeSide, 'A', 'when alternation is disabled, active track stays pinned on Left deck A');
+  assert.equal(fixedSnap.incomingSide, 'B');
+  assert.equal(fixedSnap.mixDirection, 'A->B');
+  assert.equal(fixedSnap.deckA.track.id, 8201);
+  assert.equal(fixedSnap.deckB.track.id, 8202);
+  near(fixedSnap.crossfader, 0, 1e-6);
 });

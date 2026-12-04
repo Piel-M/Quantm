@@ -15,7 +15,7 @@ import * as mixlearn from '../mixlearn.js';
 import * as mixpairs from '../mixpairs.js';
 import * as lab from '../lab.js';
 import { styleName } from '../transitions.js';
-import { BRIDGE_CHOICES, GLIDE_PROFILES, isBeatmatchStyle, normalizeBridgeStretch, normalizeGlideProfile } from '../beatmatch.js';
+import { BRIDGE_CHOICES, GLIDE_PROFILES, OUT_HOLD_PROFILES, isBeatmatchStyle, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold } from '../beatmatch.js';
 import * as look from '../appearance.js';
 import { pageHeader, button, toast, avatar, confirmDialog, promptDialog, removeAllDownloads } from '../ui.js';
 import { subscribeUpdates, performUpdate, updateStatusText } from '../updates.js';
@@ -904,9 +904,16 @@ async function autoMixTab(cleanups) {
       Object.values(GLIDE_PROFILES).map(p => ({ id: p.id, label: p.label })),
       normalizeGlideProfile(settings.beatmatchGlide),
       v => saveSettings({ beatmatchGlide: v })),
+    chipRow('Outgoing track hold', 'How long the outgoing track stays audible in the mix after the bass swap before fading out.',
+      Object.values(OUT_HOLD_PROFILES).map(p => ({ id: p.id, label: p.label })),
+      normalizeOutHold(settings.beatmatchOutHold),
+      v => saveSettings({ beatmatchOutHold: v })),
     toggleRow('Dual-deck tempo ramp', 'Glide both songs together during the blend so the incoming song arrives closer to its native BPM without breaking beat lock.',
       settings.beatmatchDualRamp !== false,
       on => saveSettings({ beatmatchDualRamp: on })),
+    toggleRow('Alternate Left / Right decks', 'Keep the incoming track on its side (Left A -> Right B -> Left A) after each mix, like physical dual DJ decks.',
+      settings.djAlternateDecks !== false,
+      on => saveSettings({ djAlternateDecks: on })),
     toggleRow('Skip unanalyzable tracks', 'Automatically skip a queued song when no reliable BPM or beat can be analyzed (e.g. spoken skits or beatless interludes).',
       settings.beatmatchSkipNoBeat === true,
       on => saveSettings({ beatmatchSkipNoBeat: on }))

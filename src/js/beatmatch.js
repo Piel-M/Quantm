@@ -30,7 +30,15 @@ export const GLIDE_PROFILES = Object.freeze({
   brisk: Object.freeze({ id: 'brisk', label: 'Brisk', ratePerSec: 0.005, minSec: 3.5, maxSec: 16 })
 });
 
+export const OUT_HOLD_PROFILES = Object.freeze({
+  short: Object.freeze({ id: 'short', label: 'Short', outStart: 0.50, maxSeconds: 32 }),
+  balanced: Object.freeze({ id: 'balanced', label: 'Balanced', outStart: 0.60, maxSeconds: 36 }),
+  long: Object.freeze({ id: 'long', label: 'Long (default)', outStart: 0.70, maxSeconds: 44 }),
+  extended: Object.freeze({ id: 'extended', label: 'Extended', outStart: 0.78, maxSeconds: 52 })
+});
+
 export const DEFAULT_GLIDE_PROFILE = 'balanced';
+export const DEFAULT_OUT_HOLD = 'long';
 
 const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
 const finite = (value) => Number.isFinite(value);
@@ -38,6 +46,16 @@ const finite = (value) => Number.isFinite(value);
 /** Normalize a saved glide profile name */
 export function normalizeGlideProfile(value) {
   return typeof value === 'string' && Object.hasOwn(GLIDE_PROFILES, value) ? value : DEFAULT_GLIDE_PROFILE;
+}
+
+/** Normalize the outgoing-track hold profile ('short' | 'balanced' | 'long' | 'extended') */
+export function normalizeOutHold(value) {
+  return typeof value === 'string' && Object.hasOwn(OUT_HOLD_PROFILES, value) ? value : DEFAULT_OUT_HOLD;
+}
+
+/** Resolve the outgoing-track hold profile object */
+export function outHoldProfile(value) {
+  return OUT_HOLD_PROFILES[normalizeOutHold(value)];
 }
 
 /** Normalize the user's max tempo-bridge setting: 'any' or a numeric stretch clamped to [0.08, 0.16] */

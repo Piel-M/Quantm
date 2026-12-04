@@ -59,7 +59,10 @@ export const fadeLevel = (fadeIn, t, shape) => {
   const plain = equalPower(fadeIn, t);
   if (!amount) return plain;
   const c = shape.center ?? 0.5;
-  const dj = fadeIn ? Math.sin(smooth(t / (shape.inEnd ?? c)) * Math.PI / 2) : Math.cos(smooth((t - c) / (1 - c)) * Math.PI / 2);
+  const outStart = shape.outStart != null ? Math.max(c, Math.min(0.92, shape.outStart)) : c;
+  const dj = fadeIn
+    ? Math.sin(smooth(t / (shape.inEnd ?? c)) * Math.PI / 2)
+    : Math.cos(smooth((t - outStart) / Math.max(0.05, 1 - outStart)) * Math.PI / 2);
   return plain + (dj - plain) * amount;
 };
 /**
@@ -85,12 +88,19 @@ export const bassLevel = (fadeIn, t, width = 0.2, center = 0.5, keepBoth = false
  * `hold` ({ until, depth }, Auto mix's vocal handling) keeps the incoming mids down at `depth` dB until `until`
  * (0..1 of the blend) whatever the amount, when the outgoing song is still singing; the deeper of the two applies.
  */
-export const eqLevels = (fadeIn, t, amount = 0, center = 0.5, hold = null) => {
+export const eqLevels = (fadeIn, t, amount = 0, center = 0.5, hold = null, outStart = null) => {
   const a = Math.min(1, Math.max(0, Number(amount) || 0));
   const held = fadeIn && hold && hold.until > 0 ? (Number(hold.depth) || -12) * (1 - smooth((t - hold.until + 0.12) / 0.12)) : 0;
   if (!a) return { mid: held, high: 0 };
-  const high = fadeIn ? 1 - smooth((t - 0.1) / 0.2) : smooth((t - 0.65) / 0.3);
-  const mid = fadeIn ? 1 - smooth((t - (center - 0.05)) / 0.15) : smooth((t - center) / 0.35);
+  if (outStart == null) {
+    const high = fadeIn ? 1 - smooth((t - 0.1) / 0.2) : smooth((t - 0.65) / 0.3);
+    const mid = fadeIn ? 1 - smooth((t - (center - 0.05)) / 0.15) : smooth((t - center) / 0.35);
+    return { mid: Math.min(MID_DIP * mid * a, held), high: HIGH_DIP * high * a };
+  }
+  const os = Math.max(center, Math.min(0.9, outStart));
+  const highStart = Math.max(0.65, os + (1 - os) * 0.25);
+  const high = fadeIn ? 1 - smooth((t - 0.1) / 0.2) : smooth((t - highStart) / Math.max(0.1, 1 - highStart));
+  const mid = fadeIn ? 1 - smooth((t - (center - 0.05)) / 0.15) : smooth((t - os) / Math.max(0.12, 1 - os));
   return { mid: Math.min(MID_DIP * mid * a, held), high: HIGH_DIP * high * a };
 };
 
@@ -319,19 +329,19 @@ export class Normalizer {
 
   /** The deck's mid and high bands over the rest of a blend (swapBass calls it) */
   swapEq(deck, fadeIn, seconds, from, opts) {
-    const amount = opts?.eq, center = opts?.center ?? 0.5, hold = opts?.midHold, now = this.ctx.currentTime;
+    const amount = opts?.eq, center = opts?.center ?? 0.5, hold = opts?.midHold, outStart = opts?.outStart ?? null, now = this.ctx.currentTime;
     const bands = [['mid', deck.mid.gain], ['high', deck.high.gain]];
     for (const [band, param] of bands) {
       param.cancelScheduledValues(now);
-      param.setValueAtTime(eqLevels(fadeIn, from, amount, center, hold)[band], now);
+      param.setValueAtTime(eqLevels(fadeIn, from, amount, center, hold, outStart)[band], now);
     }
     if (!(amount || (fadeIn && hold)) || seconds <= 0 || from >= 1) {
-      for (const [band, param] of bands) param.setValueAtTime(eqLevels(fadeIn, 1, amount, center, hold)[band], now);
+      for (const [band, param] of bands) param.setValueAtTime(eqLevels(fadeIn, 1, amount, center, hold, outStart)[band], now);
       return;
     }
     const curves = { mid: new Float32Array(CURVE_POINTS), high: new Float32Array(CURVE_POINTS) };
     for (let i = 0; i < CURVE_POINTS; i++) {
-      const levels = eqLevels(fadeIn, from + (1 - from) * i / (CURVE_POINTS - 1), amount, center, hold);
+      const levels = eqLevels(fadeIn, from + (1 - from) * i / (CURVE_POINTS - 1), amount, center, hold, outStart);
       curves.mid[i] = levels.mid;
       curves.high[i] = levels.high;
     }
@@ -348,7 +358,7 @@ export class Normalizer {
     param.cancelScheduledValues(now);
     param.setValueAtTime(progress == null ? 0 : bassLevel(fadeIn, Math.min(1, Math.max(0, progress)), width, opts?.bassCenter ?? opts?.center ?? 0.5, !!opts?.keepBoth), now);
     const levels = progress == null ? { mid: 0, high: 0 } :
-      eqLevels(fadeIn, Math.min(1, Math.max(0, progress)), opts?.eq, opts?.center ?? 0.5, opts?.midHold);
+      eqLevels(fadeIn, Math.min(1, Math.max(0, progress)), opts?.eq, opts?.center ?? 0.5, opts?.midHold, opts?.outStart ?? null);
     deck.mid.gain.cancelScheduledValues(now);
     deck.mid.gain.setValueAtTime(levels.mid, now);
     deck.high.gain.cancelScheduledValues(now);

@@ -22,12 +22,32 @@ test('mix points round-trip through storage and clear back to defaults', async (
   cues._reset();
   cues.setMixIn(5, 12.345);
   cues.setMixOut(5, 190);
-  assert.deepEqual(cues.getCues(5), { cues: [], mixIn: 12.35, mixOut: 190 });
+  assert.deepEqual(cues.getCues(5), { cues: [], mixIn: 12.35, mixOut: 190, dropIn: null, dropOut: null });
   const saved = JSON.parse(localStorage.getItem('quantm.cues'));
   assert.equal(saved.tracks['5'].mixOut, 190);
   cues.setMixIn(5, null);
   cues.setMixOut(5, null);
-  assert.deepEqual(cues.getCues(5), { cues: [], mixIn: null, mixOut: null });
+  assert.deepEqual(cues.getCues(5), { cues: [], mixIn: null, mixOut: null, dropIn: null, dropOut: null });
+});
+
+test('manual drop points (dropIn / dropOut) persist across sessions, emit change events, and clear back to null', () => {
+  cues._reset();
+  const seen = [];
+  const off = cues.cueEvents.on('change', id => seen.push(id));
+  cues.setDropIn(42, 31.876);
+  cues.setDropOut(42, 184.254);
+  off();
+  assert.deepEqual(seen, [42, 42]);
+  assert.deepEqual(cues.getCues(42), { cues: [], mixIn: null, mixOut: null, dropIn: 31.88, dropOut: 184.25 });
+  const saved = JSON.parse(localStorage.getItem('quantm.cues'));
+  assert.equal(saved.tracks['42'].dropIn, 31.88);
+  assert.equal(saved.tracks['42'].dropOut, 184.25);
+
+  cues.setDropIn(42, null);
+  cues.setDropOut(42, null);
+  assert.deepEqual(cues.getCues(42), { cues: [], mixIn: null, mixOut: null, dropIn: null, dropOut: null });
+  const afterClear = JSON.parse(localStorage.getItem('quantm.cues'));
+  assert.equal(afterClear.tracks['42'], undefined, 'empty track record is pruned cleanly');
 });
 
 test('transitionFor: song points, pair overrides and fade defaults', () => {

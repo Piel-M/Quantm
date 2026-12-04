@@ -43,7 +43,7 @@ const time = (t) => {
 
 function entry(id) {
   const key = String(id);
-  if (!data.tracks[key]) data.tracks[key] = { cues: [], mixIn: null, mixOut: null };
+  if (!data.tracks[key]) data.tracks[key] = { cues: [], mixIn: null, mixOut: null, dropIn: null, dropOut: null };
   data.tracks[key].at = Date.now();
   return data.tracks[key];
 }
@@ -51,13 +51,14 @@ function entry(id) {
 /** Clean up an entry that no longer holds anything */
 function tidy(id) {
   const e = data.tracks[String(id)];
-  if (e && !e.cues.length && e.mixIn == null && e.mixOut == null) delete data.tracks[String(id)];
+  if (e && !e.cues.length && e.mixIn == null && e.mixOut == null && e.dropIn == null && e.dropOut == null) delete data.tracks[String(id)];
 }
 
-/** { cues: [{ t, label }], mixIn, mixOut } for a song (empty when nothing is set) */
+/** { cues: [{ t, label }], mixIn, mixOut, dropIn, dropOut } for a song (empty when nothing is set) */
 export function getCues(id) {
   const e = data.tracks[String(id)];
-  return e ? { cues: e.cues.slice(), mixIn: e.mixIn, mixOut: e.mixOut } : { cues: [], mixIn: null, mixOut: null };
+  return e ? { cues: e.cues.slice(), mixIn: e.mixIn ?? null, mixOut: e.mixOut ?? null, dropIn: e.dropIn ?? null, dropOut: e.dropOut ?? null }
+    : { cues: [], mixIn: null, mixOut: null, dropIn: null, dropOut: null };
 }
 
 /** Add a cue point (kept sorted by time). Returns its number (1-9), or 0 when full */
@@ -100,6 +101,22 @@ export function setMixIn(id, t) {
 export function setMixOut(id, t) {
   const e = entry(id);
   e.mixOut = t == null ? null : time(t);
+  tidy(id);
+  persist(id);
+}
+
+/** Manual incoming drop point (where this track's main drop lands when entering as Deck B; null = auto) */
+export function setDropIn(id, t) {
+  const e = entry(id);
+  e.dropIn = t == null ? null : time(t);
+  tidy(id);
+  persist(id);
+}
+
+/** Manual outgoing drop/cut point (where bass & focus hand over to the incoming track; null = auto) */
+export function setDropOut(id, t) {
+  const e = entry(id);
+  e.dropOut = t == null ? null : time(t);
   tidy(id);
   persist(id);
 }

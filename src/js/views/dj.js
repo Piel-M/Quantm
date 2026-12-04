@@ -7,6 +7,8 @@ import { h, clear, artwork, duration } from '../dom.js';
 import { player } from '../player.js';
 import { settings, saveSettings, store } from '../store.js';
 import { createDjConsole, getDjDock } from '../dj-deck.js';
+import { OUT_HOLD_PROFILES, normalizeOutHold } from '../beatmatch.js';
+import * as cues from '../cues.js';
 import { isLocked, openInSoundCloud } from '../ui.js';
 
 const QUICK_STYLES = [
@@ -15,23 +17,47 @@ const QUICK_STYLES = [
   { id: 'auto', label: 'Auto' },
   { id: 'dropcut', label: 'Drop cut' }
 ];
+const HOLD_ORDER = ['short', 'balanced', 'long', 'extended'];
 
 export async function render(page) {
   const cleanups = [];
   document.documentElement.setAttribute('data-dj-booth', '');
   getDjDock()?.close();
 
-  const consoleView = createDjConsole(player, { mode: 'booth' });
+  // Live Crate (embedded beside the mixer so the full DJ Booth fits cleanly with zero page scroll)
+  const crateList = h('div.dj-crate-list', { role: 'list' });
+  const crateCount = h('span.muted.small');
+  const crateSection = h('section.dj-crate',
+    h('header.dj-crate-head', h('h2', 'Up next'), crateCount),
+    crateList);
 
-  // Quick controls strip (Auto mix toggle, style switcher, settings link)
+  const consoleView = createDjConsole(player, { mode: 'booth', sidePanel: crateSection });
+
+  // Compact single-row toolbar (Auto mix, style switcher, deck alternation, outgoing hold, skip no-BPM, settings)
   const autoToggle = h('button.dj-chip', {
     type: 'button',
     onclick: () => saveSettings({ autoMix: settings.autoMix !== true })
   }, 'Auto mix');
 
+  const altDecksToggle = h('button.dj-chip', {
+    type: 'button',
+    title: 'Alterner automatiquement Deck A (gauche) et Deck B (droite) à chaque transition',
+    onclick: () => saveSettings({ djAlternateDecks: settings.djAlternateDecks === false })
+  }, 'Alternance A/B');
+
+  const holdToggle = h('button.dj-chip', {
+    type: 'button',
+    title: 'Durée de maintien de la track sortante dans le mix (cliquer pour changer)',
+    onclick: () => {
+      const cur = normalizeOutHold(settings.beatmatchOutHold);
+      const next = HOLD_ORDER[(HOLD_ORDER.indexOf(cur) + 1) % HOLD_ORDER.length];
+      saveSettings({ beatmatchOutHold: next });
+    }
+  }, 'Sortante: Long');
+
   const skipNoBpmToggle = h('button.dj-chip', {
     type: 'button',
-    title: 'Automatically skip queued tracks with no analyzable BPM (Seamless DJ)',
+    title: 'Passer automatiquement les morceaux sans BPM analysable (Seamless DJ)',
     onclick: () => saveSettings({ beatmatchSkipNoBeat: settings.beatmatchSkipNoBeat !== true })
   }, 'Skip no-BPM');
 
@@ -43,14 +69,29 @@ export async function render(page) {
 
   const syncControls = () => {
     const on = settings.autoMix === true;
+    const isBm = on && settings.transitionStyle === 'beatmatch';
     const skipOn = settings.beatmatchSkipNoBeat === true;
+    const altOn = settings.djAlternateDecks !== false;
+    const holdId = normalizeOutHold(settings.beatmatchOutHold);
+    const holdLabel = OUT_HOLD_PROFILES[holdId].label.replace(' (default)', '');
+
     autoToggle.classList.toggle('active', on);
     autoToggle.setAttribute('aria-pressed', String(on));
     autoToggle.textContent = on ? 'Auto mix: On' : 'Auto mix: Off';
-    skipNoBpmToggle.hidden = !(on && settings.transitionStyle === 'beatmatch');
+
+    altDecksToggle.classList.toggle('active', altOn);
+    altDecksToggle.setAttribute('aria-pressed', String(altOn));
+    altDecksToggle.textContent = altOn ? 'A ↔ B: On' : 'A ↔ B: Fixe';
+
+    holdToggle.hidden = !isBm;
+    holdToggle.classList.toggle('active', holdId === 'long' || holdId === 'extended');
+    holdToggle.textContent = `Sortante: ${holdLabel}`;
+
+    skipNoBpmToggle.hidden = !isBm;
     skipNoBpmToggle.classList.toggle('active', skipOn);
     skipNoBpmToggle.setAttribute('aria-pressed', String(skipOn));
     skipNoBpmToggle.textContent = skipOn ? 'Skip no-BPM: On' : 'Skip no-BPM';
+
     styleChips.forEach(chip => {
       const active = on && settings.transitionStyle === chip.dataset.style;
       chip.classList.toggle('active', active);
@@ -61,18 +102,15 @@ export async function render(page) {
   cleanups.push(store.on('settings', syncControls));
 
   const toolbar = h('div.dj-booth-bar',
-    h('div.dj-booth-title',
-      h('h1', 'DJ Booth'),
-      h('span.muted.small', 'Live beatmatch, EQ and tempo glide')),
+    h('div.dj-booth-title', h('h1', 'DJ Booth')),
     h('div.dj-booth-controls',
       autoToggle,
-      skipNoBpmToggle,
       h('div.dj-chip-group', styleChips),
-      h('a.btn.btn-outline.btn-sm', { href: '#/settings/automix' }, 'Auto mix settings')));
+      altDecksToggle,
+      holdToggle,
+      skipNoBpmToggle,
+      h('a.btn.btn-outline.btn-sm', { href: '#/settings/automix' }, 'Settings')));
 
-  // Live Crate (upcoming queue with BPM & blend notes)
-  const crateList = h('div.dj-crate-list', { role: 'list' });
-  const crateCount = h('span.muted.small');
   let crateSig = '';
 
   const renderCrate = () => {
@@ -80,42 +118,51 @@ export async function render(page) {
     const start = Math.max(0, player.index);
     const slice = queue.slice(start, start + 40);
     const snap = player.djSnapshot?.();
+    const activeSide = snap?.activeSide || 'A';
+    const nextSide = snap?.incomingSide || 'B';
+    const outDeckSnap = activeSide === 'B' ? snap?.deckB : snap?.deckA;
+    const inDeckSnap = activeSide === 'B' ? snap?.deckA : snap?.deckB;
+
     const rows = slice.map((track, offset) => {
       const idx = start + offset;
       const current = idx === player.index;
       const next = idx === player.index + 1;
       const feat = player.mixFeatures?.(track);
-      const liveBpm = current ? snap?.deckA?.nativeBpm : next ? snap?.deckB?.nativeBpm : null;
+      const liveBpm = current ? outDeckSnap?.nativeBpm : next ? inDeckSnap?.nativeBpm : null;
       const bpm = liveBpm || feat?.bpm || null;
       const scanning = next && !bpm && snap?.state === 'preroll';
       const note = offset > 0 ? player.blendNote?.(idx - 1) : null;
-      return { track, idx, offset, current, next, bpm, scanning, note };
+      const c = cues.getCues(track.id);
+      const hasDrop = c.dropIn != null || c.dropOut != null;
+      const side = current ? activeSide : next ? nextSide : null;
+      return { track, idx, offset, current, next, side, bpm, scanning, note, hasDrop };
     });
-    const sig = `${player.index}|${player.shuffleMode}|${rows.map(r => `${r.track.id}:${r.bpm ? Math.round(r.bpm * 10) : r.scanning ? 's' : ''}:${r.note?.text || ''}`).join(',')}`;
+    const sig = `${player.index}|${activeSide}|${player.shuffleMode}|${rows.map(r => `${r.track.id}:${r.bpm ? Math.round(r.bpm * 10) : r.scanning ? 's' : ''}:${r.hasDrop ? 'd' : ''}:${r.note?.text || ''}`).join(',')}`;
     if (sig === crateSig) return;
     crateSig = sig;
     clear(crateList);
-    crateCount.textContent = `${Math.max(0, queue.length - start)} tracks in queue`;
+    crateCount.textContent = `${Math.max(0, queue.length - start)} tracks`;
     if (!rows.length) {
       crateList.append(h('p.muted.small.dj-crate-empty', 'Queue is empty. Play a playlist or track to load the decks.'));
       return;
     }
-    rows.forEach(({ track, idx, offset, current, next, bpm, scanning, note }) => {
+    rows.forEach(({ track, idx, offset, current, next, side, bpm, scanning, note, hasDrop }) => {
       const locked = isLocked(track);
       const art = h('span.dj-crate-art');
       const src = artwork(track.artwork_url || track.user?.avatar_url, 't120x120');
       if (src) art.append(h('img', { src, alt: '', loading: 'lazy' }));
-      crateList.append(h('button.dj-crate-row' + (current ? '.current' : next ? '.next' : ''), {
+      const sideCls = side === 'A' ? '.side-a' : side === 'B' ? '.side-b' : '';
+      crateList.append(h('button.dj-crate-row' + (current ? '.current' : next ? '.next' : '') + sideCls, {
         type: 'button',
         role: 'listitem',
         onclick: () => locked ? openInSoundCloud(track) : player.jump(idx)
       },
-      h('span.dj-crate-idx', current ? 'A' : next ? 'B' : String(offset + 1)),
+      h('span.dj-crate-idx', side || String(offset + 1)),
       art,
       h('span.dj-crate-info',
         h('span.dj-crate-name', track.title || 'Untitled'),
         h('span.dj-crate-artist', track.user?.username || '')),
-      note ? h('span.dj-crate-note' + (note.ok === true ? '.good' : note.ok === false ? '.warn' : ''), note.text) : h('span.dj-crate-note'),
+      hasDrop ? h('span.dj-crate-drop', 'DROP') : note ? h('span.dj-crate-note' + (note.ok === true ? '.good' : note.ok === false ? '.warn' : ''), note.text) : h('span.dj-crate-note'),
       h('span.dj-crate-bpm', bpm ? `${Math.round(bpm)} BPM` : scanning ? 'Scan…' : '—'),
       h('span.dj-crate-dur', duration(track.duration))));
     });
@@ -123,14 +170,11 @@ export async function render(page) {
 
   renderCrate();
   for (const ev of ['queue', 'track', 'modes', 'automix']) cleanups.push(player.on(ev, renderCrate));
+  cleanups.push(cues.cueEvents.on('change', renderCrate));
   const crateTimer = setInterval(renderCrate, 1000);
   cleanups.push(() => clearInterval(crateTimer));
 
-  const crateSection = h('section.dj-crate',
-    h('header.dj-crate-head', h('h2', 'Up next'), crateCount),
-    crateList);
-
-  page.append(h('div.dj-booth-page', toolbar, consoleView.el, crateSection));
+  page.append(h('div.dj-booth-page', toolbar, consoleView.el));
   consoleView.start();
 
   return () => {

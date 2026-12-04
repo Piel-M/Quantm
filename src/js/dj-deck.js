@@ -12,6 +12,7 @@ import { icon } from './icons.js';
 import { settings, saveSettings, store } from './store.js';
 import { FILTER_OPEN, FILTER_END } from './transitions.js';
 import { go } from './ui.js';
+import * as cues from './cues.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const SCOPE_WINDOW_SEC = 12; // +-6 s visible around the centered playhead
@@ -124,6 +125,41 @@ function sampleBandsAt(bands, mediaTime) {
   };
 }
 
+/** Snap a candidate drop timestamp (seconds) to the nearest < 200 Hz kick attack (or beat line) within +/- 120 ms. */
+export function snapToNearestKick(t, deck, windowSec = 0.12) {
+  if (!Number.isFinite(t) || t < 0) return 0;
+  const b = deck?.bands;
+  if (b?.low?.length > 4 && b.rate > 0) {
+    const i0 = Math.max(2, Math.floor((t - windowSec) * b.rate));
+    const i1 = Math.min(b.low.length - 2, Math.ceil((t + windowSec) * b.rate));
+    let bestIdx = -1, bestScore = 0;
+    for (let i = i0; i <= i1; i++) {
+      const curr = b.low[i];
+      const prev = Math.min(b.low[i - 1], b.low[i - 2]);
+      const rise = curr - prev;
+      if (curr >= 50 && rise >= 16 && curr >= b.low[i - 1] && curr >= b.low[i + 1]) {
+        const dist = Math.abs(i / b.rate - t);
+        const score = (rise + curr * 0.35) / (1 + dist * 6);
+        if (score > bestScore) { bestScore = score; bestIdx = i; }
+      }
+    }
+    if (bestIdx >= 0) return Math.round((bestIdx / b.rate) * 100) / 100;
+  }
+  if (deck?.grid?.period > 0) {
+    const origin = finite(deck.grid.downbeat) ? deck.grid.downbeat : (deck.grid.offset || 0);
+    const nearest = origin + Math.round((t - origin) / deck.grid.period) * deck.grid.period;
+    if (Math.abs(nearest - t) <= windowSec && nearest >= 0) return Math.round(nearest * 100) / 100;
+  }
+  return Math.round(t * 100) / 100;
+}
+
+const formatPreciseTime = sec => {
+  if (!Number.isFinite(sec) || sec < 0) return '--:--.--';
+  const m = Math.floor(sec / 60);
+  const s = sec - m * 60;
+  return `${m}:${s < 10 ? '0' : ''}${s.toFixed(2)}`;
+};
+
 /** Authentic Serato DJ Pro RGB frequency color: Red = Lows/Kicks, Green = Mids/Vocals, Blue = Highs/Hats. */
 function seratoRgbColor(low, mid, high) {
   const rRaw = low * 1.25;
@@ -185,7 +221,8 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   const playheadX = cssW / 2;
   const pxPerSec = cssW / SCOPE_WINDOW_SEC;
   const halfWin = SCOPE_WINDOW_SEC / 2;
-  const biasB = snap.state === 'mixing' ? (snap.audioPhaseBiasSec || 0) : 0;
+  const biasA = snap.state === 'mixing' && snap.incomingSide === 'A' ? (snap.audioPhaseBiasSec || 0) : 0;
+  const biasB = snap.state === 'mixing' && snap.incomingSide !== 'A' ? (snap.audioPhaseBiasSec || 0) : 0;
 
   if (mode === 'minimeters') {
     // MiniMeters dB gridlines (0, -6, -12 dB) + subtle 1-second time markers
@@ -225,25 +262,31 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     }
   }
 
-  // Upcoming 1st drop marker on Deck B when known
-  if (snap.deckB?.track && finite(snap.deckB.firstDrop)) {
-    const rateB = snap.deckB.rate || 1;
-    const dtDrop = (snap.deckB.firstDrop - (snap.deckB.time || 0)) / rateB - biasB;
-    if (dtDrop >= -0.2 && dtDrop <= halfWin) {
-      const dx = playheadX + dtDrop * pxPerSec;
-      const top = mode === 'overlay' ? 0 : midY + 1;
-      const h = mode === 'overlay' ? cssH : midY - 1;
-      ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(dx, top);
-      ctx.lineTo(dx, top + h);
-      ctx.stroke();
-      ctx.fillStyle = 'rgba(250, 204, 21, 0.92)';
-      ctx.font = '700 8px system-ui, -apple-system, sans-serif';
-      ctx.fillText('DROP', dx + 3, top + 10);
-    }
-  }
+  // Drop markers on both decks (manual DROP IN / DROP OUT + auto-detected 1st drop)
+  const drawDropPin = (deck, dropTime, label, color, top, laneH, shiftRealSec) => {
+    if (!deck?.track || !finite(dropTime)) return;
+    const rate = deck.rate || 1;
+    const dtDrop = (dropTime - (deck.time || 0)) / rate - shiftRealSec;
+    if (dtDrop < -halfWin || dtDrop > halfWin) return;
+    const dx = playheadX + dtDrop * pxPerSec;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(dx, top);
+    ctx.lineTo(dx, top + laneH);
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.font = '700 8px system-ui, -apple-system, sans-serif';
+    ctx.fillText(label, dx + 3, top + 10);
+    ctx.restore();
+  };
+  const topA = 0, hA = mode === 'overlay' ? cssH : midY - 1;
+  const topB = mode === 'overlay' ? 0 : midY + 1, hB = mode === 'overlay' ? cssH : midY - 1;
+  if (snap.deckA?.dropOut != null && !snap.deckA.isIncoming) drawDropPin(snap.deckA, snap.deckA.dropOut, 'DROP OUT', '#fb7185', topA, hA, biasA);
+  if (snap.deckB?.dropOut != null && !snap.deckB.isIncoming) drawDropPin(snap.deckB, snap.deckB.dropOut, 'DROP OUT', '#fb7185', topB, hB, biasB);
+  if (snap.deckA?.isIncoming && finite(snap.deckA.firstDrop)) drawDropPin(snap.deckA, snap.deckA.firstDrop, snap.deckA.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topA, hA, biasA);
+  if (snap.deckB?.isIncoming && finite(snap.deckB.firstDrop)) drawDropPin(snap.deckB, snap.deckB.firstDrop, snap.deckB.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topB, hB, biasB);
 
   // Sample pre-rolled kick envelope (media-time indexed) at mediaTime for Deck B fallback
   const sampleKickEnv = (samples, mediaTime, maxVal) => {
@@ -348,8 +391,8 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     const centerY = topY + laneH / 2;
     const maxAmp = laneH * 0.44;
     const active = !!deck.track;
-    const alpha = !active ? 0.15 : isDeckB && snap.state === 'standby' ? 0.62 : 0.52 + 0.48 * clamp(deck.telemetry?.fade ?? 1, 0, 1);
-    const shift = isDeckB ? biasB : 0;
+    const alpha = !active ? 0.15 : deck.isIncoming && snap.state === 'standby' ? 0.62 : 0.52 + 0.48 * clamp(deck.telemetry?.fade ?? 1, 0, 1);
+    const shift = isDeckB ? biasB : biasA;
 
     drawBeatgrid(deck, topY, laneH, shift);
 
@@ -623,7 +666,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   }
 
   // 2) Future real <200Hz kicks on Deck A & Deck B from full offline analysis (or preroll kicks on B)
-  const futBandsA = futureBandKicks(snap.deckA, 0);
+  const futBandsA = futureBandKicks(snap.deckA, biasA);
   const futBandsB = futureBandKicks(snap.deckB, biasB);
   let futureCoveredA = 0;
   let futureCoveredB = 0;
@@ -651,7 +694,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   }
 
   // 3) Fallback projected future kicks for any uncovered span (before offline analysis finishes)
-  drawFutureProjectedKicks(snap.deckA, -1, '#7dd3fc', 0, futureCoveredA);
+  drawFutureProjectedKicks(snap.deckA, -1, '#7dd3fc', biasA, futureCoveredA);
   drawFutureProjectedKicks(snap.deckB, +1, '#fde047', biasB, futureCoveredB);
 
   if (hasLiveA || hasLiveB || futureCoveredA > 0 || futureCoveredB > 0 || snap.deckA.grid?.period > 0 || snap.deckB.grid?.period > 0) {
@@ -842,6 +885,354 @@ function makePlatter(letter, deckClass) {
   };
 }
 
+// ---- Interactive Manual Drop Editor (Overview + Zoomed Kick-Aligned Waveform + Precision Nudges) ----
+
+function makeDropEditor(player) {
+  let targetKind = 'in'; // 'out' = active outgoing track's DROP OUT, 'in' = next incoming track's DROP IN
+  let snapKick = true;
+  let lastSnap = null;
+  let viewCenter = null; // media seconds centered in zoomed waveform
+  let lastTargetTrackId = null;
+
+  const btnOut = h('button.dj-drop-tab', { type: 'button', onclick: () => selectTarget('out') }, 'Sortante · DROP OUT');
+  const btnIn = h('button.dj-drop-tab.active', { type: 'button', onclick: () => selectTarget('in') }, 'Suivante · DROP IN');
+  const trackLabel = h('span.dj-drop-track');
+  const timeBadge = h('span.dj-drop-time', '--:--.--');
+  const modePill = h('span.dj-drop-pill', 'Auto');
+  const overviewCanvas = h('canvas.dj-drop-overview', { title: 'Cliquer ou glisser pour naviguer dans tout le morceau' });
+  const zoomCanvas = h('canvas.dj-drop-zoom', { title: 'Cliquer ou glisser pour placer le drop exactement sur un kick' });
+
+  const getDeck = snap => {
+    if (!snap) return null;
+    const outDeck = snap.activeSide === 'B' ? snap.deckB : snap.deckA;
+    const inDeck = snap.activeSide === 'B' ? snap.deckA : snap.deckB;
+    return targetKind === 'out' ? outDeck : inDeck;
+  };
+
+  const getSavedDrop = deck => {
+    if (!deck?.track) return null;
+    const saved = cues.getCues(deck.track.id);
+    return targetKind === 'out' ? saved.dropOut : saved.dropIn;
+  };
+
+  const getEffectiveDrop = deck => {
+    const manual = getSavedDrop(deck);
+    if (manual != null) return { t: manual, manual: true };
+    if (targetKind === 'out') {
+      const auto = deck?.autoDropOut ?? (deck?.duration > 30 ? Math.max(0, deck.duration - 24) : null);
+      return auto != null ? { t: auto, manual: false } : { t: deck?.time || 0, manual: false };
+    }
+    const auto = deck?.firstDrop ?? (deck?.duration > 20 ? Math.min(30, deck.duration * 0.18) : 0);
+    return { t: auto, manual: false };
+  };
+
+  const commitDrop = (t, { useSnap = snapKick } = {}) => {
+    const deck = getDeck(lastSnap);
+    if (!deck?.track || !(deck.duration > 0)) return;
+    let clamped = clamp(t, 0, Math.max(0, deck.duration - 0.5));
+    if (useSnap) clamped = snapToNearestKick(clamped, deck);
+    if (targetKind === 'out') cues.setDropOut(deck.track.id, clamped);
+    else cues.setDropIn(deck.track.id, clamped);
+    viewCenter = clamped;
+    player.mixPlan = null;
+    player.emit('automix');
+    draw();
+  };
+
+  const nudgeDrop = deltaSec => {
+    const deck = getDeck(lastSnap);
+    if (!deck?.track) return;
+    const cur = getEffectiveDrop(deck).t;
+    commitDrop(cur + deltaSec, { useSnap: false });
+  };
+
+  const clearDrop = () => {
+    const deck = getDeck(lastSnap);
+    if (!deck?.track) return;
+    if (targetKind === 'out') cues.setDropOut(deck.track.id, null);
+    else cues.setDropIn(deck.track.id, null);
+    viewCenter = null;
+    player.mixPlan = null;
+    player.emit('automix');
+    draw();
+  };
+
+  const selectTarget = kind => {
+    targetKind = kind;
+    viewCenter = null;
+    btnOut.classList.toggle('active', kind === 'out');
+    btnIn.classList.toggle('active', kind === 'in');
+    draw();
+  };
+
+  const snapBtn = h('button.dj-drop-btn.active', {
+    type: 'button',
+    title: 'Aimante automatiquement le jalon sur le kick le plus proche',
+    onclick: () => {
+      snapKick = !snapKick;
+      snapBtn.classList.toggle('active', snapKick);
+      snapBtn.setAttribute('aria-pressed', String(snapKick));
+    }
+  }, 'Snap kick');
+
+  const previewBtn = h('button.dj-drop-btn', {
+    type: 'button',
+    title: 'Écouter 2 s avant ce point sur le morceau en cours',
+    onclick: () => {
+      const deck = getDeck(lastSnap);
+      if (!deck?.track || targetKind !== 'out') return;
+      const t = Math.max(0, getEffectiveDrop(deck).t - 2);
+      player.seek(t);
+    }
+  }, 'Écouter -2s');
+
+  const controls = h('div.dj-drop-controls',
+    h('div.dj-drop-nudge-group',
+      h('button.dj-drop-btn', { type: 'button', onclick: () => { const d = getDeck(lastSnap); nudgeDrop(-(d?.grid?.period ? d.grid.period * 4 : 2)); } }, '-1 bar'),
+      h('button.dj-drop-btn', { type: 'button', onclick: () => { const d = getDeck(lastSnap); nudgeDrop(-(d?.grid?.period || 0.5)); } }, '-1 beat'),
+      h('button.dj-drop-btn', { type: 'button', onclick: () => nudgeDrop(-0.025) }, '-25ms'),
+      timeBadge,
+      modePill,
+      h('button.dj-drop-btn', { type: 'button', onclick: () => nudgeDrop(0.025) }, '+25ms'),
+      h('button.dj-drop-btn', { type: 'button', onclick: () => { const d = getDeck(lastSnap); nudgeDrop(d?.grid?.period || 0.5); } }, '+1 beat'),
+      h('button.dj-drop-btn', { type: 'button', onclick: () => { const d = getDeck(lastSnap); nudgeDrop(d?.grid?.period ? d.grid.period * 4 : 2); } }, '+1 bar')),
+    h('div.dj-drop-act-group',
+      h('button.dj-drop-btn.primary', {
+        type: 'button',
+        title: 'Poser le jalon à la position de lecture actuelle',
+        onclick: () => { const d = getDeck(lastSnap); if (d?.track) commitDrop(d.time || 0); }
+      }, 'Poser ici'),
+      snapBtn,
+      previewBtn,
+      h('button.dj-drop-btn', { type: 'button', title: 'Effacer le drop manuel et revenir en détection auto', onclick: clearDrop }, 'Auto')));
+
+  const el = h('div.dj-drop-editor', { hidden: true },
+    h('div.dj-drop-head',
+      h('div.dj-drop-tabs', btnOut, btnIn),
+      trackLabel,
+      h('span.dj-drop-hint', 'Cliquer / glisser sur les kicks pour poser le jalon')),
+    overviewCanvas,
+    zoomCanvas,
+    controls);
+
+  // Pointer drag helpers on overview (full track) and zoom (+/- 5 s detailed kick view)
+  const bindDrag = (canvas, toTime) => {
+    let dragging = false;
+    const handle = ev => {
+      const rect = canvas.getBoundingClientRect();
+      if (!(rect.width > 0)) return;
+      const frac = clamp((ev.clientX - rect.left) / rect.width, 0, 1);
+      const t = toTime(frac);
+      if (t != null) commitDrop(t);
+    };
+    canvas.addEventListener('pointerdown', ev => {
+      dragging = true;
+      canvas.setPointerCapture?.(ev.pointerId);
+      handle(ev);
+    });
+    canvas.addEventListener('pointermove', ev => { if (dragging) handle(ev); });
+    canvas.addEventListener('pointerup', () => { dragging = false; });
+    canvas.addEventListener('pointercancel', () => { dragging = false; });
+  };
+
+  bindDrag(overviewCanvas, frac => {
+    const deck = getDeck(lastSnap);
+    return deck?.duration > 0 ? frac * deck.duration : null;
+  });
+  bindDrag(zoomCanvas, frac => {
+    const deck = getDeck(lastSnap);
+    if (!deck?.duration) return null;
+    const center = viewCenter ?? getEffectiveDrop(deck).t;
+    const win = 10; // +/- 5 s around center
+    return clamp(center + (frac - 0.5) * win, 0, deck.duration);
+  });
+
+  function draw() {
+    if (el.hidden) return;
+    const deck = getDeck(lastSnap);
+    previewBtn.hidden = targetKind !== 'out';
+    if (!deck?.track) {
+      trackLabel.textContent = targetKind === 'out' ? 'Aucune track en cours' : 'Aucune track suivante';
+      timeBadge.textContent = '--:--.--';
+      modePill.textContent = '—';
+      modePill.dataset.manual = 'false';
+      return;
+    }
+    const key = `${targetKind}:${deck.track.id}`;
+    if (key !== lastTargetTrackId) {
+      lastTargetTrackId = key;
+      viewCenter = null;
+    }
+    const eff = getEffectiveDrop(deck);
+    if (viewCenter == null) viewCenter = eff.t;
+    trackLabel.textContent = `${deck.track.title || 'Track'} (${deck.nativeBpm ? Math.round(deck.nativeBpm) + ' BPM' : 'BPM…'})`;
+    timeBadge.textContent = formatPreciseTime(eff.t);
+    modePill.textContent = eff.manual ? 'Manuel' : 'Auto';
+    modePill.dataset.manual = String(eff.manual);
+
+    const accent = targetKind === 'out' ? '#fb7185' : '#facc15';
+    const dur = Math.max(1, deck.duration || 1);
+
+    // 1) Overview canvas (full track)
+    if (typeof overviewCanvas.getContext === 'function') {
+      const rect = overviewCanvas.getBoundingClientRect?.() || { width: 640, height: 24 };
+      const w = Math.max(120, Math.round(rect.width || 640));
+      const hh = Math.max(20, Math.round(rect.height || 24));
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      if (overviewCanvas.width !== w * dpr || overviewCanvas.height !== hh * dpr) {
+        overviewCanvas.width = w * dpr; overviewCanvas.height = hh * dpr;
+      }
+      const ctx = overviewCanvas.getContext('2d');
+      if (ctx) {
+        ctx.save(); ctx.scale(dpr, dpr);
+        ctx.fillStyle = '#070a10'; ctx.fillRect(0, 0, w, hh);
+        const cy = hh / 2;
+        for (let x = 0; x < w; x += 2) {
+          const mt = (x / w) * dur;
+          const b = sampleBandsAt(deck.bands, mt);
+          const amp = b ? b.peak : (sampleWaveAt(deck.waveform, dur, mt) ?? 0.25);
+          const bh = Math.max(1.5, amp * (hh * 0.44));
+          ctx.fillStyle = b ? seratoRgbColor(b.low, b.mid, b.high) : 'rgba(148, 163, 184, 0.55)';
+          ctx.globalAlpha = 0.72;
+          ctx.fillRect(x, cy - bh, 1.6, bh * 2);
+        }
+        ctx.globalAlpha = 1;
+        // Zoomed viewport highlight box
+        const zL = clamp(((viewCenter - 5) / dur) * w, 0, w);
+        const zR = clamp(((viewCenter + 5) / dur) * w, 0, w);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.10)';
+        ctx.fillRect(zL, 0, Math.max(4, zR - zL), hh);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.strokeRect(zL + 0.5, 0.5, Math.max(3, zR - zL - 1), hh - 1);
+        // Playhead line
+        const px = clamp(((deck.time || 0) / dur) * w, 0, w);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.fillRect(px - 0.75, 0, 1.5, hh);
+        // Drop pin
+        const dx = clamp((eff.t / dur) * w, 0, w);
+        ctx.fillStyle = accent;
+        ctx.fillRect(dx - 1.25, 0, 2.5, hh);
+        ctx.restore();
+      }
+    }
+
+    // 2) Detailed zoomed kick-aligned canvas (+/- 5 s around viewCenter)
+    if (typeof zoomCanvas.getContext === 'function') {
+      const rect = zoomCanvas.getBoundingClientRect?.() || { width: 640, height: 76 };
+      const w = Math.max(120, Math.round(rect.width || 640));
+      const hh = Math.max(54, Math.round(rect.height || 76));
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      if (zoomCanvas.width !== w * dpr || zoomCanvas.height !== hh * dpr) {
+        zoomCanvas.width = w * dpr; zoomCanvas.height = hh * dpr;
+      }
+      const ctx = zoomCanvas.getContext('2d');
+      if (ctx) {
+        ctx.save(); ctx.scale(dpr, dpr);
+        ctx.fillStyle = '#06080d'; ctx.fillRect(0, 0, w, hh);
+        const win = 10; // +/- 5 s
+        const tStart = viewCenter - win / 2;
+        const pxPerSec = w / win;
+        const cy = hh * 0.54;
+        const maxH = hh * 0.40;
+
+        // Beatgrid lines + red bar-1 markers
+        if (deck.grid?.period > 0) {
+          const period = deck.grid.period;
+          const origin = finite(deck.grid.downbeat) ? deck.grid.downbeat : (deck.grid.offset || 0);
+          const b0 = Math.floor((tStart - origin) / period);
+          const b1 = Math.ceil((tStart + win - origin) / period);
+          const hasBars = !!deck.grid.phrase && finite(deck.grid.downbeat);
+          for (let b = b0; b <= b1; b++) {
+            const bt = origin + b * period;
+            if (bt < 0 || bt > dur) continue;
+            const x = (bt - tStart) * pxPerSec;
+            const isBar = hasBars && ((b % 4) + 4) % 4 === 0;
+            ctx.strokeStyle = isBar ? 'rgba(239, 68, 68, 0.85)' : 'rgba(255, 255, 255, 0.16)';
+            ctx.lineWidth = isBar ? 1.5 : 1;
+            ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, hh); ctx.stroke();
+          }
+        }
+
+        // 3-band RGB waveform + highlighted <200 Hz kick spikes along the bottom!
+        for (let x = 0; x < w; x += 2) {
+          const mt = tStart + x / pxPerSec;
+          if (mt < 0 || mt > dur) continue;
+          const b = sampleBandsAt(deck.bands, mt);
+          const amp = b ? b.peak : (sampleWaveAt(deck.waveform, dur, mt) ?? 0.2);
+          const bh = Math.max(1.5, amp * maxH);
+          ctx.fillStyle = b ? seratoRgbColor(b.low, b.mid, b.high) : '#38bdf8';
+          ctx.globalAlpha = 0.78;
+          ctx.fillRect(x, cy - bh, 1.7, bh * 2);
+        }
+        ctx.globalAlpha = 1;
+
+        // Crisp < 200 Hz kick attack markers (vertical bright ticks + dots) so user sees every exact kick!
+        if (deck.bands?.low?.length > 4) {
+          const b = deck.bands;
+          const i0 = Math.max(2, Math.floor(Math.max(0, tStart) * b.rate));
+          const i1 = Math.min(b.low.length - 2, Math.ceil(Math.min(dur, tStart + win) * b.rate));
+          let lastKt = -99;
+          ctx.strokeStyle = '#ff3355';
+          ctx.fillStyle = '#ffe4e6';
+          ctx.lineWidth = 1.8;
+          for (let i = i0; i <= i1; i++) {
+            const curr = b.low[i];
+            const prev = Math.min(b.low[i - 1], b.low[i - 2]);
+            const mt = i / b.rate;
+            if (curr >= 60 && curr - prev >= 18 && curr >= b.low[i - 1] && curr >= b.low[i + 1] && mt - lastKt >= 0.18) {
+              lastKt = mt;
+              const x = (mt - tStart) * pxPerSec;
+              const kh = Math.max(10, (curr / 255) * (hh * 0.45));
+              ctx.beginPath(); ctx.moveTo(x, hh); ctx.lineTo(x, hh - kh); ctx.stroke();
+              ctx.beginPath(); ctx.arc(x, hh - kh, 2.3, 0, Math.PI * 2); ctx.fill();
+            }
+          }
+        }
+
+        // Current playhead position if inside zoomed window
+        const curX = ((deck.time || 0) - tStart) * pxPerSec;
+        if (curX >= 0 && curX <= w) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath(); ctx.moveTo(curX, 0); ctx.lineTo(curX, hh); ctx.stroke();
+        }
+
+        // Draggable Drop Marker Pin (jalon)
+        const dx = (eff.t - tStart) * pxPerSec;
+        if (dx >= -2 && dx <= w + 2) {
+          ctx.fillStyle = accent;
+          ctx.fillRect(dx - 1.25, 0, 2.5, hh);
+          ctx.beginPath();
+          ctx.moveTo(dx - 6, 0); ctx.lineTo(dx + 6, 0); ctx.lineTo(dx, 9);
+          ctx.closePath(); ctx.fill();
+          ctx.font = '700 9px system-ui, -apple-system, sans-serif';
+          ctx.fillText(targetKind === 'out' ? 'DROP OUT' : 'DROP IN', Math.min(w - 58, dx + 6), 12);
+        }
+
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.48)';
+        ctx.font = '600 8px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText(formatPreciseTime(Math.max(0, tStart)), 5, 10);
+        ctx.fillText(formatPreciseTime(Math.min(dur, tStart + win)), w - 42, 10);
+        ctx.restore();
+      }
+    }
+  }
+
+  return {
+    el,
+    isOpen: () => !el.hidden,
+    toggle(force) {
+      el.hidden = typeof force === 'boolean' ? !force : !el.hidden;
+      if (!el.hidden) draw();
+      return !el.hidden;
+    },
+    update(snap) {
+      lastSnap = snap;
+      if (!el.hidden) draw();
+    }
+  };
+}
+
 // ---- Main Shared Serato Console Component (Dock & Full Booth) -------------------------------
 
 const KEY_LABELS = {
@@ -852,7 +1243,7 @@ const KEY_LABELS = {
   clash: 'Key clash'
 };
 
-export function createDjConsole(player, { mode = 'dock', onExpand = null, onClose = null } = {}) {
+export function createDjConsole(player, { mode = 'dock', onExpand = null, onClose = null, sidePanel = null } = {}) {
   const isBooth = mode === 'booth';
   const cleanups = [];
   let alive = true;
@@ -863,16 +1254,18 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
   const titleA = h('span.dj-track-title', 'No track loaded');
   const bpmA = h('span.dj-bpm.deck-a', '---.-');
   const keyA = h('span.dj-key-pill', { hidden: true });
+  const rolePillA = h('span.dj-side-pill.deck-a', 'ON AIR');
   const deckAHead = h('div.dj-head-deck.deck-a',
     h('span.dj-badge.deck-a', 'A'),
-    h('div.dj-head-meta', titleA, h('div.dj-head-sub', bpmA, h('span.dj-bpm-unit', 'BPM'), keyA)));
+    h('div.dj-head-meta', titleA, h('div.dj-head-sub', rolePillA, bpmA, h('span.dj-bpm-unit', 'BPM'), keyA)));
 
   const titleB = h('span.dj-track-title', 'Queue empty');
   const bpmB = h('span.dj-bpm.deck-b', '---.-');
   const keyB = h('span.dj-key-pill', { hidden: true });
+  const rolePillB = h('span.dj-side-pill.deck-b', 'NEXT');
   const keyRelPill = h('span.dj-rel-pill', { hidden: true });
   const deckBHead = h('div.dj-head-deck.deck-b',
-    h('div.dj-head-meta', titleB, h('div.dj-head-sub', keyRelPill, keyB, bpmB, h('span.dj-bpm-unit', 'BPM'))),
+    h('div.dj-head-meta', titleB, h('div.dj-head-sub', keyRelPill, keyB, bpmB, h('span.dj-bpm-unit', 'BPM'), rolePillB)),
     h('span.dj-badge.deck-b', 'B'));
 
   // Serato phase meter (center)
@@ -910,17 +1303,29 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
   syncAutoBtn();
   cleanups.push(store.on('settings', syncAutoBtn));
 
+  const dropEditor = makeDropEditor(player);
+  const dropsBtn = h('button.dj-action-btn.dj-drops-btn', {
+    type: 'button',
+    title: 'Mode manuel : placer précisément le DROP OUT et le DROP IN sur les kicks',
+    onclick: () => {
+      const open = dropEditor.toggle();
+      dropsBtn.classList.toggle('active', open);
+      dropsBtn.setAttribute('aria-pressed', String(open));
+      if (open) dropEditor.update(player.djSnapshot());
+    }
+  }, 'Drops');
+
   const expandBtn = onExpand ? h('button.dj-icon-btn', { type: 'button', title: 'Open full DJ Booth', 'aria-label': 'Open full DJ Booth', onclick: onExpand }, icon('expand', 15)) : null;
   const closeBtn = onClose ? h('button.dj-icon-btn', { type: 'button', title: 'Close DJ Deck (D)', 'aria-label': 'Close DJ Deck', onclick: onClose }, icon('close', 15)) : null;
 
-  const actions = h('div.dj-head-actions', mixNowBtn, !isBooth ? autoBtn : null, expandBtn, closeBtn);
+  const actions = h('div.dj-head-actions', mixNowBtn, dropsBtn, !isBooth ? autoBtn : null, expandBtn, closeBtn);
   const header = h('header.dj-head', deckAHead, phaseBox, deckBHead, actions);
 
   // --- Parallel Dual Waveform Scope ---
   const scopeCanvas = h('canvas.dj-scope', { 'aria-label': 'Dual deck scrolling waveforms and beatgrids' });
-  const scopeOverlay = h('div.dj-scope-tags',
-    h('span.dj-scope-tag.deck-a', 'Deck A'),
-    h('span.dj-scope-tag.deck-b', 'Deck B'));
+  const scopeTagA = h('span.dj-scope-tag.deck-a', 'DECK A');
+  const scopeTagB = h('span.dj-scope-tag.deck-b', 'DECK B');
+  const scopeOverlay = h('div.dj-scope-tags', scopeTagA, scopeTagB);
   const waveStyleBtns = WAVE_STYLES.map(st => h('button.dj-wave-pill', {
     type: 'button',
     dataset: { style: st.id },
@@ -965,6 +1370,7 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
   // Crossfader & center telemetry
   const xfadeHandle = h('div.dj-xfade-handle');
   const xfadeTrack = h('div.dj-xfade-track', h('div.dj-xfade-ticks'), xfadeHandle);
+  const xfadeDir = h('span.dj-xfade-dir', 'A ▶ B');
   const styleBadge = h('span.dj-style-badge', 'Seamless DJ');
   const countdownEl = h('span.dj-countdown');
   const rateGroup = h('div.dj-rate-group', { hidden: true },
@@ -974,7 +1380,7 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     styleBadge,
     countdownEl,
     h('div.dj-xfade-wrap',
-      h('div.dj-xfade-labels', h('span.deck-a', 'A'), h('span', 'Crossfader'), h('span.deck-b', 'B')),
+      h('div.dj-xfade-labels', h('span.deck-a', 'A'), xfadeDir, h('span.deck-b', 'B')),
       xfadeTrack),
     rateGroup);
 
@@ -992,8 +1398,10 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     pitchB.el,
     platterB?.el || null);
 
+  const lower = sidePanel ? h('div.dj-booth-lower', mixer, sidePanel) : mixer;
+
   const root = h(`section.dj-console.dj-mode-${mode}`, { 'aria-label': 'Live DJ mixer console' },
-    header, scopeWrap, mixer);
+    header, scopeWrap, dropEditor.el, lower);
 
   // --- Frame Render Loop ---
   const reducedMotion = () => !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ||
@@ -1004,8 +1412,22 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     root.dataset.state = snap.state;
     const canAnimate = !reducedMotion();
 
-    // Deck headers
-    titleA.textContent = snap.deckA.track?.title || 'No track playing';
+    // Deck headers + ultra-clear active side indicators (ON AIR / OUTGOING / INCOMING / NEXT)
+    const roleLabel = r => r === 'on-air' ? '● ON AIR' : r === 'outgoing' ? 'OUT' : r === 'incoming' ? 'IN' : r === 'preroll' ? 'SCAN' : r === 'queued' ? 'NEXT' : 'EMPTY';
+    const isActiveA = snap.activeSide !== 'B';
+    root.dataset.activeSide = snap.activeSide || 'A';
+    deckAHead.classList.toggle('on-air', isActiveA || snap.deckA.role === 'incoming');
+    deckBHead.classList.toggle('on-air', !isActiveA || snap.deckB.role === 'incoming');
+    rolePillA.textContent = roleLabel(snap.deckA.role);
+    rolePillA.dataset.role = snap.deckA.role || 'empty';
+    rolePillB.textContent = roleLabel(snap.deckB.role);
+    rolePillB.dataset.role = snap.deckB.role || 'empty';
+    scopeTagA.textContent = `DECK A · ${roleLabel(snap.deckA.role)}`;
+    scopeTagB.textContent = `DECK B · ${roleLabel(snap.deckB.role)}`;
+    scopeTagA.classList.toggle('on-air', isActiveA);
+    scopeTagB.classList.toggle('on-air', !isActiveA);
+
+    titleA.textContent = snap.deckA.track?.title || (isActiveA ? 'No track playing' : 'Queue empty');
     titleA.title = titleA.textContent;
     bpmA.textContent = formatBpm(snap.deckA.liveBpm);
     if (snap.deckA.key?.camelot) {
@@ -1013,7 +1435,7 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
       keyA.hidden = false;
     } else keyA.hidden = true;
 
-    titleB.textContent = snap.deckB.track?.title || 'Queue empty';
+    titleB.textContent = snap.deckB.track?.title || (!isActiveA ? 'No track playing' : 'Queue empty');
     titleB.title = titleB.textContent;
     bpmB.textContent = formatBpm(snap.deckB.liveBpm);
     if (snap.deckB.key?.camelot) {
@@ -1101,17 +1523,20 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     pitchA.set(pitchHandlePos(snap.deckA.rate), formatPitch(snap.deckA.rate));
     pitchB.set(pitchHandlePos(snap.deckB.rate), formatPitch(snap.deckB.rate));
 
-    // Crossfader & center telemetry
+    // Crossfader & center telemetry (with live Left <-> Right direction!)
     xfadeHandle.style.left = `${(clamp(snap.crossfader, 0, 1) * 100).toFixed(1)}%`;
+    xfadeDir.textContent = snap.mixDirection === 'B->A' ? 'A ◀ B' : 'A ▶ B';
+    xfadeDir.dataset.dir = snap.mixDirection || 'A->B';
     styleBadge.textContent = snap.styleLabel;
+    const bassSide = snap.bassSwapped ? (snap.incomingSide || 'B') : (snap.activeSide || 'A');
     if (snap.state === 'mixing') {
-      countdownEl.textContent = `${snap.remainingSec.toFixed(1)}s · ${snap.bassSwapped ? 'Bass on B' : 'Bass on A'}`;
+      countdownEl.textContent = `${snap.remainingSec.toFixed(1)}s · Bass on ${bassSide}`;
     } else if (snap.state === 'gliding' && snap.glide) {
       countdownEl.textContent = `Tempo return · ${snap.glide.remainingSec.toFixed(1)}s`;
     } else if (snap.mixInSec != null) {
       countdownEl.textContent = `Next mix in ${duration(snap.mixInSec * 1000)}`;
     } else {
-      countdownEl.textContent = snap.autoMix ? 'Standby' : 'Manual';
+      countdownEl.textContent = snap.autoMix ? `On air: Deck ${snap.activeSide || 'A'}` : 'Manual';
     }
     rateGroup.hidden = !snap.rateable;
 
@@ -1119,8 +1544,9 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     if (platterA) platterA.update(snap.deckA, dtSec, canAnimate);
     if (platterB) platterB.update(snap.deckB, dtSec, canAnimate);
 
-    // Parallel dual waveforms
+    // Parallel dual waveforms + optional manual drop editor
     drawDualWaveforms(scopeCanvas, snap);
+    if (dropEditor.isOpen()) dropEditor.update(snap);
   }
 
   let running = false;

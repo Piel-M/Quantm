@@ -8,7 +8,7 @@ import { toast } from './ui.js';
 import { Normalizer, fadeLevel, bassLevel, eqLevels } from './normalizer.js';
 import { applyCurve } from './transition-model.js';
 import { BeatWatcher, BeatLock, KeyListener, ANALYZE_SECONDS, ANALYZE_MAX_SECONDS, MAX_MIX_SECONDS, matchTempo, alignedStart, mixSeconds, memoryGrid, phraseMix, labBlendStart, shortenForClash, PHRASE_LEAD, LONG_MIX_SECONDS, LONG_MIX_STRETCH, longBlendFits, longPhraseMix } from './automix.js';
-import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, bridgeStretchLimit, normalizeGlideProfile } from './beatmatch.js';
+import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, bridgeStretchLimit, normalizeGlideProfile, outHoldProfile } from './beatmatch.js';
 import { mergeKey, camelot, keyName } from './keys.js';
 import { VocalRecorder, VocalMap, VOCAL_LEVEL, mergeVocals, planVocalClash } from './vocals.js';
 import { usableBlend, findCleanBar, loopPlanFor, echoPlan, chooseEnding } from './endings.js';
@@ -735,14 +735,20 @@ class Player extends Emitter {
     const upcoming = (this.prepared?.loadId === this.loadId && this.prepared.track) ||
       this.queue[this.index + 1] || (this.repeat === 'all' && this.queue.length > 1 ? this.queue[0] : null);
 
-    const trackA = f ? f.from : this.current;
-    const trackB = f ? f.to : upcoming;
-    const audioA = f ? f.outgoing.audio : this.audio;
-    const audioB = f ? f.incoming.audio : (pre?.deck?.track === trackB ? pre.deck.audio : null);
+    const trackOut = f ? f.from : this.current;
+    const trackIn = f ? f.to : upcoming;
+    const audioOut = f ? f.outgoing.audio : this.audio;
+    const audioIn = f ? f.incoming.audio : (pre?.deck?.track === trackIn ? pre.deck.audio : null);
+
+    // Physical deck side assignment: by default alternate Left (A) <-> Right (B) after each transition
+    // just like real dual decks, or keep outgoing pinned to Left (A) when djAlternateDecks is disabled.
+    const alternate = settings.djAlternateDecks !== false;
+    const outDeckIdx = f ? Math.max(0, this.decks.indexOf(f.outgoing)) : this.active;
+    const flipped = alternate && outDeckIdx === 1;
 
     // Warm SoundCloud waveforms lazily once per track so the dual-waveform scope has real peaks
-    if (trackA && this.waveSamples.get(trackA.id) === undefined) this.waveformOf(trackA);
-    if (trackB && this.waveSamples.get(trackB.id) === undefined) this.waveformOf(trackB);
+    if (trackOut && this.waveSamples.get(trackOut.id) === undefined) this.waveformOf(trackOut);
+    if (trackIn && this.waveSamples.get(trackIn.id) === undefined) this.waveformOf(trackIn);
     const waveOf = track => {
       const w = track ? this.waveSamples.get(track.id) : null;
       return Array.isArray(w) ? w : null;
@@ -756,59 +762,110 @@ class Player extends Emitter {
         const shape = isIncoming ? f.shapeIn : f.shapeOut;
         const fade = fadeLevel(isIncoming, progress, shape);
         const bass = f.bass ? bassLevel(isIncoming, progress, f.bassWidth, f.bassOpts?.bassCenter ?? f.bassOpts?.center ?? 0.5, !!f.bassOpts?.keepBoth) : 0;
-        const eq = f.bass ? eqLevels(isIncoming, progress, f.bassOpts?.eq ?? 0, f.bassOpts?.center ?? 0.5, f.bassOpts?.midHold) : { mid: 0, high: 0 };
+        const eq = f.bass ? eqLevels(isIncoming, progress, f.bassOpts?.eq ?? 0, f.bassOpts?.center ?? 0.5, f.bassOpts?.midHold, f.bassOpts?.outStart ?? null) : { mid: 0, high: 0 };
         const lowpass = !isIncoming && f.filter ? lowpassHz(progress) : FILTER_OPEN;
         return { fade, bass, mid: eq.mid, high: eq.high, lowpass, vu: !audio?.paused ? fade * 0.55 : 0 };
       }
       return { fade: isIncoming ? 0 : 1, bass: 0, mid: 0, high: 0, lowpass: FILTER_OPEN, vu: !isIncoming && !audio?.paused ? 0.55 : 0 };
     };
 
-    const telA = telFor(audioA, false);
-    const telB = telFor(audioB, true);
-    const rateA = audioA?.playbackRate || this.rate || 1;
-    const rateB = audioB?.playbackRate || this.rate || 1;
+    const telOut = telFor(audioOut, false);
+    const telIn = telFor(audioIn, true);
+    const rateOut = audioOut?.playbackRate || this.rate || 1;
+    const rateIn = audioIn?.playbackRate || this.rate || 1;
 
-    const structA = trackA ? this.structureOf(trackA.id) : null;
-    const structB = trackB ? this.structureOf(trackB.id) : null;
-    const analysisA = trackA ? this.trackAnalyses.get(trackA.id) : null;
-    const analysisB = trackB ? this.trackAnalyses.get(trackB.id) : null;
-    const durA = isFinite(audioA?.duration) && audioA.duration > 0 ? audioA.duration : ((trackA?.duration || 0) / 1000);
-    const durB = isFinite(audioB?.duration) && audioB.duration > 0 ? audioB.duration : ((trackB?.duration || 0) / 1000);
-    const liveGridA = trackA && this.beats.isWatching(audioA)
-      ? orientGrid(this.beats.grid(audioA, 20, structA?.grid?.bpm), tempoOptions(trackA, structA?.grid?.bpm)) : null;
-    if (trackA && liveGridA?.bpm > 0) this.liveGridCache.set(trackA.id, liveGridA);
-    const listeningGridA = trackA && audioA ? this.listening.get(audioA)?.listener.summary(durA)?.grid : null;
-    if (trackA && listeningGridA?.bpm > 0 && !this.liveGridCache.has(trackA.id)) this.liveGridCache.set(trackA.id, listeningGridA);
-    const cachedGridA = trackA ? this.liveGridCache.get(trackA.id) : null;
-    const cachedGridB = trackB ? this.liveGridCache.get(trackB.id) : null;
-    const gridA = f ? (L?.match?.gridOut || this.mixPlan?.grid || analysisA?.grid || structA?.grid || cachedGridA) :
-      (this.mixPlan?.loadId === this.loadId && this.mixPlan.grid) || analysisA?.grid || structA?.grid || listeningGridA || liveGridA || cachedGridA;
-    const gridB = f ? (L?.match?.gridIn || analysisB?.grid || structB?.grid || cachedGridB) :
-      (pre?.grid || analysisB?.grid || structB?.grid || cachedGridB);
+    const structOut = trackOut ? this.structureOf(trackOut.id) : null;
+    const structIn = trackIn ? this.structureOf(trackIn.id) : null;
+    const analysisOut = trackOut ? this.trackAnalyses.get(trackOut.id) : null;
+    const analysisIn = trackIn ? this.trackAnalyses.get(trackIn.id) : null;
+    const cuesOut = trackOut ? cues.getCues(trackOut.id) : null;
+    const cuesIn = trackIn ? cues.getCues(trackIn.id) : null;
+    const durOut = isFinite(audioOut?.duration) && audioOut.duration > 0 ? audioOut.duration : ((trackOut?.duration || 0) / 1000);
+    const durIn = isFinite(audioIn?.duration) && audioIn.duration > 0 ? audioIn.duration : ((trackIn?.duration || 0) / 1000);
+    const liveGridOut = trackOut && this.beats.isWatching(audioOut)
+      ? orientGrid(this.beats.grid(audioOut, 20, structOut?.grid?.bpm), tempoOptions(trackOut, structOut?.grid?.bpm)) : null;
+    if (trackOut && liveGridOut?.bpm > 0) this.liveGridCache.set(trackOut.id, liveGridOut);
+    const listeningGridOut = trackOut && audioOut ? this.listening.get(audioOut)?.listener.summary(durOut)?.grid : null;
+    if (trackOut && listeningGridOut?.bpm > 0 && !this.liveGridCache.has(trackOut.id)) this.liveGridCache.set(trackOut.id, listeningGridOut);
+    const cachedGridOut = trackOut ? this.liveGridCache.get(trackOut.id) : null;
+    const cachedGridIn = trackIn ? this.liveGridCache.get(trackIn.id) : null;
+    const gridOut = f ? (L?.match?.gridOut || this.mixPlan?.grid || analysisOut?.grid || structOut?.grid || cachedGridOut) :
+      (this.mixPlan?.loadId === this.loadId && this.mixPlan.grid) || analysisOut?.grid || structOut?.grid || listeningGridOut || liveGridOut || cachedGridOut;
+    const gridIn = f ? (L?.match?.gridIn || analysisIn?.grid || structIn?.grid || cachedGridIn) :
+      (pre?.grid || analysisIn?.grid || structIn?.grid || cachedGridIn);
 
-    const nativeBpmA = gridA?.bpm || (trackA ? this.mixFeatures(trackA)?.bpm : null) || null;
-    const nativeBpmB = (f && L?.bridge?.nativeBpmIn) || gridB?.bpm || (trackB ? this.mixFeatures(trackB)?.bpm : null) || null;
-    const keyA = trackA ? this.keyOf(trackA) : null;
-    const keyB = trackB ? this.keyOf(trackB) : null;
-    const keyRel = trackA && trackB ? this.keyRelationTo(trackB, trackA) : null;
+    const nativeBpmOut = gridOut?.bpm || (trackOut ? this.mixFeatures(trackOut)?.bpm : null) || null;
+    const nativeBpmIn = (f && L?.bridge?.nativeBpmIn) || gridIn?.bpm || (trackIn ? this.mixFeatures(trackIn)?.bpm : null) || null;
+    const keyOut = trackOut ? this.keyOf(trackOut) : null;
+    const keyIn = trackIn ? this.keyOf(trackIn) : null;
+    const keyRel = trackOut && trackIn ? this.keyRelationTo(trackIn, trackOut) : null;
 
     const ahead = activeLock ? phaseError(L.match.gridOut, L.outgoing.currentTime, L.match.gridIn, L.incoming.currentTime) : 0;
     const gridPhaseMs = activeLock && Number.isFinite(ahead) ? (ahead * L.match.gridOut.period / (L.outgoing.playbackRate || 1) + (L.audioPhaseBias || 0)) * 1000 : null;
     const audioPhaseMs = activeLock && Number.isFinite(L.audioLeadMs) ? L.audioLeadMs : null;
     const phaseMs = audioPhaseMs != null ? audioPhaseMs : gridPhaseMs;
-    let kickTrace = activeLock && typeof L.recentKicks === 'function' ? L.recentKicks(4.2) : null;
-    if (!kickTrace && audioA && this.beats.isWatching(audioA)) {
-      const nowA = audioA.currentTime || 0;
-      const recentA = this.beats.since(audioA, nowA - 4.4 * rateA);
-      if (recentA.length >= 2) {
-        kickTrace = recentA.map(s => ({ dt: (s.t - nowA) / rateA, a: s.v, b: 0 }));
+    let rawKickTrace = activeLock && typeof L.recentKicks === 'function' ? L.recentKicks(4.2) : null;
+    if (!rawKickTrace && audioOut && this.beats.isWatching(audioOut)) {
+      const nowOut = audioOut.currentTime || 0;
+      const recentOut = this.beats.since(audioOut, nowOut - 4.4 * rateOut);
+      if (recentOut.length >= 2) {
+        rawKickTrace = recentOut.map(s => ({ dt: (s.t - nowOut) / rateOut, a: s.v, b: 0 }));
       }
     }
-    const mixInSec = !f && this.mixAt?.loadId === this.loadId && audioA ? Math.max(0, (this.mixAt.at - audioA.currentTime) / rateA) : null;
+    // Map kickTrace channels (a = top/Left Deck A, b = bottom/Right Deck B) respecting deck alternation
+    const kickTrace = rawKickTrace && flipped ? rawKickTrace.map(s => ({ dt: s.dt, a: s.b, b: s.a })) : rawKickTrace;
+    const mixInSec = !f && this.mixAt?.loadId === this.loadId && audioOut ? Math.max(0, (this.mixAt.at - audioOut.currentTime) / rateOut) : null;
 
     const state = f ? 'mixing' : gliding ? 'gliding' : (pre && !pre.done) || this.mixNowPending === this.loadId ? 'preroll' : this.autoMix ? 'standby' : 'off';
-    const crossfader = f ? (telA.fade + telB.fade > 1e-4 ? telB.fade / (telA.fade + telB.fade) : progress) : 0;
+    const rawXfade = f ? (telOut.fade + telIn.fade > 1e-4 ? telIn.fade / (telOut.fade + telIn.fade) : progress) : 0;
+    const crossfader = flipped ? 1 - rawXfade : rawXfade;
     const swapCenter = f?.bass ? (f.bassOpts?.bassCenter ?? f.bassOpts?.center ?? 0.5) : 0.5;
+
+    const outDeckObj = {
+      track: trackOut,
+      time: audioOut?.currentTime || 0,
+      duration: durOut,
+      rate: rateOut,
+      nativeBpm: nativeBpmOut,
+      liveBpm: nativeBpmOut ? nativeBpmOut * rateOut : null,
+      grid: gridOut,
+      key: keyOut ? { camelot: camelot(keyOut), name: keyName(keyOut) } : null,
+      telemetry: telOut,
+      waveform: waveOf(trackOut),
+      bands: analysisOut?.bands || null,
+      dropIn: cuesOut?.dropIn ?? null,
+      dropOut: cuesOut?.dropOut ?? null,
+      firstDrop: cuesOut?.dropIn ?? analysisOut?.firstDrop ?? null,
+      autoDropOut: analysisOut?.bassReturns?.at(-1)?.time ?? structOut?.outroStart ?? null,
+      kickSamples: null,
+      playing: !!audioOut && !audioOut.paused,
+      role: f ? 'outgoing' : 'on-air',
+      isIncoming: false
+    };
+    const inDeckObj = {
+      track: trackIn,
+      time: audioIn?.currentTime || pre?.staged || 0,
+      duration: durIn,
+      rate: rateIn,
+      nativeBpm: nativeBpmIn,
+      liveBpm: nativeBpmIn ? nativeBpmIn * rateIn : null,
+      grid: gridIn,
+      key: keyIn ? { camelot: camelot(keyIn), name: keyName(keyIn) } : null,
+      telemetry: telIn,
+      waveform: waveOf(trackIn),
+      bands: analysisIn?.bands || null,
+      dropIn: cuesIn?.dropIn ?? null,
+      dropOut: cuesIn?.dropOut ?? null,
+      firstDrop: cuesIn?.dropIn ?? analysisIn?.firstDrop ?? null,
+      autoDropOut: analysisIn?.bassReturns?.at(-1)?.time ?? structIn?.outroStart ?? null,
+      kickSamples: (f ? f.inKickSamples : pre?.kickSamples) || null,
+      playing: !!audioIn && !audioIn.paused,
+      role: f ? 'incoming' : pre && !pre.done ? 'preroll' : trackIn ? 'queued' : 'empty',
+      isIncoming: true
+    };
+
+    const deckA = flipped ? inDeckObj : outDeckObj;
+    const deckB = flipped ? outDeckObj : inDeckObj;
 
     return {
       state,
@@ -822,6 +879,10 @@ class Player extends Emitter {
       seconds: f?.seconds || 0,
       remainingSec: f ? Math.max(0, f.seconds * (1 - progress)) : 0,
       crossfader,
+      activeSide: flipped ? 'B' : 'A',
+      incomingSide: flipped ? 'A' : 'B',
+      mixDirection: flipped ? 'B->A' : 'A->B',
+      alternateDecks: alternate,
       bassSwapCenter: swapCenter,
       bassSwapped: !!(f?.bass && progress >= swapCenter),
       phaseMs,
@@ -839,38 +900,8 @@ class Player extends Emitter {
       mixNowPending: this.mixNowPending === this.loadId,
       canMixNow: !f && !!this.current && !!upcoming && this.mixNowPending !== this.loadId,
       rateable: !!this.mixRating,
-      deckA: {
-        track: trackA,
-        time: audioA?.currentTime || 0,
-        duration: durA,
-        rate: rateA,
-        nativeBpm: nativeBpmA,
-        liveBpm: nativeBpmA ? nativeBpmA * rateA : null,
-        grid: gridA,
-        key: keyA ? { camelot: camelot(keyA), name: keyName(keyA) } : null,
-        telemetry: telA,
-        waveform: waveOf(trackA),
-        bands: analysisA?.bands || null,
-        playing: !!audioA && !audioA.paused,
-        role: f ? 'outgoing' : 'on-air'
-      },
-      deckB: {
-        track: trackB,
-        time: audioB?.currentTime || pre?.staged || 0,
-        duration: durB,
-        rate: rateB,
-        nativeBpm: nativeBpmB,
-        liveBpm: nativeBpmB ? nativeBpmB * rateB : null,
-        grid: gridB,
-        key: keyB ? { camelot: camelot(keyB), name: keyName(keyB) } : null,
-        telemetry: telB,
-        waveform: waveOf(trackB),
-        bands: analysisB?.bands || null,
-        firstDrop: analysisB?.firstDrop ?? null,
-        kickSamples: (f ? f.inKickSamples : pre?.kickSamples) || null,
-        playing: !!audioB && !audioB.paused,
-        role: f ? 'incoming' : pre && !pre.done ? 'preroll' : trackB ? 'queued' : 'empty'
-      }
+      deckA,
+      deckB
     };
   }
 
@@ -933,6 +964,12 @@ class Player extends Emitter {
    * When no outro is known, leave a small end margin (10 s on full tracks) to stay out of quiet tails.
    */
   beatmatchEnd(dur, rate, known, grid = null) {
+    const manualOut = this.current ? cues.getCues(this.current.id).dropOut : null;
+    if (manualOut != null && manualOut > 6 * rate && manualOut < dur - 2 * rate) {
+      const hold = outHoldProfile(settings.beatmatchOutHold);
+      const tailAfterDrop = Math.min(20, hold.maxSeconds * 0.45) * rate;
+      return Math.min(dur, manualOut + tailAfterDrop);
+    }
     if (known?.outroStart != null && known.outroStart > dur * 0.5 && known.outroStart < dur - 3 * rate) {
       return Math.min(dur, known.outroStart + (grid?.period > 0 ? 8 * grid.period : 4 * rate));
     }
@@ -1473,13 +1510,15 @@ class Player extends Emitter {
     if (left < (labOn ? lab.MAX_BLEND_SECONDS + AUTO_LEAD : AUTO_LISTEN) * rate) this.beats.watch(audio);
     // a pair that may blend long (keys and tempos known to fit) is looked at as early as a filter fade
     const longMaybe = !labOn && this.autoMix && this.longBlendMaybe(upcoming);
-    const earlyCeiling = labOn ? lab.MAX_BLEND_SECONDS : longMaybe ? Math.max(FILTER_MAX_SECONDS, LONG_MIX_SECONDS) : Math.max(FILTER_MAX_SECONDS, BEATMATCH_MAX_SECONDS);
+    const bmHold = bmOn ? outHoldProfile(settings.beatmatchOutHold) : null;
+    const bmMaxSec = bmOn ? Math.max(BEATMATCH_MAX_SECONDS, bmHold.maxSeconds) : BEATMATCH_MAX_SECONDS;
+    const earlyCeiling = labOn ? lab.MAX_BLEND_SECONDS : longMaybe ? Math.max(FILTER_MAX_SECONDS, LONG_MIX_SECONDS) : Math.max(FILTER_MAX_SECONDS, bmMaxSec);
     if (!soon(earlyCeiling)) return { span: 0 };
     if (!labOn && !bmOn && !soon(MAX_MIX_SECONDS) && !(longMaybe && soon(LONG_MIX_SECONDS)) && !(this.autoMix && this.genreChoice(upcoming).style === 'filterfade')) return { span: 0 };
     const grid = this.outgoingGrid(audio, dur);
     const bmEnd = bmOn ? this.beatmatchEnd(dur, rate, known, grid) : dur;
     const filter = !labOn && !bmOn && this.autoMix && this.genreChoice(upcoming, { grid }).style === 'filterfade';
-    const maxMix = bmOn ? BEATMATCH_MAX_SECONDS : filter ? FILTER_MAX_SECONDS : MAX_MIX_SECONDS;
+    const maxMix = bmOn ? bmMaxSec : filter ? FILTER_MAX_SECONDS : MAX_MIX_SECONDS;
     // learned taste for this genre and tempo: a small variation is tried each time (mixlearn.js).
     // The family is the outgoing song's: its genre and tempo set the mood of the mix.
     let choice = previous && !grid ? previous.choice : mixlearn.choose(mixlearn.bucketFor(grid?.bpm, this.mixFamily(this.current)));
@@ -2593,45 +2632,68 @@ class Player extends Emitter {
     const beatSwap = bass && !labBlend && !ddBlend && !!bar;
     if (beatSwap) bassWidth = Math.min(bassWidth, bar / 4 / seconds * (clashing ? 0.6 : 1));
 
-    // Seamless DJ drop-aligned bass swap:
-    //  1) If outgoing A has a bass-cut -> bass-return (drop) coming during this blend AND incoming B has a 1st drop,
-    //     align B's start so B's 1st drop hits EXACTLY when A's bass was supposed to return, and bring B's lows in right there!
-    //  2) If A is already past its last drop (no bass return ahead):
-    //     - If A already lost its bass (past outroStart), bring B's bass up early so there's never a bassless hole;
-    //     - Otherwise align the bass swap with B's 1st drop if it lands cleanly inside the blend window.
+    // Seamless DJ drop-aligned bass swap & outgoing-track hold:
+    //  1) Manual dropOut (on A) & manual dropIn (on B) always take priority over auto-detected drops.
+    //  2) If outgoing A has a manual dropOut or a bass-cut -> bass-return (drop) coming during this blend
+    //     AND incoming B has a dropIn/1st drop, align B so B's drop hits EXACTLY when A's bass cuts/returns!
+    //  3) If A is past its last drop, ignore A bass-returns; bring B's lows in early if A is already bassless.
+    //  4) Keep the outgoing track audible longer according to settings.beatmatchOutHold (default 'long').
     let bmBassCenter = null;
+    const bmHold = selected.beatmatch ? outHoldProfile(settings.beatmatchOutHold) : null;
     if (bass && selected.beatmatch && match && !labBlend && !ddBlend && !transition.custom) {
       const analysisA = this.trackAnalyses.get(from.id);
       const analysisB = this.trackAnalyses.get(track.id);
       const outStruct = this.structureOf(from.id);
-      const dropB = analysisB?.firstDrop;
-      const nextDropA = analysisA?.bassReturns?.find(d =>
+      const manualDropOut = cues.getCues(from.id).dropOut;
+      const manualDropIn = cues.getCues(track.id).dropIn;
+      const dropB = manualDropIn ?? analysisB?.firstDrop ?? null;
+      const manualOutInWin = manualDropOut != null && manualDropOut > audio.currentTime + 1 * rate && manualDropOut < audio.currentTime + seconds * rate * 0.92
+        ? { time: manualDropOut, manual: true } : null;
+      const autoOutInWin = analysisA?.bassReturns?.find(d =>
         d.time > audio.currentTime + 2 * rate && d.time < audio.currentTime + seconds * rate * 0.88);
-      if (nextDropA && dropB != null && dropB >= 4) {
+      const nextDropA = manualOutInWin || autoOutInWin;
+
+      if (nextDropA && dropB != null && dropB >= 1) {
         const dropOffsetSec = (nextDropA.time - audio.currentTime) / rate;
-        const targetStartB = dropB - dropOffsetSec * rate * match.ratio;
-        if (targetStartB >= 0 && dropB - targetStartB >= 2) {
+        const targetStartB = Math.max(0, dropB - dropOffsetSec * rate * match.ratio);
+        if (dropB - targetStartB >= 1.5) {
           startAt = targetStartB;
           bmBassCenter = Math.max(0.15, Math.min(0.85, dropOffsetSec / seconds));
           if (bar > 0) bassWidth = Math.min(bassWidth, bar / 4 / seconds);
-          selected.reason = (selected.reason ? `${selected.reason} · ` : '') + "drop-swap on B's 1st drop";
+          selected.reason = (selected.reason ? `${selected.reason} · ` : '') +
+            (manualDropIn != null || nextDropA.manual ? 'manual drop-swap' : "drop-swap on B's 1st drop");
         }
+      } else if (nextDropA?.manual) {
+        const dropOffsetSec = (nextDropA.time - audio.currentTime) / rate;
+        bmBassCenter = Math.max(0.15, Math.min(0.85, dropOffsetSec / seconds));
+        if (bar > 0) bassWidth = Math.min(bassWidth, bar / 4 / seconds);
+        selected.reason = (selected.reason ? `${selected.reason} · ` : '') + 'manual drop-out swap';
       } else {
         // Past A's last drop: ignore bass-return hunting; avoid a bassless gap if A already dropped its lows
         const aAlreadyBassless = outStruct?.outroStart != null && audio.currentTime >= outStruct.outroStart - 1;
-        if (dropB != null && dropB >= startAt + 2 && dropB <= startAt + seconds * rate * match.ratio * 0.82) {
+        if (dropB != null && dropB >= startAt + 1.5 && dropB <= startAt + seconds * rate * match.ratio * 0.85) {
           bmBassCenter = Math.max(0.18, Math.min(0.8, (dropB - startAt) / (seconds * rate * match.ratio)));
+        } else if (manualDropIn != null && manualDropIn > seconds * rate * match.ratio * 0.5) {
+          // Manual dropIn deeper in B: jump into B ahead of its manual drop so the drop lands cleanly at the swap!
+          const swapTarget = Math.min(0.55, bmHold?.outStart ? bmHold.outStart * 0.72 : 0.45);
+          startAt = Math.max(0, manualDropIn - swapTarget * seconds * rate * match.ratio);
+          bmBassCenter = swapTarget;
+          selected.reason = (selected.reason ? `${selected.reason} · ` : '') + 'manual drop-in cue';
         } else if (aAlreadyBassless) {
           bmBassCenter = 0.14;
         }
       }
     }
+    const bmOutStart = bmHold ? Math.max(bmBassCenter ?? 0.5, bmHold.outStart) : null;
 
     const fading = this.fading = { from, to: track, outgoing, incoming, seconds, bass, bassWidth, shapeIn: null, shapeOut: null,
       inKickSamples: pre?.kickSamples || null,
       bassOpts: labBlend ? { center: labBlend.center, corner: labBlend.corner, keepBoth: true } :
         ddBlend ? { center: ddBlend.center, corner: 90, keepBoth: true } :
-          bmBassCenter != null ? { bassCenter: bmBassCenter, center: bmBassCenter } : null,
+          (bmBassCenter != null || bmOutStart != null) ? {
+            ...(bmBassCenter != null ? { bassCenter: bmBassCenter, center: bmBassCenter } : {}),
+            ...(bmOutStart != null ? { outStart: bmOutStart } : {})
+          } : null,
       swapGrid: bmBassCenter != null ? null : (beatSwap && ending?.kind !== 'loop' ? grid : null), swapRate: rate,
       genre: selected.genre || null, filter: !!selected.filter, bridge: selected.beatmatch ? match : null,
       progress: 0, startedAt: null, timer: null, fallback: null, style: selected.style, reason: selected.reason,
@@ -2639,8 +2701,11 @@ class Player extends Emitter {
       lab: selected.lab || null, dropcut: dropcut ? selected : null, prep, fromIndex, fromQueue };
 
     if (bass) {
-      fading.shapeIn = fading.shapeOut = labBlend ? { dj: 1, center: labBlend.center } :
-        ddBlend ? { dj: 1, center: ddBlend.center, inEnd: ddBlend.inEnd } : { dj: choice ? choice.params.dj : 1 };
+      const baseShape = labBlend ? { dj: 1, center: labBlend.center } :
+        ddBlend ? { dj: 1, center: ddBlend.center, inEnd: ddBlend.inEnd } :
+          { dj: choice ? choice.params.dj : 1, ...(bmBassCenter != null ? { center: bmBassCenter } : {}) };
+      fading.shapeIn = baseShape;
+      fading.shapeOut = bmOutStart != null ? { ...baseShape, outStart: bmOutStart } : baseShape;
       // the mid and high EQ moves scale with the same learned DJ-blend amount as the fades (normalizer.js eqLevels); a double drop lets both songs' mids play
       fading.bassOpts = { ...fading.bassOpts, eq: clashing ? 1 : ddBlend ? 0.5 : Number(fading.shapeIn.dj) || 0 };
       // the outgoing song is still singing when the next one would: its mids stay held down longer (vocals.js)

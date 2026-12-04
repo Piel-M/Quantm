@@ -10,6 +10,7 @@ import {
   glideDuration,
   computePhaseResnap,
   describeBridge,
+  outHoldProfile,
   MAX_OUT_DRIFT,
   BEATMATCH_STYLE
 } from '../src/js/beatmatch.js';
@@ -20,6 +21,7 @@ installBrowser();
 const startup = mock.method(globalThis, 'setInterval', () => 0);
 const { player } = await import('../src/js/player.js');
 const { settings, saveSettings } = await import('../src/js/store.js');
+const { fadeLevel, eqLevels } = await import('../src/js/normalizer.js');
 const { createTransitionTab } = await import('../src/js/transition-tab.js');
 const mixmemory = await import('../src/js/mixmemory.js');
 const mixlearn = await import('../src/js/mixlearn.js');
@@ -641,4 +643,60 @@ test('Seamless DJ drop-swap aligns B 1st drop onto A bass return, ignores drops 
   assert.equal(p.queue[1], third, 'next track in queue is now the analyzable track');
   assert.equal(prepareCalls, 1, 'immediately prepares the replacement track');
   saveSettings({ beatmatchSkipNoBeat: false });
+});
+
+test('beatmatchOutHold keeps outgoing volume and mids/highs audible longer and manual dropOut/dropIn override auto drops', t => {
+  // 1) Profile normalization & persistence
+  assert.equal(outHoldProfile('invalid').id, 'long');
+  assert.ok(outHoldProfile('extended').outStart > outHoldProfile('long').outStart);
+  assert.ok(outHoldProfile('long').outStart > outHoldProfile('short').outStart);
+  saveSettings({ beatmatchOutHold: 'extended' });
+  assert.equal(settings.beatmatchOutHold, 'extended');
+  saveSettings({ beatmatchOutHold: 'bogus' });
+  assert.equal(settings.beatmatchOutHold, 'long');
+
+  // 2) fadeLevel & eqLevels hold outgoing track much stronger after bass swap when outStart = 0.72
+  const lvlLegacy = fadeLevel(false, 0.78, { dj: 1, center: 0.5 });
+  const lvlHeld = fadeLevel(false, 0.78, { dj: 1, center: 0.5, outStart: 0.72 });
+  assert.ok(fadeLevel(false, 0.68, { dj: 1, center: 0.5, outStart: 0.72 }) > 0.99, 'outgoing volume stays full before outStart');
+  assert.ok(lvlHeld > lvlLegacy + 0.25, `held outgoing at t=0.78 (${lvlHeld.toFixed(2)}) > legacy (${lvlLegacy.toFixed(2)})`);
+  near(fadeLevel(false, 1, { dj: 1, center: 0.5, outStart: 0.72 }), 0, 1e-9);
+
+  const eqLegacy = eqLevels(false, 0.65, 1, 0.5, false, null);
+  const eqHeld = eqLevels(false, 0.65, 1, 0.5, false, 0.72);
+  near(eqHeld.mid, 0, 1e-6);
+  near(eqHeld.high, 0, 1e-6);
+  assert.ok(eqHeld.mid > eqLegacy.mid, 'held mids are louder than legacy fade');
+
+  // 3) Manual dropOut (A) + manual dropIn (B) override auto drops and apply outStart
+  const { p, from, to, outgoing, incoming } = playerFixture(t);
+  const gA = makeGrid(128, { downbeat: 0, offset: 0 });
+  const gB = makeGrid(128, { downbeat: 0, offset: 0 });
+  mixmemory.learn(from.id, { grid: gA });
+  mixmemory.learn(to.id, { grid: gB });
+  // Auto analysis says drop at 195 / 12, but user manually pinned 188 / 22
+  p.trackAnalyses.set(from.id, { grid: gA, bpm: 128, bassReturns: [{ time: 195, contrast: 3 }], firstDrop: 30, bands: null });
+  p.trackAnalyses.set(to.id, { grid: gB, bpm: 128, bassReturns: [{ time: 12, contrast: 3 }], firstDrop: 12, bands: null });
+  cues.setDropOut(from.id, 188);
+  cues.setDropIn(to.id, 22);
+  saveSettings({ transitionStyle: BEATMATCH_STYLE, beatmatchOutHold: 'long' });
+
+  outgoing.audio.currentTime = 176;
+  p.mixPlan = {
+    loadId: p.loadId, setting: BEATMATCH_STYLE, nextId: to.id, clashKey: '', grid: gA,
+    span: 24, at: 176, bars: 12, choice: { bucket: '120-135:house', style: 'beatmatch', params: { dj: 1, stretch: 1, length: 1 } }
+  };
+  p.prepared = {
+    loadId: p.loadId, from: 0, auto: true, track: to, stream: { track: {} },
+    preroll: { deck: incoming, track: to, done: true, grid: gB, startAt: 0 }
+  };
+  p.startCrossfade();
+  assert.ok(p.fading, 'crossfade started with manual drop pins');
+  // 188 - 176 = 12 s into 24 s mix => bassCenter = 0.5, startAt = 22 - 12 = 10 s
+  near(p.fading.bassOpts.bassCenter, 0.5, 0.03);
+  assert.ok(p.fading.bassOpts.outStart >= 0.70, `outStart applied (${p.fading.bassOpts.outStart})`);
+  assert.ok(p.fading.shapeOut.outStart >= 0.70, `shapeOut.outStart applied (${p.fading.shapeOut.outStart})`);
+  assert.match(p.fading.reason, /manual drop-swap/);
+  p.cutFade();
+  p.stopLock();
 });
