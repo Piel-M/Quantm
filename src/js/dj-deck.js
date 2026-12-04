@@ -290,8 +290,10 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   };
   const topA = 0, hA = mode === 'overlay' ? cssH : midY - 1;
   const topB = mode === 'overlay' ? 0 : midY + 1, hB = mode === 'overlay' ? cssH : midY - 1;
-  if (snap.deckA?.dropOut != null && !snap.deckA.isIncoming) drawDropPin(snap.deckA, snap.deckA.dropOut, 'DROP OUT', '#fb7185', topA, hA, biasA);
-  if (snap.deckB?.dropOut != null && !snap.deckB.isIncoming) drawDropPin(snap.deckB, snap.deckB.dropOut, 'DROP OUT', '#fb7185', topB, hB, biasB);
+  const outDropA = snap.deckA && !snap.deckA.isIncoming ? (snap.deckA.dropOut ?? (snap.deckA.autoDropKind ? snap.deckA.autoDropOut : null)) : null;
+  const outDropB = snap.deckB && !snap.deckB.isIncoming ? (snap.deckB.dropOut ?? (snap.deckB.autoDropKind ? snap.deckB.autoDropOut : null)) : null;
+  if (finite(outDropA)) drawDropPin(snap.deckA, outDropA, snap.deckA.dropOut != null ? 'DROP OUT' : 'AUTO DROP OUT', snap.deckA.dropOut != null ? '#fb7185' : 'rgba(251, 113, 133, 0.78)', topA, hA, biasA);
+  if (finite(outDropB)) drawDropPin(snap.deckB, outDropB, snap.deckB.dropOut != null ? 'DROP OUT' : 'AUTO DROP OUT', snap.deckB.dropOut != null ? '#fb7185' : 'rgba(251, 113, 133, 0.78)', topB, hB, biasB);
   if (snap.deckA?.isIncoming && finite(snap.deckA.firstDrop)) drawDropPin(snap.deckA, snap.deckA.firstDrop, snap.deckA.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topA, hA, biasA);
   if (snap.deckB?.isIncoming && finite(snap.deckB.firstDrop)) drawDropPin(snap.deckB, snap.deckB.firstDrop, snap.deckB.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topB, hB, biasB);
 

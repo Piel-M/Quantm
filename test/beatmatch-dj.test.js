@@ -11,6 +11,7 @@ import {
   computePhaseResnap,
   describeBridge,
   outHoldProfile,
+  pickTargetDropOut,
   MAX_OUT_DRIFT,
   BEATMATCH_STYLE
 } from '../src/js/beatmatch.js';
@@ -699,4 +700,54 @@ test('beatmatchOutHold keeps outgoing volume and mids/highs audible longer and m
   assert.match(p.fading.reason, /manual drop-swap/);
   p.cutFade();
   p.stopLock();
+});
+
+test('pickTargetDropOut & Seamless DJ drop-first planning anchor transitions on the last drop (and earlier in aggressive mode)', t => {
+  const g160 = makeGrid(160, { downbeat: 0, offset: 0 }); // bar = 1.5 s
+  const analysisMulti = {
+    full: true, grid: g160,
+    bassReturns: [
+      { time: 36, contrast: 3, kind: 'breakdown' },  // 1st drop (15%)
+      { time: 132, contrast: 3.2, kind: 'breakdown' }, // mid drop (55%)
+      { time: 204, contrast: 2.8, kind: 'breakdown' }  // last drop (85%)
+    ],
+    softDrops: [], phraseDrops: []
+  };
+
+  // Default 'last' mode picks the last drop (204 s)
+  const pickedLast = pickTargetDropOut(analysisMulti, { duration: 240, now: 20, mode: 'last', grid: g160 });
+  assert.equal(pickedLast?.time, 204);
+
+  // 'aggressive' mode on a >= 3 min multi-drop track picks the strong mid-track drop (132 s, 55%) instead of waiting until 85%
+  const pickedAgg = pickTargetDropOut(analysisMulti, { duration: 240, now: 20, mode: 'aggressive', grid: g160 });
+  assert.equal(pickedAgg?.time, 132);
+
+  // 'outro' mode returns null (classic end-of-track behavior)
+  assert.equal(pickTargetDropOut(analysisMulti, { duration: 240, now: 20, mode: 'outro', grid: g160 }), null);
+
+  // Continuous-kick track with no breakdown: falls back to phraseDrops (or grid phrase in aggressive mode)
+  const analysisFlat = {
+    full: true, grid: g160, bassReturns: [], softDrops: [],
+    phraseDrops: [{ time: 168, contrast: 1.08, kind: 'phrase' }]
+  };
+  assert.equal(pickTargetDropOut(analysisFlat, { duration: 240, now: 20, mode: 'last', grid: g160 })?.time, 168);
+
+  // Player end-to-end: anchors mix onto the last drop (156 s of 240 s) instead of waiting for 230 s outro!
+  const { p, from, to, outgoing } = playerFixture(t);
+  t.after(() => saveSettings({ beatmatchDropMode: 'last' }));
+  const gA = makeGrid(128, { downbeat: 0, offset: 0 });
+  const gB = makeGrid(128, { downbeat: 0, offset: 0 });
+  mixmemory.learn(from.id, { grid: gA });
+  mixmemory.learn(to.id, { grid: gB });
+  p.trackAnalyses.set(from.id, { full: true, grid: gA, bpm: 128, bassReturns: [{ time: 156, contrast: 3.1, kind: 'breakdown' }], softDrops: [], phraseDrops: [], firstDrop: 24 });
+  p.trackAnalyses.set(to.id, { full: true, grid: gB, bpm: 128, bassReturns: [{ time: 9, contrast: 3, kind: 'breakdown' }], softDrops: [], phraseDrops: [], firstDrop: 9 });
+  saveSettings({ transitionStyle: BEATMATCH_STYLE, beatmatchDropMode: 'last', beatmatchOutHold: 'long' });
+
+  outgoing.audio.currentTime = 130;
+  const plan = p.planMix(outgoing.audio, 240);
+  assert.ok(plan.at != null && plan.at < 156, `mix starts BEFORE last drop at 156 s (at=${plan.at})`);
+  assert.ok(plan.at + plan.span > 156 && plan.at + plan.span < 200, `mix spans across last drop instead of waiting for 240 s outro (end=${plan.at + plan.span})`);
+  assert.equal(plan.dropTarget?.time, 156);
+  // Short intro drop-tightening: B's 1st drop is 9 s, so lead before 156 s is tightened close to 9 s!
+  assert.ok(156 - plan.at <= 11.5, `lead tightened to match B's 9 s intro drop (lead=${(156 - plan.at).toFixed(2)} s)`);
 });

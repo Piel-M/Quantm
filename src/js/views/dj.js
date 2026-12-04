@@ -7,7 +7,7 @@ import { h, clear, artwork, duration } from '../dom.js';
 import { player } from '../player.js';
 import { settings, saveSettings, store } from '../store.js';
 import { createDjConsole, getDjDock } from '../dj-deck.js';
-import { OUT_HOLD_PROFILES, normalizeOutHold } from '../beatmatch.js';
+import { OUT_HOLD_PROFILES, DROP_MODE_PROFILES, normalizeOutHold, normalizeDropMode } from '../beatmatch.js';
 import * as cues from '../cues.js';
 import { isLocked, openInSoundCloud } from '../ui.js';
 
@@ -18,6 +18,7 @@ const QUICK_STYLES = [
   { id: 'dropcut', label: 'Drop cut' }
 ];
 const HOLD_ORDER = ['short', 'balanced', 'long', 'extended'];
+const DROP_MODE_ORDER = ['last', 'aggressive', 'outro'];
 
 export async function render(page) {
   const cleanups = [];
@@ -45,6 +46,18 @@ export async function render(page) {
     onclick: () => saveSettings({ djAlternateDecks: settings.djAlternateDecks === false })
   }, 'Alternance A/B');
 
+  const dropModeToggle = h('button.dj-chip', {
+    type: 'button',
+    title: 'Cible de transition Seamless DJ : Dernier drop / Agressif (drop rapide) / Outro',
+    onclick: () => {
+      const cur = normalizeDropMode(settings.beatmatchDropMode);
+      const next = DROP_MODE_ORDER[(DROP_MODE_ORDER.indexOf(cur) + 1) % DROP_MODE_ORDER.length];
+      saveSettings({ beatmatchDropMode: next });
+      player.mixPlan = null;
+      player.checkCrossfade();
+    }
+  }, 'Drop: Dernier drop');
+
   const holdToggle = h('button.dj-chip', {
     type: 'button',
     title: 'Durée de maintien de la track sortante dans le mix (cliquer pour changer)',
@@ -52,6 +65,8 @@ export async function render(page) {
       const cur = normalizeOutHold(settings.beatmatchOutHold);
       const next = HOLD_ORDER[(HOLD_ORDER.indexOf(cur) + 1) % HOLD_ORDER.length];
       saveSettings({ beatmatchOutHold: next });
+      player.mixPlan = null;
+      player.checkCrossfade();
     }
   }, 'Sortante: Long');
 
@@ -72,6 +87,8 @@ export async function render(page) {
     const isBm = on && settings.transitionStyle === 'beatmatch';
     const skipOn = settings.beatmatchSkipNoBeat === true;
     const altOn = settings.djAlternateDecks !== false;
+    const dropModeId = normalizeDropMode(settings.beatmatchDropMode);
+    const dropModeLabel = DROP_MODE_PROFILES[dropModeId].shortLabel;
     const holdId = normalizeOutHold(settings.beatmatchOutHold);
     const holdLabel = OUT_HOLD_PROFILES[holdId].label.replace(' (default)', '');
 
@@ -82,6 +99,10 @@ export async function render(page) {
     altDecksToggle.classList.toggle('active', altOn);
     altDecksToggle.setAttribute('aria-pressed', String(altOn));
     altDecksToggle.textContent = altOn ? 'Deck A/B: Alterné' : 'Deck A/B: Fixe';
+
+    dropModeToggle.hidden = !isBm;
+    dropModeToggle.classList.toggle('active', dropModeId !== 'outro');
+    dropModeToggle.textContent = `Drop: ${dropModeLabel}`;
 
     holdToggle.hidden = !isBm;
     holdToggle.classList.toggle('active', holdId === 'long' || holdId === 'extended');
@@ -106,6 +127,7 @@ export async function render(page) {
     h('div.dj-booth-controls',
       autoToggle,
       h('div.dj-chip-group', styleChips),
+      dropModeToggle,
       altDecksToggle,
       holdToggle,
       skipNoBpmToggle,

@@ -31,14 +31,48 @@ export const GLIDE_PROFILES = Object.freeze({
 });
 
 export const OUT_HOLD_PROFILES = Object.freeze({
-  short: Object.freeze({ id: 'short', label: 'Short', outStart: 0.50, maxSeconds: 32 }),
-  balanced: Object.freeze({ id: 'balanced', label: 'Balanced', outStart: 0.60, maxSeconds: 36 }),
-  long: Object.freeze({ id: 'long', label: 'Long (default)', outStart: 0.70, maxSeconds: 44 }),
-  extended: Object.freeze({ id: 'extended', label: 'Extended', outStart: 0.78, maxSeconds: 52 })
+  short: Object.freeze({ id: 'short', label: 'Short', outStart: 0.50, maxSeconds: 32, tailFrac: 0.42 }),
+  balanced: Object.freeze({ id: 'balanced', label: 'Balanced', outStart: 0.60, maxSeconds: 36, tailFrac: 0.48 }),
+  long: Object.freeze({ id: 'long', label: 'Long (default)', outStart: 0.70, maxSeconds: 44, tailFrac: 0.54 }),
+  extended: Object.freeze({ id: 'extended', label: 'Extended', outStart: 0.78, maxSeconds: 52, tailFrac: 0.60 })
+});
+
+export const DROP_MODE_PROFILES = Object.freeze({
+  last: Object.freeze({
+    id: 'last',
+    label: 'Last drop (default)',
+    shortLabel: 'Dernier drop',
+    minFrac: 0.45,
+    maxFrac: 0.93,
+    useSoftDrops: true,
+    usePhraseDrops: true,
+    preferEarlier: false
+  }),
+  aggressive: Object.freeze({
+    id: 'aggressive',
+    label: 'Aggressive drop',
+    shortLabel: 'Agressif',
+    minFrac: 0.32,
+    maxFrac: 0.90,
+    useSoftDrops: true,
+    usePhraseDrops: true,
+    preferEarlier: true
+  }),
+  outro: Object.freeze({
+    id: 'outro',
+    label: 'End / Outro',
+    shortLabel: 'Outro',
+    minFrac: 1,
+    maxFrac: 1,
+    useSoftDrops: false,
+    usePhraseDrops: false,
+    preferEarlier: false
+  })
 });
 
 export const DEFAULT_GLIDE_PROFILE = 'balanced';
 export const DEFAULT_OUT_HOLD = 'long';
+export const DEFAULT_DROP_MODE = 'last';
 
 const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
 const finite = (value) => Number.isFinite(value);
@@ -56,6 +90,109 @@ export function normalizeOutHold(value) {
 /** Resolve the outgoing-track hold profile object */
 export function outHoldProfile(value) {
   return OUT_HOLD_PROFILES[normalizeOutHold(value)];
+}
+
+/** Normalize the Seamless DJ drop targeting mode ('last' | 'aggressive' | 'outro') */
+export function normalizeDropMode(value) {
+  return typeof value === 'string' && Object.hasOwn(DROP_MODE_PROFILES, value) ? value : DEFAULT_DROP_MODE;
+}
+
+/** Resolve the Seamless DJ drop targeting profile object */
+export function dropModeProfile(value) {
+  return DROP_MODE_PROFILES[normalizeDropMode(value)];
+}
+
+/**
+ * Pick the best upcoming drop-out point on the outgoing track so Seamless DJ transitions hit ON the drop
+ * instead of drifting into a late outro fade-out.
+ *
+ * Priority order (when mode !== 'outro'):
+ *  1. Hard breakdown -> drop (`analysis.bassReturns`) inside `[minFrac, maxFrac]` (and before `outroStart`).
+ *  2. Soft / short break drop (`analysis.softDrops`) inside `[minFrac, maxFrac]`.
+ *  3. Strong 8/16-bar phrase lift (`analysis.phraseDrops`) in the last third (or mid-track in `aggressive` mode)
+ *     when the song has continuous kicks with no silent breakdown.
+ *  4. In `aggressive` mode with a known grid but no detected lifts: a clean 8-bar phrase anchor around 72-80%.
+ *
+ * Returns `{ time, kind, contrast }` or `null` if past all eligible drops (or mode === 'outro').
+ */
+export function pickTargetDropOut(analysis, {
+  duration,
+  now = 0,
+  rate = 1,
+  mode = DEFAULT_DROP_MODE,
+  grid = null,
+  outroStart = null
+} = {}) {
+  const prof = dropModeProfile(mode);
+  if (prof.id === 'outro' || !(duration > 40)) return null;
+  const g = grid || analysis?.grid || null;
+  const bar = g?.period > 0 ? 4 * g.period : 2 * rate;
+  const minLead = Math.min(6 * rate, Math.max(2 * rate, bar));
+  const ceiling = outroStart != null && outroStart > duration * 0.5
+    ? Math.min(duration * prof.maxFrac, outroStart - bar * 0.5)
+    : duration * prof.maxFrac;
+  const floor = Math.max(duration * prof.minFrac, now + minLead);
+  if (!(ceiling > floor)) return null;
+
+  const eligible = list => (Array.isArray(list) ? list : [])
+    .filter(d => finite(d?.time) && d.time >= floor && d.time <= ceiling);
+
+  const pickFrom = (list, { preferEarly = false } = {}) => {
+    if (!list.length) return null;
+    if (preferEarly && duration >= 180 && list.length >= 2) {
+      // Aggressive mode on longer tracks (>= 3 min): prefer a strong drop in the 45-78% zone rather than waiting until 88%
+      const sweet = list.filter(d => d.time <= duration * 0.78);
+      if (sweet.length) return sweet.at(-1);
+    }
+    return list.at(-1); // Last drop in the track!
+  };
+
+  // 1) True breakdown -> drop (highest priority)
+  const hard = eligible(analysis?.bassReturns);
+  if (hard.length) {
+    const picked = pickFrom(hard, { preferEarly: prof.preferEarlier });
+    return { time: picked.time, kind: picked.kind || 'breakdown', contrast: picked.contrast ?? 2 };
+  }
+
+  // 2) Short / partial-bass break -> drop
+  if (prof.useSoftDrops) {
+    const soft = eligible(analysis?.softDrops);
+    if (soft.length) {
+      const picked = pickFrom(soft, { preferEarly: prof.preferEarlier });
+      return { time: picked.time, kind: 'soft', contrast: picked.contrast ?? 1.35 };
+    }
+  }
+
+  // 3) 8/16-bar energetic phrase lift (for continuous-kick tracks with no breakdown)
+  if (prof.usePhraseDrops) {
+    const phraseFloor = Math.max(floor, duration * (prof.id === 'aggressive' ? 0.52 : 0.62));
+    const phrases = (Array.isArray(analysis?.phraseDrops) ? analysis.phraseDrops : [])
+      .filter(d => finite(d?.time) && d.time >= phraseFloor && d.time <= ceiling);
+    if (phrases.length) {
+      // Pick the strongest phrase lift in the target window (tie-break toward the later phrase)
+      let best = phrases[0];
+      for (const p of phrases) {
+        if ((p.contrast || 1) >= (best.contrast || 1) - 0.04) best = p;
+      }
+      if (prof.id === 'aggressive' || (best.contrast || 1) >= 1.03) {
+        return { time: best.time, kind: 'phrase', contrast: best.contrast ?? 1.05 };
+      }
+    }
+  }
+
+  // 4) Aggressive fallback when track has a solid beatgrid (full analysis done) but flat energy:
+  //    anchor a crisp 8-bar phrase swap around 74% instead of riding into an outro fade.
+  if (prof.id === 'aggressive' && analysis?.full && g?.period > 0) {
+    const origin = finite(g.downbeat) ? g.downbeat : (g.offset || 0);
+    const phraseStep = 8 * bar;
+    const target = Math.min(ceiling, Math.max(floor, duration * 0.74));
+    const snapped = origin + Math.round((target - origin) / phraseStep) * phraseStep;
+    if (snapped >= floor && snapped <= ceiling) {
+      return { time: snapped, kind: 'phrase-grid', contrast: 1 };
+    }
+  }
+
+  return null;
 }
 
 /** Normalize the user's max tempo-bridge setting: 'any' or a numeric stretch clamped to [0.08, 0.16] */

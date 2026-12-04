@@ -8,7 +8,7 @@ import { toast } from './ui.js';
 import { Normalizer, fadeLevel, bassLevel, eqLevels } from './normalizer.js';
 import { applyCurve } from './transition-model.js';
 import { BeatWatcher, BeatLock, KeyListener, ANALYZE_SECONDS, ANALYZE_MAX_SECONDS, MAX_MIX_SECONDS, matchTempo, alignedStart, mixSeconds, memoryGrid, phraseMix, labBlendStart, shortenForClash, PHRASE_LEAD, LONG_MIX_SECONDS, LONG_MIX_STRETCH, longBlendFits, longPhraseMix } from './automix.js';
-import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, bridgeStretchLimit, normalizeGlideProfile, outHoldProfile } from './beatmatch.js';
+import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, bridgeStretchLimit, normalizeGlideProfile, outHoldProfile, pickTargetDropOut, normalizeDropMode } from './beatmatch.js';
 import { mergeKey, camelot, keyName } from './keys.js';
 import { VocalRecorder, VocalMap, VOCAL_LEVEL, mergeVocals, planVocalClash } from './vocals.js';
 import { usableBlend, findCleanBar, loopPlanFor, echoPlan, chooseEnding } from './endings.js';
@@ -821,6 +821,10 @@ class Player extends Emitter {
     const crossfader = flipped ? 1 - rawXfade : rawXfade;
     const swapCenter = f?.bass ? (f.bassOpts?.bassCenter ?? f.bassOpts?.center ?? 0.5) : 0.5;
 
+    const targetDropOut = trackOut
+      ? this.targetDropOutOf(trackOut, { dur: durOut, now: audioOut?.currentTime || 0, rate: rateOut, known: structOut, grid: gridOut })
+      : null;
+
     const outDeckObj = {
       track: trackOut,
       time: audioOut?.currentTime || 0,
@@ -836,7 +840,8 @@ class Player extends Emitter {
       dropIn: cuesOut?.dropIn ?? null,
       dropOut: cuesOut?.dropOut ?? null,
       firstDrop: cuesOut?.dropIn ?? analysisOut?.firstDrop ?? null,
-      autoDropOut: analysisOut?.bassReturns?.at(-1)?.time ?? structOut?.outroStart ?? null,
+      autoDropOut: targetDropOut?.time ?? analysisOut?.bassReturns?.at(-1)?.time ?? structOut?.outroStart ?? null,
+      autoDropKind: targetDropOut?.kind || null,
       kickSamples: null,
       playing: !!audioOut && !audioOut.paused,
       role: f ? 'outgoing' : 'on-air',
@@ -959,16 +964,43 @@ class Player extends Emitter {
   }
 
   /**
-   * Effective end point for a Seamless DJ blend: finish right as the outgoing drums leave (outroStart + ~2 bars)
-   * so the two tracks mix on top of the active kick groove instead of starting in a drumless fade-out tail.
-   * When no outro is known, leave a small end margin (10 s on full tracks) to stay out of quiet tails.
+   * Resolve the target drop-out point for Seamless DJ on `track`:
+   *  1) Manual `dropOut` cue always wins.
+   *  2) Otherwise, `pickTargetDropOut()` selects the last real breakdown drop (or soft/phrase lift in last/aggressive mode).
    */
-  beatmatchEnd(dur, rate, known, grid = null) {
-    const manualOut = this.current ? cues.getCues(this.current.id).dropOut : null;
+  targetDropOutOf(track, { dur, now = 0, rate = 1, known = null, grid = null } = {}) {
+    if (!track || !(dur > 0)) return null;
+    const manualOut = cues.getCues(track.id).dropOut;
     if (manualOut != null && manualOut > 6 * rate && manualOut < dur - 2 * rate) {
+      return { time: manualOut, kind: 'manual', manual: true };
+    }
+    const analysis = this.trackAnalyses.get(track.id);
+    if (!analysis) return null;
+    return pickTargetDropOut(analysis, {
+      duration: dur,
+      now,
+      rate,
+      mode: settings.beatmatchDropMode,
+      grid: grid || known?.grid || analysis.grid,
+      outroStart: known?.outroStart ?? analysis.outroStart ?? null
+    });
+  }
+
+  /**
+   * Effective end point for a Seamless DJ blend:
+   *  - Anchors onto the manual DROP OUT or auto-detected target drop (last drop / aggressive drop) + outgoing hold tail,
+   *    so transitions land ON the drop rather than drifting into an outro fade-out.
+   *  - Falls back to `outroStart + 2 bars` or `dur - 10 s` only when past all drops or in `outro` mode.
+   */
+  beatmatchEnd(dur, rate, known, grid = null, now = 0) {
+    const targetDrop = this.targetDropOutOf(this.current, { dur, now, rate, known, grid });
+    if (targetDrop) {
       const hold = outHoldProfile(settings.beatmatchOutHold);
-      const tailAfterDrop = Math.min(20, hold.maxSeconds * 0.45) * rate;
-      return Math.min(dur, manualOut + tailAfterDrop);
+      const rawTail = Math.min(24, hold.maxSeconds * (hold.tailFrac ?? 0.5)) * rate;
+      const bar = grid?.period > 0 ? 4 * grid.period : 0;
+      // Align tail after the drop to clean 4-bar phrase increments so phraseMix lands symmetrically around the drop!
+      const tailAfterDrop = bar > 0 ? Math.max(4 * bar, Math.round(rawTail / (4 * bar)) * (4 * bar)) : rawTail;
+      return Math.min(dur, targetDrop.time + tailAfterDrop);
     }
     if (known?.outroStart != null && known.outroStart > dur * 0.5 && known.outroStart < dur - 3 * rate) {
       return Math.min(dur, known.outroStart + (grid?.period > 0 ? 8 * grid.period : 4 * rate));
@@ -1000,9 +1032,10 @@ class Player extends Emitter {
     if (mixStart == null) {
       const known = this.structureOf(this.current.id);
       const grid = this.outgoingGrid(audio, dur);
-      const bmEnd = this.beatmatchEnd(dur, rate, known, grid);
-      const estSpan = mixSeconds(grid, rate, 1, BEATMATCH_MAX_SECONDS);
-      const phrase = phraseMix({ grid, dur: bmEnd, now: 0, rate, factor: 1, maxSeconds: BEATMATCH_MAX_SECONDS, outroStart: null });
+      const bmEnd = this.beatmatchEnd(dur, rate, known, grid, 0);
+      const bmMaxSec = Math.max(BEATMATCH_MAX_SECONDS, outHoldProfile(settings.beatmatchOutHold).maxSeconds);
+      const estSpan = mixSeconds(grid, rate, 1, bmMaxSec);
+      const phrase = phraseMix({ grid, dur: bmEnd, now: 0, rate, factor: 1, maxSeconds: bmMaxSec, outroStart: null });
       mixStart = phrase ? phrase.at : Math.max(0, bmEnd - Math.min(estSpan, bmEnd * 0.45));
     }
 
@@ -1484,7 +1517,9 @@ class Player extends Emitter {
     // ...and to the song it was made for, with what was known of how the two keys relate: a different next song, or a clash
     // found or gone, makes a new plan (a replaced queue entry must not keep the old song's shortened blend or vocal handling)
     const keys = this.autoMix ? this.clashKey(upcoming) : '';
+    const bmPlanKey = `${normalizeDropMode(settings.beatmatchDropMode)}:${settings.beatmatchOutHold || 'long'}`;
     const previous = this.mixPlan?.loadId === this.loadId && (this.mixPlan.setting ?? settings.transitionStyle) === settings.transitionStyle &&
+      (this.mixPlan.bmPlanKey ?? bmPlanKey) === bmPlanKey &&
       (this.mixPlan.nextId === undefined || this.mixPlan.nextId === upcoming?.id) && (this.mixPlan.clashKey ?? keys) === keys ? this.mixPlan : null;
     // what is known about the next song's singing changes once (its memory, then what pre-playing heard): plan again then
     const vocalSig = previous ? this.vocalSig(upcoming) : null;
@@ -1494,7 +1529,7 @@ class Player extends Emitter {
     const known = this.structureOf(this.current.id);
     const labOn = this.labActive();
     const bmOn = this.beatmatchActive();
-    const earlyEnd = bmOn ? this.beatmatchEnd(dur, rate, known, known.grid) : dur;
+    const earlyEnd = bmOn ? this.beatmatchEnd(dur, rate, known, known.grid, audio.currentTime) : dur;
     const left = earlyEnd - audio.currentTime;
     // decide just before the longest mix's look-ahead would have to begin
     // a filter fade is a long blend: it is looked for a little earlier (tags, memory and the waveform say so before the beat is heard)
@@ -1516,7 +1551,8 @@ class Player extends Emitter {
     if (!soon(earlyCeiling)) return { span: 0 };
     if (!labOn && !bmOn && !soon(MAX_MIX_SECONDS) && !(longMaybe && soon(LONG_MIX_SECONDS)) && !(this.autoMix && this.genreChoice(upcoming).style === 'filterfade')) return { span: 0 };
     const grid = this.outgoingGrid(audio, dur);
-    const bmEnd = bmOn ? this.beatmatchEnd(dur, rate, known, grid) : dur;
+    const bmDropTarget = bmOn ? this.targetDropOutOf(this.current, { dur, now: audio.currentTime, rate, known, grid }) : null;
+    const bmEnd = bmOn ? this.beatmatchEnd(dur, rate, known, grid, audio.currentTime) : dur;
     const filter = !labOn && !bmOn && this.autoMix && this.genreChoice(upcoming, { grid }).style === 'filterfade';
     const maxMix = bmOn ? bmMaxSec : filter ? FILTER_MAX_SECONDS : MAX_MIX_SECONDS;
     // learned taste for this genre and tempo: a small variation is tried each time (mixlearn.js).
@@ -1601,9 +1637,34 @@ class Player extends Emitter {
     // long only if the blend that is left (after clash shortening and vocal handling) is past the usual cap
     const isLong = !!longer && shaped.span > MAX_MIX_SECONDS * rate + 1e-6;
     choice = isLong ? { ...choice, long: true } : choice.long ? { ...choice, long: false } : choice;
-    const { at, bars, base, ending, vocal, shorter } = shaped;
+    let { at, bars, base, ending, vocal, shorter } = shaped;
     span = shaped.span; phrase = shaped.phrase;
-    this.mixPlan = { loadId: this.loadId, setting: settings.transitionStyle, nextId: upcoming?.id, clashKey: keys, grid, span, at, bars, choice, checkedAt: audio.currentTime,
+    // Seamless DJ drop-tightening: when targeting a drop on A and incoming B's 1st drop is shorter than the planned
+    // pre-drop lead (e.g. 8 s intro on B vs 16 s pre-drop lead on A), start the mix closer to A's drop so B's 1st drop
+    // lands ON A's drop instead of arriving too early!
+    if (bmOn && bmDropTarget && at != null && upcoming && bmDropTarget.time > at + 4 * rate && bmDropTarget.time < at + span) {
+      const manualIn = cues.getCues(upcoming.id).dropIn;
+      const dropB = manualIn ?? this.trackAnalyses.get(upcoming.id)?.firstDrop ?? null;
+      const gridIn = this.incomingGrid(upcoming);
+      const ratio = (grid && gridIn && matchTempo(grid, gridIn, choice.params.stretch)?.ratio) || 1;
+      const leadBeforeDrop = bmDropTarget.time - at;
+      const maxUsableLead = dropB != null && dropB >= 4 ? (dropB / ratio) : null;
+      if (maxUsableLead != null && maxUsableLead < leadBeforeDrop - 1.5 * rate) {
+        const minLead = grid?.period > 0 ? Math.min(maxUsableLead, 8 * grid.period) : Math.min(maxUsableLead, 4 * rate);
+        const desiredAt = bmDropTarget.time - Math.max(minLead, maxUsableLead);
+        const snappedAt = grid?.period > 0
+          ? grid.offset + Math.round((desiredAt - grid.offset) / grid.period) * grid.period
+          : desiredAt;
+        const clampedAt = Math.max(audio.currentTime + 0.5 * rate, Math.min(bmDropTarget.time - 3 * rate, snappedAt));
+        const newSpan = Math.max(8 * rate, Math.min(maxMix * rate, (at + span) - clampedAt));
+        if (clampedAt > at + 0.5 * rate && newSpan >= 8 * rate) {
+          at = clampedAt;
+          span = newSpan;
+          if (grid?.period > 0) bars = Math.max(4, Math.round(span / (4 * grid.period)));
+        }
+      }
+    }
+    this.mixPlan = { loadId: this.loadId, setting: settings.transitionStyle, bmPlanKey, dropTarget: bmDropTarget, nextId: upcoming?.id, clashKey: keys, grid, span, at, bars, choice, checkedAt: audio.currentTime,
       clash: clash && { from: clash.from, to: clash.to, shortened: !!shorter },
       // usual: the whole plan the blend gets if it can't go long after all (restoreUsualPlan)
       long: isLong ? { reason: longer.reason, early, usual: { span: usual.span, at: usual.at, bars: usual.bars, base: usual.base, ending: usual.ending, vocals: usual.vocals } } : null,
@@ -2403,6 +2464,11 @@ class Player extends Emitter {
           this.prepared.preroll.grid = profile.grid;
         }
       }
+      // Re-plan immediately once full analysis reveals the current or next track's drops!
+      if (!this.fading && this.autoMix && (track.id === this.current?.id || track.id === this.prepared?.track?.id)) {
+        this.mixPlan = null;
+        this.checkCrossfade();
+      }
       this.emit('automix');
       return profile;
     }).catch(() => null).finally(() => {
@@ -2650,9 +2716,11 @@ class Player extends Emitter {
       const dropB = manualDropIn ?? analysisB?.firstDrop ?? null;
       const manualOutInWin = manualDropOut != null && manualDropOut > audio.currentTime + 1 * rate && manualDropOut < audio.currentTime + seconds * rate * 0.92
         ? { time: manualDropOut, manual: true } : null;
-      const autoOutInWin = analysisA?.bassReturns?.find(d =>
-        d.time > audio.currentTime + 2 * rate && d.time < audio.currentTime + seconds * rate * 0.88);
-      const nextDropA = manualOutInWin || autoOutInWin;
+      const inMixWin = d => d && d.time > audio.currentTime + 1.5 * rate && d.time < audio.currentTime + seconds * rate * 0.90;
+      const plannedDropInWin = inMixWin(plan?.dropTarget) ? plan.dropTarget : null;
+      const autoOutInWin = analysisA?.bassReturns?.find(inMixWin) ||
+        (settings.beatmatchDropMode !== 'outro' ? (analysisA?.softDrops?.find(inMixWin) || analysisA?.phraseDrops?.find(inMixWin)) : null);
+      const nextDropA = manualOutInWin || plannedDropInWin || autoOutInWin;
 
       if (nextDropA && dropB != null && dropB >= 1) {
         const dropOffsetSec = (nextDropA.time - audio.currentTime) / rate;

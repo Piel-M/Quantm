@@ -3,7 +3,7 @@ import * as api from './api.js';
 import { normalizeEqualizer } from './equalizer.js';
 import { Emitter } from './dom.js';
 import { transitionStyles } from './lab.js';
-import { DEFAULT_MAX_BRIDGE, DEFAULT_GLIDE_PROFILE, DEFAULT_OUT_HOLD, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold } from './beatmatch.js';
+import { DEFAULT_MAX_BRIDGE, DEFAULT_GLIDE_PROFILE, DEFAULT_OUT_HOLD, DEFAULT_DROP_MODE, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold, normalizeDropMode } from './beatmatch.js';
 import { toast } from './ui.js';
 import { isExternal } from './sources.js';
 
@@ -150,6 +150,7 @@ const defaults = {
   beatmatchMaxStretch: DEFAULT_MAX_BRIDGE,   // Seamless DJ: max tempo bridge (+/-8% to +/-16%)
   beatmatchGlide: DEFAULT_GLIDE_PROFILE,     // Seamless DJ: tempo return speed (slow | balanced | brisk)
   beatmatchOutHold: DEFAULT_OUT_HOLD,        // Seamless DJ: how long the outgoing track stays audible (short | balanced | long | extended)
+  beatmatchDropMode: DEFAULT_DROP_MODE,      // Seamless DJ: drop target mode (last | aggressive | outro)
   beatmatchDualRamp: true,                   // Seamless DJ: dual-deck synchronized tempo ramp during blend
   beatmatchSkipNoBeat: false,                // Seamless DJ: optionally skip queued tracks with no analyzable BPM
   djDockAuto: true,                          // Auto-open the live Serato-style DJ Deck during transitions
@@ -171,6 +172,7 @@ settings.transitionStyle = transitionStyles().includes(settings.transitionStyle)
 settings.beatmatchMaxStretch = normalizeBridgeStretch(settings.beatmatchMaxStretch);
 settings.beatmatchGlide = normalizeGlideProfile(settings.beatmatchGlide);
 settings.beatmatchOutHold = normalizeOutHold(settings.beatmatchOutHold);
+settings.beatmatchDropMode = normalizeDropMode(settings.beatmatchDropMode);
 settings.beatmatchDualRamp = settings.beatmatchDualRamp !== false;
 settings.beatmatchSkipNoBeat = settings.beatmatchSkipNoBeat === true;
 settings.djDockAuto = settings.djDockAuto !== false;
@@ -186,6 +188,7 @@ export function saveSettings(patch) {
   if ('beatmatchMaxStretch' in patch) patch = { ...patch, beatmatchMaxStretch: normalizeBridgeStretch(patch.beatmatchMaxStretch) };
   if ('beatmatchGlide' in patch) patch = { ...patch, beatmatchGlide: normalizeGlideProfile(patch.beatmatchGlide) };
   if ('beatmatchOutHold' in patch) patch = { ...patch, beatmatchOutHold: normalizeOutHold(patch.beatmatchOutHold) };
+  if ('beatmatchDropMode' in patch) patch = { ...patch, beatmatchDropMode: normalizeDropMode(patch.beatmatchDropMode) };
   if ('beatmatchDualRamp' in patch) patch = { ...patch, beatmatchDualRamp: !!patch.beatmatchDualRamp };
   if ('beatmatchSkipNoBeat' in patch) patch = { ...patch, beatmatchSkipNoBeat: !!patch.beatmatchSkipNoBeat };
   if ('djDockAuto' in patch) patch = { ...patch, djDockAuto: !!patch.djDockAuto };

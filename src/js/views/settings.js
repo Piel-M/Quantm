@@ -15,7 +15,7 @@ import * as mixlearn from '../mixlearn.js';
 import * as mixpairs from '../mixpairs.js';
 import * as lab from '../lab.js';
 import { styleName } from '../transitions.js';
-import { BRIDGE_CHOICES, GLIDE_PROFILES, OUT_HOLD_PROFILES, isBeatmatchStyle, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold } from '../beatmatch.js';
+import { BRIDGE_CHOICES, GLIDE_PROFILES, OUT_HOLD_PROFILES, DROP_MODE_PROFILES, isBeatmatchStyle, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold, normalizeDropMode } from '../beatmatch.js';
 import * as look from '../appearance.js';
 import { pageHeader, button, toast, avatar, confirmDialog, promptDialog, removeAllDownloads } from '../ui.js';
 import { subscribeUpdates, performUpdate, updateStatusText } from '../updates.js';
@@ -904,10 +904,14 @@ async function autoMixTab(cleanups) {
       Object.values(GLIDE_PROFILES).map(p => ({ id: p.id, label: p.label })),
       normalizeGlideProfile(settings.beatmatchGlide),
       v => saveSettings({ beatmatchGlide: v })),
+    chipRow('Transition target (drop focus)', 'Anchor Seamless DJ transitions on the outgoing track’s last drop (or aggressive mid-track drops / phrase lifts) so you switch ON the drop instead of fading out on the outro.',
+      Object.values(DROP_MODE_PROFILES).map(p => ({ id: p.id, label: p.label })),
+      normalizeDropMode(settings.beatmatchDropMode),
+      v => { saveSettings({ beatmatchDropMode: v }); player.mixPlan = null; player.checkCrossfade(); }),
     chipRow('Outgoing track hold', 'How long the outgoing track stays audible in the mix after the bass swap before fading out.',
       Object.values(OUT_HOLD_PROFILES).map(p => ({ id: p.id, label: p.label })),
       normalizeOutHold(settings.beatmatchOutHold),
-      v => saveSettings({ beatmatchOutHold: v })),
+      v => { saveSettings({ beatmatchOutHold: v }); player.mixPlan = null; player.checkCrossfade(); }),
     toggleRow('Dual-deck tempo ramp', 'Glide both songs together during the blend so the incoming song arrives closer to its native BPM without breaking beat lock.',
       settings.beatmatchDualRamp !== false,
       on => saveSettings({ beatmatchDualRamp: on })),
