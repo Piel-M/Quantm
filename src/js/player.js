@@ -8,6 +8,7 @@ import { toast } from './ui.js';
 import { Normalizer } from './normalizer.js';
 import { applyCurve } from './transition-model.js';
 import { BeatWatcher, BeatLock, KeyListener, ANALYZE_SECONDS, ANALYZE_MAX_SECONDS, MAX_MIX_SECONDS, matchTempo, alignedStart, mixSeconds, memoryGrid, phraseMix, labBlendStart, shortenForClash, PHRASE_LEAD, LONG_MIX_SECONDS, LONG_MIX_STRETCH, longBlendFits, longPhraseMix } from './automix.js';
+import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, normalizeGlideProfile } from './beatmatch.js';
 import { mergeKey, camelot, keyName } from './keys.js';
 import { VocalRecorder, VocalMap, VOCAL_LEVEL, mergeVocals, planVocalClash } from './vocals.js';
 import { usableBlend, findCleanBar, loopPlanFor, echoPlan, chooseEnding } from './endings.js';
@@ -24,7 +25,7 @@ import { licenseXhrSetup } from './drm.js';
 import { isExternal, isAudius, isBandcamp, sourceLabel, audiusStreamUrl } from './sources.js';
 
 /** The name of a transition style as the feed and the thumbs messages say it (learning keys: blend, dropcut and the genre styles) */
-const styleLabel = (style) => ({ dropcut: 'drop cut', quickcut: 'quick cut', doubledrop: 'double drop', filterfade: 'filter fade' })[style] || 'smooth blend';
+const styleLabel = (style) => ({ dropcut: 'drop cut', quickcut: 'quick cut', doubledrop: 'double drop', filterfade: 'filter fade', beatmatch: 'Seamless DJ blend' })[style] || 'smooth blend';
 
 const mmss = (t) => { const s = Math.max(0, Math.round(t || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 const quote = (track) => '"' + ((track && track.title) || 'this song').slice(0, 60) + '"';
@@ -607,6 +608,7 @@ class Player extends Emitter {
     deck.track = null;
     deck.copy = null;
     deck.audio.pause();
+    deck.audio.playbackRate = this.rate;
     deck.audio.removeAttribute('src');
     deck.audio.load();
   }
@@ -707,6 +709,13 @@ class Player extends Emitter {
     this.emit('automix');
   }
 
+  /** Current 0..1 progress of a running blend */
+  fadeProgress(f) {
+    if (!f) return 0;
+    if (f.startedAt === null || !this.normalizer?.ctx || !(f.seconds > 0)) return f.progress || 0;
+    return Math.max(0, Math.min(1, f.progress + (this.normalizer.ctx.currentTime - f.startedAt) / f.seconds));
+  }
+
   /** A snapshot of what Auto mix is doing right now, for the live monitor in Settings */
   autoMixStatus() {
     const status = { on: this.autoMix, enabled: settings.autoMix === true, track: this.current, playing: this.playing };
@@ -729,15 +738,28 @@ class Player extends Emitter {
     if (pre) status.preroll = { track: pre.track, done: pre.done, grid: pre.grid, startAt: pre.startAt, heard: pre.done ? null : this.beats.heard(pre.deck.audio) };
     const f = this.fading;
     if (f) {
-      const progress = f.startedAt === null || !this.normalizer.ctx ? f.progress : Math.max(0, Math.min(1, f.progress + (this.normalizer.ctx.currentTime - f.startedAt) / f.seconds));
+      const progress = this.fadeProgress(f);
       status.mix = { from: f.from, to: f.to, seconds: f.seconds, progress, bass: f.bass, dj: f.shapeIn ? f.shapeIn.dj : 0,
-        style: f.style || 'blend', genre: f.genre || null, variant: f.variant || null, looping: !!f.looper, reason: f.reason, lab: f.lab ? f.lab.recipe.id : null, phase: f.schedule ? dropPhase(f.schedule, this.normalizer.ctx.currentTime) : null };
+        style: f.style || 'blend', genre: f.genre || null, variant: f.variant || null, looping: !!f.looper, reason: f.reason,
+        bridge: f.bridge ? { bpmOut: f.bridge.bpmOut, bpmIn: f.bridge.nativeBpmIn, dualRamp: f.bridge.dualRamp } : null,
+        lab: f.lab ? f.lab.recipe.id : null, phase: f.schedule ? dropPhase(f.schedule, this.normalizer.ctx.currentTime) : null };
     }
-    const L = this.lock;
+    const L = this.lock || this.tempoRelease;
     if (L) {
-      const ahead = phaseError(L.match.gridOut, L.outgoing.currentTime, L.match.gridIn, L.incoming.currentTime);
-      status.lock = { active: !!L.timer, tempo: L.match.ratio - 1, nudge: L.incoming.playbackRate / (L.target || 1) - 1,
-        errorMs: ahead * L.match.gridOut.period / (L.outgoing.playbackRate || 1) * 1000 };
+      const active = !!L.timer;
+      const ahead = active ? phaseError(L.match.gridOut, L.outgoing.currentTime, L.match.gridIn, L.incoming.currentTime) : 0;
+      status.lock = {
+        active,
+        gliding: !!L.glide,
+        tempo: L.match.ratio - 1,
+        nudge: active ? L.incoming.playbackRate / (L.target || 1) - 1 : 0,
+        integral: L.integral || 0,
+        errorMs: active ? ahead * L.match.gridOut.period / (L.outgoing.playbackRate || 1) * 1000 : 0,
+        masterBpm: L.masterBpm ?? null,
+        bridging: !!(active && L.bridge?.dualRamp),
+        bridge: L.bridge ? { bpmOut: L.bridge.bpmOut, bpmIn: L.bridge.nativeBpmIn, bpmBridge: L.bridge.bpmBridge, dualRamp: L.bridge.dualRamp } : null,
+        glide: L.glideInfo ? { ...L.glideInfo } : null
+      };
     }
     const o = this.mixOutcome;
     if (o) status.outcome = { listened: o.position != null && this.current.id === o.trackId ? Math.max(0, audio.currentTime - o.position) : null, during: !o.mixEnd };
@@ -1160,19 +1182,24 @@ class Player extends Emitter {
     } else if (previous && !staleUsual && audio.currentTime - previous.checkedAt < 2) return keep();
     // Lab DJ blends can run over a minute: they need the beat and the decision earlier
     const labOn = this.labActive();
+    const bmOn = this.beatmatchActive();
     if (left < (labOn ? lab.MAX_BLEND_SECONDS + AUTO_LEAD : AUTO_LISTEN) * rate) this.beats.watch(audio);
     // a pair that may blend long (keys and tempos known to fit) is looked at as early as a filter fade
     const longMaybe = !labOn && this.autoMix && this.longBlendMaybe(upcoming);
-    if (!soon(labOn ? lab.MAX_BLEND_SECONDS : longMaybe ? Math.max(FILTER_MAX_SECONDS, LONG_MIX_SECONDS) : FILTER_MAX_SECONDS)) return { span: 0 };
-    if (!labOn && !soon(MAX_MIX_SECONDS) && !(longMaybe && soon(LONG_MIX_SECONDS)) && !(this.autoMix && this.genreChoice(upcoming).style === 'filterfade')) return { span: 0 };
+    const earlyCeiling = labOn ? lab.MAX_BLEND_SECONDS : longMaybe ? Math.max(FILTER_MAX_SECONDS, LONG_MIX_SECONDS) : Math.max(FILTER_MAX_SECONDS, BEATMATCH_MAX_SECONDS);
+    if (!soon(earlyCeiling)) return { span: 0 };
+    if (!labOn && !bmOn && !soon(MAX_MIX_SECONDS) && !(longMaybe && soon(LONG_MIX_SECONDS)) && !(this.autoMix && this.genreChoice(upcoming).style === 'filterfade')) return { span: 0 };
     const known = this.structureOf(this.current.id);
     const grid = this.outgoingGrid(audio, dur);
-    const filter = !labOn && this.autoMix && this.genreChoice(upcoming, { grid }).style === 'filterfade';
-    const maxMix = filter ? FILTER_MAX_SECONDS : MAX_MIX_SECONDS;
+    const filter = !labOn && !bmOn && this.autoMix && this.genreChoice(upcoming, { grid }).style === 'filterfade';
+    const maxMix = bmOn ? BEATMATCH_MAX_SECONDS : filter ? FILTER_MAX_SECONDS : MAX_MIX_SECONDS;
     // learned taste for this genre and tempo: a small variation is tried each time (mixlearn.js).
     // The family is the outgoing song's: its genre and tempo set the mood of the mix.
     let choice = previous && !grid ? previous.choice : mixlearn.choose(mixlearn.bucketFor(grid?.bpm, this.mixFamily(this.current)));
-    let span = mixSeconds(grid, rate, choice.params.length, maxMix);
+    if (bmOn) {
+      choice = { ...choice, params: { ...choice.params, dj: 1, stretch: normalizeBridgeStretch(settings.beatmatchMaxStretch) } };
+    }
+    let span = mixSeconds(grid, rate, bmOn ? 1 : choice.params.length, maxMix);
     // Lab DJ: a recipe that blends sets the overlap in bars (the other recipes plan a normal blend to fall back on). What
     // the DJ measured is a lower bound: the blend lasts at least what Auto mix would play at this tempo and genre.
     const pick = labOn ? this.labPickFor(grid) : null;
@@ -1193,14 +1220,14 @@ class Player extends Emitter {
     }
     // phrase-perfect: begin on a bar line a whole number of phrases into the song and run a whole number of bars
     // (not for Lab DJ blends, whose recipe sets its own bars); songs without a known downbeat keep the beat-aligned timing
-    let phrase = labBlend ? (labStart?.phrase ? labStart : null) : phraseMix({ grid, dur, now: audio.currentTime, rate, factor: choice.params.length, maxSeconds: maxMix,
+    let phrase = labBlend ? (labStart?.phrase ? labStart : null) : phraseMix({ grid, dur, now: audio.currentTime, rate, factor: bmOn ? 1 : choice.params.length, maxSeconds: maxMix,
       outroStart: outro >= 6 * rate && outro <= maxMix * rate ? known.outroStart : null });
     if (phrase) span = phrase.span;
     // a pair that fits well (keys, tempos, grids, learned taste) may blend over a whole 16 or 32 bars, past the usual 24 s
     const long = !labOn && !labBlend && !filter && this.autoMix && !previous?.earlyUsual ? this.planLongBlend({ audio, dur, rate, grid, upcoming, choice, known, genreStyle: this.genreChoice(upcoming, { grid }).style }) : null;
     let longer = long && long.span > (phrase?.span ?? span) + 1e-6 ? long : null;
     // planned this early only for the sake of a longer blend: without one the ordinary plan waits for its own time, as it always did
-    const early = !labOn && !filter && !soon(MAX_MIX_SECONDS);
+    const early = !labOn && !bmOn && !filter && !soon(MAX_MIX_SECONDS);
     if (early && !longer) return { span: 0 };
     const usualPhrase = phrase, usualSpan = span;
     // Keys that clash are heard while both songs play their melodies: blend for half as long (the bass and mid
@@ -1555,15 +1582,18 @@ class Player extends Emitter {
       outroStart: this.structureOf(track.id).outroStart, variant, margin, buildBeats });
   }
 
-  // ---- Lab DJ: transitions played from recipes learned from real DJ sets (lab.js) ----
+  // ---- Lab DJ & Seamless DJ helpers ----
 
   /** A Lab DJ style is chosen */
   labActive() { return lab.isLabStyle(settings.transitionStyle); }
 
+  /** Seamless DJ (true beatmatch + dual-deck tempo bridge + seamless return) is chosen */
+  beatmatchActive(transition = null) { return isBeatmatchStyle(transition?.style || settings.transitionStyle); }
+
   /** Whether to look for the next song's drop ahead of the transition (a Lab DJ recipe only needs one for a drop) */
   dropWanted(transition) {
     const style = transition.style || settings.transitionStyle;
-    if (style === 'blend') return false;
+    if (style === 'blend' || isBeatmatchStyle(style)) return false;
     if (!lab.isLabName(style)) return true;
     return (this.labActive() ? this.labPickFor(null) : null)?.recipe?.kind === 'drop';
   }
@@ -1648,11 +1678,11 @@ class Player extends Emitter {
 
   // ---- genre transitions (transitions.js): in Auto, hip-hop is cut, bass music gets a double drop, slow music a filter fade ----
 
-  /** Whether Auto may pick a genre transition into `next`: the Auto style itself (a pair's own style, Lab DJ and custom mix points all win) */
+  /** Whether Auto may pick a genre transition into `next`: the Auto style itself (a pair's own style, Lab DJ, Seamless DJ and custom mix points all win) */
   genreWanted(next) {
     if (!this.autoMix || !next || !this.current || lab.isLabStyle(settings.transitionStyle)) return false;
     const pair = cues.getPair(this.current.id, next.id);
-    return (['auto', 'blend', 'dropcut'].includes(pair?.style) ? pair.style : settings.transitionStyle) === 'auto';
+    return (['auto', 'blend', 'dropcut', 'beatmatch'].includes(pair?.style) ? pair.style : settings.transitionStyle) === 'auto';
   }
 
   /**
@@ -1761,6 +1791,17 @@ class Player extends Emitter {
 
   selectMixStyle(prep, transition, gridOut) {
     if (!transition.style && lab.isLabStyle(settings.transitionStyle)) return this.selectLab(prep, transition, gridOut);
+    if (this.beatmatchActive(transition)) {
+      const pre = prep.preroll;
+      const entry = mixmemory.get(prep.track.id, tempoOptions(prep.track));
+      const gridIn = this.withBars(pre?.grid || memoryGrid(entry), memoryGrid(entry));
+      const bridge = gridOut && gridIn ? planTempoBridge(gridOut, gridIn, {
+        maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
+        dualRamp: settings.beatmatchDualRamp !== false
+      }) : null;
+      return { style: 'blend', genre: 'beatmatch', learn: 'beatmatch', beatmatch: true, bridge,
+        reason: bridge ? describeBridge(bridge) : 'phrase-aligned DJ blend' };
+    }
     if ((transition.style || settings.transitionStyle) === 'blend') return planStyle({ style: 'blend' });
     const genre = this.selectGenre(prep, transition, gridOut);
     if (genre) return genre;
@@ -1891,8 +1932,10 @@ class Player extends Emitter {
       }
       if (heard < ANALYZE_SECONDS) return;
       pre.grid = orientGrid(this.beats.grid(deck.audio, 20, knownBpm), opts);
+      // Seamless DJ listens up to ANALYZE_MAX_SECONDS when confidence is still moderate (< 0.55) for tighter BPM & phase lock
+      const bmNeedMore = this.beatmatchActive() && pre.grid && pre.grid.confidence < 0.55 && heard < ANALYZE_MAX_SECONDS;
       // a drumless intro: keep listening a little longer for the beat to come in
-      if (pre.grid || heard >= ANALYZE_MAX_SECONDS) this.endPreroll(pre);
+      if ((pre.grid && !bmNeedMore) || heard >= ANALYZE_MAX_SECONDS) this.endPreroll(pre);
     }, 250);
   }
 
@@ -2051,7 +2094,17 @@ class Player extends Emitter {
       // known downbeats put the bar lines on these beat grids too, so the songs meet bar 1 to bar 1 (alignedStart)
       gridOut = this.withBars(gridOut, planned || known);
       gridIn = this.withBars(gridIn, this.structureOf(prep.track.id).grid);
-      match = matchTempo(gridOut, gridIn, dd ? 0.06 : choice ? choice.params.stretch : 0.08);
+      if (selected.beatmatch) {
+        const bridge = planTempoBridge(gridOut, gridIn, {
+          maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
+          dualRamp: settings.beatmatchDualRamp !== false
+        });
+        match = bridge;
+        selected.bridge = bridge;
+        selected.reason = bridge ? describeBridge(bridge) : 'phrase-aligned DJ blend';
+      } else {
+        match = matchTempo(gridOut, gridIn, dd ? 0.06 : choice ? choice.params.stretch : 0.08);
+      }
       // the tempo only became clear now: file what this mix teaches under its real tempo range
       if (choice && mixlearn.parseBucket(choice.bucket)?.tempo === 'nobeat' && match) choice = Object.assign({}, choice, { bucket: mixlearn.rebucket(choice.bucket, match.gridOut.bpm) });
     }
@@ -2059,7 +2112,7 @@ class Player extends Emitter {
     // A longer blend was planned from what was known earlier. A genre style, a drop cut or Lab DJ blend, or a real beat-match
     // that is not a close same-time one: the usual plan applies, whole (its span, the next song's start, its vocal handling).
     let longBlend = !dropcut && !selected.lab && !!plan?.long;
-    if (plan?.long && (!longBlend || selected.genre || selected.style !== 'blend' || !match?.bars || Math.abs(match.ratio - 1) > LONG_MIX_STRETCH)) {
+    if (plan?.long && (!longBlend || (selected.genre && selected.genre !== 'beatmatch') || selected.style !== 'blend' || !match?.bars || Math.abs(match.ratio - 1) > LONG_MIX_STRETCH)) {
       this.restoreUsualPlan(plan, { prep, upcoming: prep.track, why: 'the tempos did not match closely enough' });
       longBlend = false;
       if (!dropcut) {
@@ -2108,7 +2161,7 @@ class Player extends Emitter {
     const fading = this.fading = { from, to: track, outgoing, incoming, seconds, bass, bassWidth, shapeIn: null, shapeOut: null,
       bassOpts: labBlend ? { center: labBlend.center, corner: labBlend.corner, keepBoth: true } : ddBlend && { center: ddBlend.center, corner: 90, keepBoth: true },
       swapGrid: beatSwap && ending?.kind !== 'loop' ? grid : null, swapRate: rate,
-      genre: selected.genre || null, filter: !!selected.filter,
+      genre: selected.genre || null, filter: !!selected.filter, bridge: selected.beatmatch ? match : null,
       progress: 0, startedAt: null, timer: null, fallback: null, style: selected.style, reason: selected.reason,
       variant: ending?.kind === 'echo-out' ? 'echo-out' : null, ending, echoGrid: ending?.kind === 'echo-out' ? match.gridOut : null, looper: null,
       lab: selected.lab || null, dropcut: dropcut ? selected : null, prep, fromIndex, fromQueue };
@@ -2149,7 +2202,15 @@ class Player extends Emitter {
       // a double drop looks half a bar either side of where the incoming song should be, so it lands on the outgoing drop whether the blend starts a hair early or late
       const from = dd && match ? startAt - 0.5 * (match.bars ? 4 : 1) * match.gridIn.period : startAt;
       incoming.audio.currentTime = this.clampStart(incoming.audio, !dropcut && match ? alignedStart(match, audio.currentTime, from) : startAt);
-      if (match && !dropcut) this.lock = new BeatLock(audio, incoming.audio, match, this.rate);
+      if (match && !dropcut) {
+        this.lock = new BeatLock(audio, incoming.audio, match, this.rate, true, {
+          bridge: fading.bridge,
+          progress: () => this.fadeProgress(fading),
+          blendSeconds: seconds,
+          glideProfile: normalizeGlideProfile(settings.beatmatchGlide),
+          snapBars: !!selected.beatmatch
+        });
+      }
       if (dropcut) incoming.audio.playbackRate = rate * match.ratio;
       incoming.audio.play().catch(() => {});
     } else {
@@ -2161,7 +2222,7 @@ class Player extends Emitter {
       fading.looper.start();
     }
     if (selected.lab) this.logMix('plan', `${selected.lab.line}, into ${quote(track)}${startAt > 0 ? ', from ' + mmss(startAt) : ''}`);
-    else this.logMix(dropcut ? 'plan' : 'mix', `${dropcut ? (selected.genre === 'quickcut' ? 'Planning a quick cut…' : 'Planning a drop cut…') : selected.genre === 'doubledrop' ? 'Double drop into' : selected.genre === 'filterfade' ? 'Filter fade into' : 'Smooth blend into'} ${quote(track)}${selected.reason ? ': ' + selected.reason : ''}${match && !dropcut ? (match.bars ? ', beats matched to the bar' : ', beats matched') : ''}${longBlend && plan?.long ? `, ${plan.long.reason}` : ''}${clashing ? `, keys clash (${clashing.from} → ${clashing.to}): tighter bass and mid hand-over` : ''}${ending ? ', ' + ending.reason : ''}${plan?.vocals?.hold && !selected.lab ? ', incoming mids held down for the outgoing vocals' : ''}${startAt > 0 ? ', from ' + mmss(startAt) : ''}`);
+    else this.logMix(dropcut ? 'plan' : 'mix', `${dropcut ? (selected.genre === 'quickcut' ? 'Planning a quick cut…' : 'Planning a drop cut…') : selected.genre === 'beatmatch' ? 'Seamless DJ into' : selected.genre === 'doubledrop' ? 'Double drop into' : selected.genre === 'filterfade' ? 'Filter fade into' : 'Smooth blend into'} ${quote(track)}${selected.reason ? ': ' + selected.reason : ''}${match && !dropcut ? (match.bars ? ', beats matched to the bar' : ', beats matched') : ''}${longBlend && plan?.long ? `, ${plan.long.reason}` : ''}${clashing ? `, keys clash (${clashing.from} → ${clashing.to}): tighter bass and mid hand-over` : ''}${ending ? ', ' + ending.reason : ''}${plan?.vocals?.hold && !selected.lab ? ', incoming mids held down for the outgoing vocals' : ''}${startAt > 0 ? ', from ' + mmss(startAt) : ''}`);
     // the fade starts once the new song is really playing, so no silence in the middle of it
     fading.fallback = setTimeout(() => {
       if (this.fading !== fading) return;
@@ -2215,6 +2276,8 @@ class Player extends Emitter {
     if (this.mixOutcome?.choice?.long && !(f.seconds > MAX_MIX_SECONDS + 1e-6)) this.mixOutcome.choice = { ...this.mixOutcome.choice, long: false };
     f.delayed = false;
     f.heldAt = f.restoredAt = null;
+    // Cancel HTMLAudioElement.play() startup latency silently while incoming gain is still 0
+    if (f.progress === 0 && this.lock?.incoming === f.incoming.audio) this.lock.resnapIfSilent();
     if (!f.announced) { f.announced = true; this.emit('transition', { phase: 'start', from: f.from, to: f.to }); }
     f.startedAt = norm.ctx.currentTime;
     this.openMixRating(f.to);
@@ -2634,7 +2697,14 @@ class Player extends Emitter {
     this.lock = null;
     this.tempoRelease?.stop(this.rate);
     this.tempoRelease = lock;
-    lock.release(() => { if (this.tempoRelease === lock) this.tempoRelease = null; });
+    lock.release(() => {
+      if (this.tempoRelease === lock) this.tempoRelease = null;
+    }, { glideProfile: normalizeGlideProfile(settings.beatmatchGlide) });
+    if (lock.glideInfo && lock.bridge) {
+      const g = lock.glideInfo;
+      const bpmText = g.targetBpm ? `${g.targetBpm.toFixed(1)} BPM` : `${this.rate.toFixed(2)}×`;
+      this.logMix('mix', `Gliding smoothly back to native tempo (${bpmText}) over ${g.durationSec.toFixed(1)} s`);
+    }
   }
 
   /** Drop Auto mix's beat lock straight away (a skip or a new song) */

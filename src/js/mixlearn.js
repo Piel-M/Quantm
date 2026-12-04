@@ -11,8 +11,8 @@ const RATE = 0.1;
 const LONG_BAD_STEP = 0.04;
 const FIELDS = ['length', 'dj', 'stretch'];
 const BUCKETS = ['slow', 'mid', 'fast', 'faster', 'nobeat'];
-// the genre transitions (transitions.js) are tallied apart from the smooth blend: their length isn't the blend's
-const STYLES = ['blend', 'dropcut', 'quickcut', 'doubledrop', 'filterfade'];
+// the genre transitions (transitions.js) and Seamless DJ are tallied apart from the smooth blend: their length isn't the blend's
+const STYLES = ['blend', 'dropcut', 'quickcut', 'doubledrop', 'filterfade', 'beatmatch'];
 // How far a try may stray from the learned value (either direction).
 const VARIATION = Object.freeze({ length: 0.12, dj: 0.15, stretch: 0.008 });
 

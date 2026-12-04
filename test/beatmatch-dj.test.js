@@ -1,0 +1,414 @@
+import test, { mock } from 'node:test';
+import assert from 'node:assert/strict';
+import { installBrowser } from './helpers/browser.js';
+import {
+  smootherstep,
+  smootherstepDerivative,
+  hermiteGlide,
+  planTempoBridge,
+  bridgeRatesAt,
+  glideDuration,
+  computePhaseResnap,
+  describeBridge,
+  MAX_OUT_DRIFT,
+  BEATMATCH_STYLE
+} from '../src/js/beatmatch.js';
+import { BeatLock, alignedStart } from '../src/js/automix.js';
+import { phaseError } from '../src/js/beats.js';
+
+installBrowser();
+const startup = mock.method(globalThis, 'setInterval', () => 0);
+const { player } = await import('../src/js/player.js');
+const { settings, saveSettings } = await import('../src/js/store.js');
+const { createTransitionTab } = await import('../src/js/transition-tab.js');
+const mixmemory = await import('../src/js/mixmemory.js');
+const mixlearn = await import('../src/js/mixlearn.js');
+const cues = await import('../src/js/cues.js');
+startup.mock.restore();
+
+const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, `${a} != ${b} (eps ${eps})`);
+const makeGrid = (bpm, extra = {}) => ({
+  bpm,
+  period: 60 / bpm,
+  offset: 0,
+  downbeat: 0,
+  confidence: 0.9,
+  phrase: true,
+  ...extra
+});
+
+// ---- Pure curve & bridge math ---------------------------------------------------------------
+
+test('smootherstep and hermiteGlide are C1/C2 smooth, monotonic, and free of overshoot', () => {
+  near(smootherstep(0), 0);
+  near(smootherstep(0.5), 0.5);
+  near(smootherstep(1), 1);
+  near(smootherstepDerivative(0), 0);
+  near(smootherstepDerivative(1), 0);
+  assert.ok(smootherstepDerivative(0.5) > 1.8);
+
+  let prev = -1;
+  for (let i = 0; i <= 100; i++) {
+    const v = smootherstep(i / 100);
+    assert.ok(v >= prev - 1e-12, `non-monotonic smootherstep at ${i}`);
+    prev = v;
+  }
+
+  // Hermite handoff from 0.94 -> 1.0 with an existing positive slope
+  const from = 0.94, to = 1.0, m0 = 0.08;
+  near(hermiteGlide(0, from, to, m0), from);
+  near(hermiteGlide(1, from, to, m0), to);
+  // Initial derivative at t=0 matches m0
+  const eps = 1e-5;
+  const slopeStart = (hermiteGlide(eps, from, to, m0) - from) / eps;
+  near(slopeStart, m0, 1e-3);
+  // Ending derivative at t=1 is 0 (zero corner on arrival)
+  const slopeEnd = (to - hermiteGlide(1 - eps, from, to, m0)) / eps;
+  near(slopeEnd, 0, 1e-3);
+  // Strictly monotonic without overshoot even with an aggressive slope
+  let prevH = from - 1e-9;
+  for (let i = 0; i <= 100; i++) {
+    const v = hermiteGlide(i / 100, from, to, 0.5);
+    assert.ok(v >= prevH - 1e-12 && v <= to + 1e-12, `overshoot/reversal at ${i}: ${v}`);
+    prevH = v;
+  }
+});
+
+test('planTempoBridge handles close, moderate, wide (up to 16%), and half/double-time pairs', () => {
+  // Small gap (2%): bridges all the way to native bpmIn during the blend
+  const small = planTempoBridge(makeGrid(124), makeGrid(126.5));
+  assert.ok(small && small.dualRamp && small.bars);
+  near(small.bpmStart, 124);
+  near(small.bpmBridge, 126.5, 1e-6);
+  near(small.remainingDelta, 0, 1e-6);
+
+  // Moderate gap (6.25%): outgoing stays within MAX_OUT_DRIFT, incoming arrives halfway closer
+  const mod = planTempoBridge(makeGrid(120), makeGrid(128));
+  assert.ok(mod && mod.dualRamp);
+  near(mod.outStart, 1, 1e-9);
+  assert.ok(mod.outEnd <= 1 + MAX_OUT_DRIFT + 1e-9);
+  assert.ok(mod.bpmBridge > 120 && mod.bpmBridge < 128);
+  assert.ok(mod.remainingDelta < mod.delta, 'remaining post-mix glide is smaller than full gap');
+
+  // Wide gap (120 -> 136 BPM = 11.8%): impossible in old 8% mode, bridged cleanly here
+  const wide = planTempoBridge(makeGrid(120), makeGrid(136), { maxStretch: 0.14 });
+  assert.ok(wide && wide.dualRamp);
+  assert.ok(wide.rampStart <= 0.15, 'wide gap starts dual-deck ramp early while incoming is quiet');
+  near(wide.outStart, 1, 1e-9, 'outgoing track never jumps suddenly at t=0');
+  assert.ok(wide.outEnd <= 1 + MAX_OUT_DRIFT + 1e-9);
+
+  // Beyond maxStretch (100 -> 130 BPM = 23%): cleanly rejected
+  assert.equal(planTempoBridge(makeGrid(100), makeGrid(130), { maxStretch: 0.14 }), null);
+
+  // Half / double-time (87.5 -> 174 BPM): matched via double-time
+  const dnb = planTempoBridge(makeGrid(87.5), makeGrid(174), { maxStretch: 0.14 });
+  assert.ok(dnb && dnb.halfOrDouble);
+  near(dnb.bpmIn, 87, 1e-6);
+  assert.match(describeBridge(dnb), /half\/double-time/);
+
+  // Dual-ramp disabled: pure lock at bpmOut until release
+  const single = planTempoBridge(makeGrid(120), makeGrid(128), { dualRamp: false });
+  assert.ok(single && !single.dualRamp);
+  near(single.outEnd, 1);
+  near(single.inEnd, 120 / 128);
+});
+
+test('bridgeRatesAt preserves exact inRate / outRate === ratio at every point of the blend', () => {
+  for (const [bpmA, bpmB] of [[120, 134], [134, 120], [124, 127], [174, 88]]) {
+    const bridge = planTempoBridge(makeGrid(bpmA), makeGrid(bpmB), { maxStretch: 0.14 });
+    assert.ok(bridge);
+    for (let i = 0; i <= 100; i++) {
+      const p = i / 100;
+      const r = bridgeRatesAt(bridge, p, 1, 24);
+      near(r.inRate / r.outRate, bridge.ratio, 1e-9);
+      assert.ok(Math.abs(r.outRate - 1) <= MAX_OUT_DRIFT + 1e-9);
+    }
+  }
+});
+
+test('glideDuration scales with remaining tempo gap and respects profiles and 2-bar snapping', () => {
+  const slow = glideDuration(0.05, { profile: 'slow' });
+  const bal = glideDuration(0.05, { profile: 'balanced' });
+  const brisk = glideDuration(0.05, { profile: 'brisk' });
+  assert.ok(slow > bal && bal > brisk);
+
+  // Bar-aligned duration snaps to a multiple of 2 bars (8 beats)
+  const g128 = makeGrid(128);
+  const twoBars = 8 * g128.period; // 3.75 s
+  const snapped = glideDuration(0.04, { profile: 'balanced', gridIn: g128, snapBars: true });
+  const mult = snapped / twoBars;
+  near(mult, Math.round(mult), 1e-6);
+});
+
+test('computePhaseResnap cancels startup latency when buffered and ignores tiny jitter or unbuffered targets', () => {
+  const gridOut = makeGrid(128);
+  const gridIn = makeGrid(128);
+  const match = { gridOut, gridIn, ratio: 1 };
+  const buffered = { length: 1, start: () => 0, end: () => 30 };
+  const beatOut = 20 * gridOut.period; // exact beat line
+  const beatIn = 4 * gridIn.period;    // exact beat line
+
+  // Incoming is 65 ms behind outgoing (play() startup latency)
+  const snap = computePhaseResnap(match, beatOut + 0.065, beatIn, { outRate: 1, buffered, duration: 180 });
+  assert.ok(snap);
+  near(snap.target, beatIn + 0.065, 1e-6);
+  near(phaseError(gridOut, beatOut + 0.065, gridIn, snap.target), 0, 1e-6);
+
+  // Within 15 ms threshold -> leave alone
+  assert.equal(computePhaseResnap(match, beatOut + 0.008, beatIn, { outRate: 1, buffered, duration: 180 }), null);
+
+  // Unbuffered target -> refuse to seek (never stall HLS)
+  const unbuffered = { length: 1, start: () => 5, end: () => 30 };
+  assert.equal(computePhaseResnap(match, beatOut + 0.065, beatIn, { outRate: 1, buffered: unbuffered, duration: 180 }), null);
+});
+
+// ---- BeatLock: PI PLL, dual-deck bridge, and pause-aware seamless glide ---------------------
+
+test('BeatLock PI PLL learns and cancels a steady-state +0.5% BPM estimation error to under 3 ms', t => {
+  let now = 1000;
+  let tickFn = null;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', fn => { tickFn = fn; return 1; });
+  t.mock.method(globalThis, 'clearInterval', () => {});
+
+  const gridOut = makeGrid(128);
+  // Estimated gridIn says 128 BPM, but the real audio runs 0.5% slower (drift = 0.005)
+  const gridIn = makeGrid(128);
+  const match = { gridOut, gridIn, ratio: 1 };
+  const outgoing = { currentTime: 60, playbackRate: 1, paused: false, ended: false, seeking: false };
+  const incoming = { currentTime: 0, playbackRate: 1, paused: false, ended: false, seeking: false };
+
+  const lock = new BeatLock(outgoing, incoming, match, 1, true);
+  const dt = 0.03; // 30 ms ticks
+  for (let step = 0; step < 300; step++) { // 9 seconds
+    now += dt * 1000;
+    outgoing.currentTime += dt * outgoing.playbackRate;
+    // Simulate a true incoming track whose grid drifts by -0.5% relative to nominal playbackRate
+    incoming.currentTime += dt * incoming.playbackRate * 0.995;
+    tickFn();
+  }
+  const finalErrMs = Math.abs(phaseError(gridOut, outgoing.currentTime, gridIn, incoming.currentTime) * gridOut.period * 1000);
+  assert.ok(finalErrMs < 3, `expected PI PLL error < 3 ms, got ${finalErrMs.toFixed(2)} ms`);
+  assert.ok(lock.integral < -0.003, `integral term learned the drift: ${lock.integral}`);
+  lock.stop();
+});
+
+test('BeatLock drives a dual-deck tempo bridge in lockstep and hands off into a pause-aware seamless glide', t => {
+  let now = 1000;
+  const timers = new Map();
+  let nextId = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', fn => { timers.set(++nextId, fn); return nextId; });
+  t.mock.method(globalThis, 'clearInterval', id => timers.delete(id));
+
+  const gridOut = makeGrid(120);
+  const gridIn = makeGrid(134);
+  const bridge = planTempoBridge(gridOut, gridIn, { maxStretch: 0.14, dualRamp: true });
+  assert.ok(bridge && bridge.dualRamp);
+
+  const outgoing = { currentTime: 100, playbackRate: 1, paused: false, ended: false, seeking: false };
+  const incoming = { currentTime: alignedStart(bridge, 100, 0), playbackRate: 1, paused: false, ended: false, seeking: false };
+  let blendProgress = 0;
+  const blendSeconds = 20;
+
+  const lock = new BeatLock(outgoing, incoming, bridge, 1, true, {
+    bridge,
+    progress: () => blendProgress,
+    blendSeconds,
+    glideProfile: 'balanced',
+    snapBars: false
+  });
+  const lockTimer = lock.timer;
+
+  // Simulate the 20-second dual-deck blend in 40 ms increments
+  const dt = 0.04;
+  let maxPhaseErrMs = 0;
+  for (let i = 0; i < Math.round(blendSeconds / dt); i++) {
+    now += dt * 1000;
+    blendProgress = Math.min(1, (i + 1) * dt / blendSeconds);
+    outgoing.currentTime += dt * outgoing.playbackRate;
+    incoming.currentTime += dt * incoming.playbackRate;
+    timers.get(lockTimer)();
+    const errMs = Math.abs(phaseError(bridge.gridOut, outgoing.currentTime, bridge.gridIn, incoming.currentTime) * bridge.gridOut.period / outgoing.playbackRate * 1000);
+    if (errMs > maxPhaseErrMs) maxPhaseErrMs = errMs;
+  }
+
+  assert.ok(outgoing.playbackRate > 1.04, `outgoing ramped up smoothly to ${outgoing.playbackRate.toFixed(4)}`);
+  assert.ok(incoming.playbackRate > bridge.inStart + 0.03 && incoming.playbackRate < 1, `incoming bridged part-way: ${incoming.playbackRate.toFixed(4)}`);
+  assert.ok(maxPhaseErrMs < 8, `beats stayed locked during the dual-deck tempo ramp (max ${maxPhaseErrMs.toFixed(2)} ms)`);
+
+  // End of blend -> seamless post-mix glide back to 1.0x
+  let released = false;
+  const rateAtRelease = incoming.playbackRate;
+  lock.release(() => { released = true; });
+  assert.ok(lock.glide && lock.glideInfo);
+  const glideTimer = lock.glide;
+
+  // Advance 2 seconds of glide
+  for (let i = 0; i < 50; i++) {
+    now += 40;
+    timers.get(glideTimer)();
+  }
+  const rateMidGlide = incoming.playbackRate;
+  assert.ok(rateMidGlide > rateAtRelease && rateMidGlide < 1, 'smoothly gliding upward toward 1.0x');
+
+  // Pause for 30 seconds! Rate must stay completely frozen
+  incoming.paused = true;
+  now += 30000;
+  timers.get(glideTimer)();
+  near(incoming.playbackRate, rateMidGlide, 1e-9);
+  assert.equal(released, false, 'glide does not finish while paused');
+
+  // Resume and finish glide cleanly
+  incoming.paused = false;
+  let prevRate = incoming.playbackRate;
+  for (let i = 0; i < 800 && !released; i++) {
+    now += 40;
+    timers.get(glideTimer)?.();
+    assert.ok(incoming.playbackRate >= prevRate - 1e-9, 'monotonic return to native tempo');
+    prevRate = incoming.playbackRate;
+  }
+  assert.equal(released, true, 'glide completed cleanly after resume');
+  near(incoming.playbackRate, 1, 1e-9);
+});
+
+// ---- End-to-end Player + Settings + Transition Tab integration ------------------------------
+
+function playerFixture(t) {
+  let id = 0;
+  const timers = new Map();
+  t.mock.method(globalThis, 'setInterval', fn => { timers.set(++id, fn); return id; });
+  t.mock.method(globalThis, 'setTimeout', fn => { timers.set(++id, fn); return id; });
+  t.mock.method(globalThis, 'clearInterval', key => timers.delete(key));
+  t.mock.method(globalThis, 'clearTimeout', key => timers.delete(key));
+  settings.speedMode = 'normal';
+  settings.autoMix = true;
+  saveSettings({ transitionStyle: BEATMATCH_STYLE, beatmatchMaxStretch: 0.14, beatmatchGlide: 'balanced', beatmatchDualRamp: true });
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    p.fading = null;
+    settings.transitionStyle = 'blend';
+    settings.autoMix = false;
+  });
+  cues._reset();
+  mixmemory.reset();
+  mixlearn.reset();
+  const from = { id: 901, title: 'Track A (120 BPM)', duration: 240000, genre: 'House' };
+  const to = { id: 902, title: 'Track B (134 BPM)', duration: 240000, genre: 'House' };
+  p.queue = [from, to]; p.index = 0; p.active = 0; p.loadId = 5;
+  const [outgoing, incoming] = p.decks;
+  for (const deck of p.decks) {
+    Object.assign(deck.audio, {
+      readyState: 4, paused: false, seeking: false, duration: 240, playbackRate: 1, currentTime: 0,
+      buffered: { length: 1, start: () => 0, end: () => 240 },
+      pause() { this.paused = true; },
+      play() { this.paused = false; return Promise.resolve(); },
+      removeAttribute() {}, load() {}
+    });
+  }
+  outgoing.track = from;
+  incoming.track = to;
+  p.normalizer = {
+    ctx: { currentTime: 10 }, effect: false, addDeck: () => true,
+    startDropCut: () => true, clearDropCut() {}, clearEchoOut() {},
+    setFade() {}, fadeDeck() {}, holdBass() {}, swapBass() {},
+    setActive() {}, startTrack() {}, holdFade() {}, setEqualizer() {},
+    sweepLowpass() {}, holdLowpass() {}, clearLowpass() {}
+  };
+  t.mock.method(p, 'updateMediaSession', () => {});
+  t.mock.method(p, 'saveSession', () => {});
+  t.mock.method(p, 'startListening', () => {});
+  t.mock.method(p, 'notify', () => {});
+  t.mock.method(p.beats, 'grid', () => null);
+  return { p, from, to, outgoing, incoming, timers };
+}
+
+test('Seamless DJ mode plans full 16-bar blends at 120 BPM (32 s), bridges 120 -> 134 BPM, resnaps latency, and exposes live glide status', t => {
+  const { p, from, to, outgoing, incoming, timers } = playerFixture(t);
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+
+  const gOut = makeGrid(120, { downbeat: 0, offset: 0 });
+  const gIn = makeGrid(134, { downbeat: 0, offset: 0 });
+  mixmemory.learn(from.id, { grid: gOut, beatToEnd: true });
+  mixmemory.learn(to.id, { grid: gIn, beatToEnd: true });
+
+  // 1) Planning at 120 BPM: 16 bars = 32 s (> old 24 s cap)
+  outgoing.audio.currentTime = 192;
+  const plan = p.planMix(outgoing.audio, 240);
+  assert.equal(plan.bars, 16, 'Seamless DJ gets full 16-bar phrase blend at 120 BPM');
+  near(plan.span, 32, 1e-6);
+  assert.equal(plan.choice.params.dj, 1);
+
+  // 2) Transition tab shows Seamless DJ + BPM bridge
+  const tabEvents = [];
+  const view = {
+    mount() {}, unmount() {}, reveal() {}, conceal() {},
+    setSong() {}, setCurves() {}, setProgress() {},
+    setStyle(text) { tabEvents.push(text); }
+  };
+  const tab = createTransitionTab(p, view, { slides: () => false, frame: () => 0 });
+  t.after(() => tab.destroy());
+
+  // 3) Launch wide-gap 120 -> 134 BPM crossfade
+  p.prepared = {
+    loadId: p.loadId, from: 0, auto: true, track: to, stream: { track: {} },
+    preroll: { deck: incoming, track: to, done: true, grid: gIn, startAt: 0 }
+  };
+  outgoing.audio.currentTime = plan.at;
+  p.startCrossfade();
+
+  assert.ok(p.fading, 'crossfade started');
+  assert.equal(p.fading.genre, 'beatmatch');
+  assert.ok(p.fading.bridge && p.fading.bridge.dualRamp, 'dual-deck tempo bridge active for 120 -> 134 BPM');
+  assert.ok(p.lock && p.lock.bridge === p.fading.bridge);
+
+  // Simulate 70 ms startup latency before beginFade opens incoming gain
+  outgoing.audio.currentTime += 0.07;
+  p.beginFade();
+  const errAfterResnap = Math.abs(phaseError(gOut, outgoing.audio.currentTime, p.lock.match.gridIn, incoming.audio.currentTime) * gOut.period * 1000);
+  assert.ok(errAfterResnap < 5, `pre-fade silent resnap corrected startup latency (${errAfterResnap.toFixed(2)} ms)`);
+  assert.ok(tabEvents.some(s => s === 'Seamless DJ · 120 → 134 BPM'), `tab style label: ${tabEvents.join(', ')}`);
+
+  // 4) Live status reports bridging during mix, then gliding after mix
+  const during = p.autoMixStatus();
+  assert.equal(during.lock.active, true);
+  assert.equal(during.lock.bridging, true);
+  assert.equal(during.lock.bridge.bpmOut, 120);
+  assert.equal(during.lock.bridge.bpmIn, 134);
+
+  // Finish the blend -> enters seamless post-mix tempo glide
+  p.finishFade(p.fading);
+  assert.equal(p.lock, null);
+  assert.ok(p.tempoRelease && p.tempoRelease.glide, 'post-mix tempo glide running');
+  const after = p.autoMixStatus();
+  assert.equal(after.lock.active, false);
+  assert.equal(after.lock.gliding, true);
+  assert.ok(after.lock.glide.durationSec >= 5 && after.lock.glide.remainingSec > 0);
+
+  // Rating works under beatmatch style
+  assert.equal(p.rateMix('good'), true);
+
+  // Advance glide to completion
+  now += 40000;
+  timers.get(p.tempoRelease.glide)();
+  assert.equal(p.tempoRelease, null);
+  near(incoming.audio.playbackRate, 1, 1e-9);
+});
+
+test('Seamless DJ settings persist and clamp out-of-range values cleanly', () => {
+  saveSettings({ transitionStyle: 'beatmatch', beatmatchMaxStretch: 0.99, beatmatchGlide: 'invalid', beatmatchDualRamp: false });
+  assert.equal(settings.transitionStyle, 'beatmatch');
+  assert.equal(settings.beatmatchMaxStretch, 0.16);
+  assert.equal(settings.beatmatchGlide, 'balanced');
+  assert.equal(settings.beatmatchDualRamp, false);
+
+  saveSettings({ beatmatchMaxStretch: 0.01, beatmatchGlide: 'slow', beatmatchDualRamp: true });
+  assert.equal(settings.beatmatchMaxStretch, 0.08);
+  assert.equal(settings.beatmatchGlide, 'slow');
+  assert.equal(settings.beatmatchDualRamp, true);
+
+  // Restore defaults
+  saveSettings({ transitionStyle: 'blend', beatmatchMaxStretch: 0.14, beatmatchGlide: 'balanced', beatmatchDualRamp: true });
+});

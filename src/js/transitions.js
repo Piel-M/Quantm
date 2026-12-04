@@ -5,7 +5,7 @@
 // schedule, the blend's fades and bass swap, a low-pass on the deck).
 import { tempoFit } from './mixorder.js';
 
-export const GENRE_LABELS = Object.freeze({ quickcut: 'Quick cut', doubledrop: 'Double drop', filterfade: 'Filter fade' });
+export const GENRE_LABELS = Object.freeze({ quickcut: 'Quick cut', doubledrop: 'Double drop', filterfade: 'Filter fade', beatmatch: 'Seamless DJ' });
 
 /** The name of a transition's style, for the Auto mix monitor and the transition tab */
 export const styleName = (style, recipe, genre) => recipe ? `Lab DJ · ${recipe}` : GENRE_LABELS[genre] || (style === 'dropcut' ? 'Drop cut' : 'Smooth blend');

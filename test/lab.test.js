@@ -22,10 +22,10 @@ const byId = (data, id) => data.recipes.find(r => r.id === id);
 const data = lab.normalizeRecipes(recipeFile());
 
 test('every build has the Lab DJ styles', () => {
-  assert.deepEqual(lab.transitionStyles(), ['auto', 'blend', 'dropcut', 'lab-blend', 'lab-dropcut', 'lab']);
+  assert.deepEqual(lab.transitionStyles(), ['auto', 'blend', 'dropcut', 'beatmatch', 'lab-blend', 'lab-dropcut', 'lab']);
   // Lab versions of Smooth blend and Drop cut play only their own recipe kinds; Lab DJ: Everything plays all
   assert.deepEqual([lab.labKinds('lab-blend'), lab.labKinds('lab-dropcut'), lab.labKinds('lab')], [['blend'], ['drop', 'cut'], null]);
-  assert.deepEqual(['lab-blend', 'lab-dropcut', 'lab', 'blend', 'dropcut', 'auto'].map(lab.isLabStyle), [true, true, true, false, false, false]);
+  assert.deepEqual(['lab-blend', 'lab-dropcut', 'lab', 'blend', 'dropcut', 'auto', 'beatmatch'].map(lab.isLabStyle), [true, true, true, false, false, false, false]);
 });
 
 test('Lab DJ stays off by default and for anyone who saved another style', async () => {

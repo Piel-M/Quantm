@@ -11,6 +11,7 @@
 
 import * as beats from './beats.js';
 import { ChromaAccumulator, estimateKey } from './keys.js';
+import { bridgeRatesAt, computePhaseResnap, glideDuration, hermiteGlide, smootherstep, DEFAULT_GLIDE_PROFILE } from './beatmatch.js';
 
 const POLL_MS = 10;
 const KEEP_SECONDS = 40;          // how much of each deck's recent playing is kept for analysis
@@ -20,10 +21,14 @@ const MAX_SAMPLES = Math.ceil((KEEP_SECONDS + 5) * 1000 / POLL_MS * 1.5); // saf
 const MIN_CONFIDENCE = 0.25;
 export const ANALYZE_SECONDS = 7; // how much of the next song is pre-played to find its beat
 export const ANALYZE_MAX_SECONDS = 12; // ...or longer, up to this, when its intro has no drums
-const LOCK_MS = 50;
+const LOCK_MS = 30;               // 33 Hz PI phase-locked loop tick
+const GLIDE_MS = 40;              // 25 Hz post-mix tempo glide tick
 const CATCH_UP_SECONDS = 2;       // the first seconds of a mix may correct harder (incoming is still quiet)
-const DEAD_ZONE = 0.008;          // beats within 8 ms are together; leave the tempo alone
-const RELEASE_SECONDS = 8;        // after the mix the incoming song eases back to its own tempo
+const DEAD_ZONE = 0.002;          // soft dead-zone (2 ms): continuous at boundary so proportional term never limit-cycles
+const INTEGRAL_GAIN = 0.65;       // PI integral gain: cancels steady-state BPM estimation mismatch cleanly
+const INTEGRAL_LIMIT = 0.015;     // anti-windup cap (+/-1.5% residual tempo drift)
+const RATE_EPS = 0.0004;          // minimum playbackRate delta before writing to the audio element
+const RELEASE_SECONDS = 8;        // fallback release length if adaptive duration is unavailable
 
 const KEY_EVERY = 0.15;           // media seconds between spectra fed to key detection (a few times a second is plenty)
 const KEY_EDGE = 10;              // the first and last seconds are intro noise, fades and outros: not the song's key
@@ -445,56 +450,135 @@ export function shortenForClash({ span, phrase, grid, dur, now = 0, rate = 1, ou
   return half < span - 1e-6 ? { span: half, phrase: null } : null;
 }
 
-/** Keeps the incoming song's beats on the outgoing song's by nudging its speed, like a DJ riding the pitch fader */
+/**
+ * Keeps the incoming song's beats locked to the outgoing song's via a PI phase-locked loop (PLL),
+ * optionally driving a synchronized dual-deck tempo bridge during the blend, and then gliding the
+ * incoming song back to its native tempo along a C2 smootherstep / C1-continuous Hermite curve.
+ */
 export class BeatLock {
-  constructor(outgoing, incoming, match, baseRate, lock = true) {
+  constructor(outgoing, incoming, match, baseRate, lock = true, opts = {}) {
     this.outgoing = outgoing;
     this.incoming = incoming;
     this.match = match;
     this.baseRate = baseRate;
-    this.target = baseRate * match.ratio;
+    this.bridge = opts.bridge || null;
+    this.progress = typeof opts.progress === 'function' ? opts.progress : null;
+    this.blendSeconds = Number.isFinite(opts.blendSeconds) && opts.blendSeconds > 0 ? opts.blendSeconds : 16;
+    this.glideProfile = opts.glideProfile || DEFAULT_GLIDE_PROFILE;
+    this.snapBars = !!opts.snapBars;
+    this.outTarget = baseRate * (this.bridge?.outStart ?? 1);
+    this.target = baseRate * (this.bridge?.inStart ?? match.ratio);
     this.startedAt = null;
+    this.lastTickAt = null;
     this.error = null;
+    this.integral = 0;
+    this.lastSlope = 0;
+    this.masterBpm = (this.bridge?.bpmStart ?? match.gridOut?.bpm ?? null);
+    this.rampProgress = 0;
+    this.resnapped = false;
+    this.glide = null;
+    this.glideInfo = null;
     this.timer = lock ? setInterval(() => this.tick(), LOCK_MS) : null;
     if (lock) incoming.playbackRate = this.target;
   }
 
+  /**
+   * Silent pre-fade phase re-snap: cancels HTMLAudioElement.play() startup latency (typically 30-120 ms)
+   * right before the incoming deck's gain opens from 0, so the very first audible beat is already locked.
+   */
+  resnapIfSilent() {
+    const { outgoing, incoming, match } = this;
+    if (!this.timer || this.resnapped || incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking) return null;
+    const snap = computePhaseResnap(match, outgoing.currentTime, incoming.currentTime, {
+      outRate: outgoing.playbackRate || 1,
+      buffered: incoming.buffered,
+      duration: incoming.duration
+    });
+    if (!snap) return null;
+    incoming.currentTime = snap.target;
+    this.error = 0;
+    this.integral = 0;
+    this.resnapped = true;
+    return snap;
+  }
+
   tick() {
     const { outgoing, incoming, match } = this;
-    if (incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking) return;
-    if (this.startedAt === null) this.startedAt = performance.now();
+    if (incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking) {
+      this.lastTickAt = null;
+      return;
+    }
+    const now = performance.now();
+    if (this.startedAt === null) this.startedAt = now;
+    const dt = this.lastTickAt == null ? LOCK_MS / 1000 : Math.min(0.2, Math.max(0.005, (now - this.lastTickAt) / 1000));
+    this.lastTickAt = now;
+
+    // Dual-deck synchronized tempo bridge: both decks ride the same C2 master BPM curve
+    // while keeping inRate / outRate === ratio constant so beat phase stays locked throughout.
+    if (this.bridge?.dualRamp && this.progress) {
+      const br = bridgeRatesAt(this.bridge, this.progress(), this.baseRate, this.blendSeconds);
+      this.outTarget = br.outRate;
+      this.target = br.inRate;
+      this.lastSlope = br.slopeInPerSec;
+      this.masterBpm = br.masterBpm;
+      this.rampProgress = br.rampProgress;
+      if (Math.abs(this.outTarget - outgoing.playbackRate) > RATE_EPS) outgoing.playbackRate = this.outTarget;
+    }
+
     const ahead = beats.phaseError(match.gridOut, outgoing.currentTime, match.gridIn, incoming.currentTime);
     if (!Number.isFinite(ahead)) return;
-    const raw = ahead * match.gridOut.period / (outgoing.playbackRate || 1);
-    // smoothed, so timer jitter in the readings doesn't make the tempo wobble
-    this.error = this.error == null ? raw : this.error * 0.6 + raw * 0.4;
-    const seconds = Math.abs(this.error) < DEAD_ZONE ? 0 : this.error;
-    const catchingUp = (performance.now() - this.startedAt) / 1000 < CATCH_UP_SECONDS;
-    const limit = catchingUp ? 0.1 : 0.03;
-    // close the gap in under a second, never bending the tempo more than the limit
-    const nudge = Math.max(-limit, Math.min(limit, -1.5 * seconds));
+    const outRate = outgoing.playbackRate || 1;
+    const raw = ahead * match.gridOut.period / outRate;
+    // Exponential smoothing prevents timer jitter from causing audible flutter
+    this.error = this.error == null ? raw : this.error * 0.65 + raw * 0.35;
+    // Continuous soft dead-zone: avoids step-discontinuity limit cycles at the boundary
+    const seconds = Math.abs(this.error) <= DEAD_ZONE ? 0 : Math.sign(this.error) * (Math.abs(this.error) - DEAD_ZONE);
+    const catchingUp = (now - this.startedAt) / 1000 < CATCH_UP_SECONDS;
+    const limit = catchingUp ? 0.09 : 0.025;
+    const kp = catchingUp ? 1.5 : 1.1;
+
+    // Type-2 PLL integral term: integrates the smoothed error directly (zero-mean jitter averages out,
+    // while any real BPM mismatch between grids is learned and driven to ~0 ms steady-state error).
+    if (Math.abs(this.error) < 0.08) {
+      const tentative = -kp * seconds - this.integral;
+      const saturatedSameDir = (tentative >= limit && this.error < 0) || (tentative <= -limit && this.error > 0);
+      if (!saturatedSameDir) {
+        this.integral = Math.max(-INTEGRAL_LIMIT, Math.min(INTEGRAL_LIMIT, this.integral + INTEGRAL_GAIN * this.error * dt));
+      }
+    }
+
+    const nudge = Math.max(-limit, Math.min(limit, -kp * seconds - this.integral));
     const rate = this.target * (1 + nudge);
-    if (Math.abs(rate - incoming.playbackRate) > 0.001) incoming.playbackRate = rate;
+    if (Math.abs(rate - incoming.playbackRate) > RATE_EPS) incoming.playbackRate = rate;
   }
 
   /** The speed setting changed: aim for the new rate (mid-mix or while easing back) */
   setBaseRate(rate) {
     this.baseRate = rate;
-    this.target = rate * this.match.ratio;
+    if (this.bridge?.dualRamp && this.progress) {
+      const br = bridgeRatesAt(this.bridge, this.progress(), rate, this.blendSeconds);
+      this.outTarget = br.outRate;
+      this.target = br.inRate;
+    } else {
+      this.outTarget = rate;
+      this.target = rate * this.match.ratio;
+    }
     if (this.timer) return;
     clearInterval(this.glide);
     this.glide = null;
+    this.glideInfo = null;
     this.incoming.playbackRate = rate;
     const done = this.onReleased;
     this.onReleased = null;
     done?.();
   }
 
-  /** The mix is over: ease the song back to its own tempo */
-  release(onDone = () => {}) {
+  /** The mix is over: ease the incoming song seamlessly back to its native tempo (pause-aware, C2/Hermite) */
+  release(onDone = () => {}, opts = {}) {
     clearInterval(this.timer);
     clearInterval(this.glide);
     this.glide = null;
+    this.glideInfo = null;
     this.timer = null;
     this.onReleased = onDone;
     const done = () => {
@@ -505,13 +589,62 @@ export class BeatLock {
     const audio = this.incoming;
     const from = audio.playbackRate;
     const to = this.baseRate;
-    if (Math.abs(from - to) < 0.001) { audio.playbackRate = to; done(); return; }
-    const started = performance.now();
+    const delta = Math.abs(from - to);
+    if (delta < 0.0005) { audio.playbackRate = to; done(); return; }
+
+    const durationSec = glideDuration(delta, {
+      profile: opts.glideProfile ?? this.glideProfile,
+      gridIn: this.match?.gridIn,
+      baseRate: this.baseRate,
+      snapBars: opts.snapBars ?? this.snapBars
+    }) || RELEASE_SECONDS;
+    const m0 = this.lastSlope * durationSec;
+    const useHermite = Math.abs(m0) > 1e-4 && m0 * (to - from) > 0;
+    const nativeBpm = this.bridge?.nativeBpmIn ?? this.match?.gridIn?.bpm ?? null;
+
+    let elapsed = 0;
+    let lastNow = performance.now();
+    this.glideInfo = {
+      progress: 0,
+      durationSec,
+      remainingSec: durationSec,
+      fromRate: from,
+      toRate: to,
+      currentRate: from,
+      currentBpm: nativeBpm ? nativeBpm * from : null,
+      targetBpm: nativeBpm ? nativeBpm * to : null
+    };
+
     const glide = setInterval(() => {
-      const t = Math.min(1, (performance.now() - started) / (RELEASE_SECONDS * 1000));
-      audio.playbackRate = from + (to - from) * t;
-      if (t >= 1) { clearInterval(glide); this.glide = null; done(); }
-    }, 100);
+      const now = performance.now();
+      // Pause-aware: freeze the tempo glide while paused or seeking so resuming never jumps tempo
+      if (audio.paused || audio.seeking) {
+        lastNow = now;
+        return;
+      }
+      elapsed += Math.max(0, (now - lastNow) / 1000);
+      lastNow = now;
+      const u = Math.min(1, elapsed / durationSec);
+      const next = u >= 1 ? to : (useHermite ? hermiteGlide(u, from, to, m0) : from + (to - from) * smootherstep(u));
+      if (u >= 1 || Math.abs(next - audio.playbackRate) > RATE_EPS) audio.playbackRate = next;
+      if (u >= 1) {
+        clearInterval(glide);
+        this.glide = null;
+        this.glideInfo = null;
+        done();
+      } else {
+        this.glideInfo = {
+          progress: u,
+          durationSec,
+          remainingSec: Math.max(0, durationSec - elapsed),
+          fromRate: from,
+          toRate: to,
+          currentRate: audio.playbackRate,
+          currentBpm: nativeBpm ? nativeBpm * audio.playbackRate : null,
+          targetBpm: nativeBpm ? nativeBpm * to : null
+        };
+      }
+    }, GLIDE_MS);
     this.glide = glide;
   }
 
@@ -520,8 +653,12 @@ export class BeatLock {
     clearInterval(this.timer);
     clearInterval(this.glide);
     this.glide = null;
+    this.glideInfo = null;
     this.onReleased = null;
     this.timer = null;
     this.incoming.playbackRate = rate;
+    if (this.bridge?.dualRamp && this.outgoing && !this.outgoing.ended) {
+      this.outgoing.playbackRate = rate;
+    }
   }
 }

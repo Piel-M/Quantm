@@ -219,6 +219,8 @@
 .settings-usage-value { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
 
 /* Auto mix tab: live status, learned table, activity feed */
+.automix-beatmatch-opts { margin: 8px 0 4px; padding-left: 12px; border-left: 2px solid var(--accent); }
+.automix-beatmatch-opts[hidden] { display: none; }
 .automix-rows { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
 .automix-row { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 12px; align-items: baseline; font-size: 13px; }
 .automix-label { color: var(--muted); font-weight: 600; }

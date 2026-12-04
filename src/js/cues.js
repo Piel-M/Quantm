@@ -122,7 +122,7 @@ export function setPair(fromId, toId, value) {
       in: value.in == null ? null : time(value.in),
       fade: Number.isFinite(fade) ? Math.min(MAX_FADE, Math.max(0, fade)) : null
     };
-    if (['auto', 'blend', 'dropcut'].includes(value.style)) data.pairs[key].style = value.style;
+    if (['auto', 'blend', 'dropcut', 'beatmatch'].includes(value.style)) data.pairs[key].style = value.style;
     const curve = normalizeCurve(value.curve);
     if (curve) data.pairs[key].curve = curve;
   }

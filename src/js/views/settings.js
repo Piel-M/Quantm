@@ -15,6 +15,7 @@ import * as mixlearn from '../mixlearn.js';
 import * as mixpairs from '../mixpairs.js';
 import * as lab from '../lab.js';
 import { styleName } from '../transitions.js';
+import { GLIDE_PROFILES, isBeatmatchStyle, normalizeBridgeStretch, normalizeGlideProfile } from '../beatmatch.js';
 import * as look from '../appearance.js';
 import { pageHeader, button, toast, avatar, confirmDialog, promptDialog, removeAllDownloads } from '../ui.js';
 import { subscribeUpdates, performUpdate, updateStatusText } from '../updates.js';
@@ -831,12 +832,25 @@ async function autoMixTab(cleanups) {
           (s.mix.bass ? (s.mix.progress < 0.5 ? '  ·  bass swaps at 50%' : '  ·  bass swapped') : ''), bar)));
       }
       if (s.lock) {
-        const ms = Math.abs(s.lock.errorMs);
-        const tone = !s.lock.active ? '' : ms < 12 ? 'good' : ms < 30 ? 'warn' : 'bad';
-        rows.push(row('Beat lock', s.lock.active
-          ? `${ms.toFixed(0)} ms apart  ·  next song ${pct(Math.abs(s.lock.tempo), 1)} ${s.lock.tempo >= 0 ? 'faster' : 'slower'}` +
-            (Math.abs(s.lock.nudge) > 0.001 ? `, nudging ${pct(s.lock.nudge, 1)}` : '')
-          : 'mix done, easing back to its own tempo', tone));
+        if (s.lock.active) {
+          const ms = Math.abs(s.lock.errorMs);
+          const tone = ms < 12 ? 'good' : ms < 30 ? 'warn' : 'bad';
+          const bridgeInfo = s.lock.bridging && s.lock.bridge
+            ? `  ·  bridging ${s.lock.bridge.bpmOut.toFixed(1)} → ${s.lock.bridge.bpmIn.toFixed(1)} BPM` +
+              (s.lock.masterBpm ? ` (now ${s.lock.masterBpm.toFixed(1)} BPM)` : '')
+            : `  ·  next song ${pct(Math.abs(s.lock.tempo), 1)} ${s.lock.tempo >= 0 ? 'faster' : 'slower'}`;
+          rows.push(row('Beat lock', `${ms.toFixed(1)} ms apart${bridgeInfo}` +
+            (Math.abs(s.lock.nudge) > 0.001 ? `, PLL ${pct(s.lock.nudge, 1)}` : ''), tone));
+        } else if (s.lock.gliding && s.lock.glide) {
+          const g = s.lock.glide;
+          const bar = h('span.automix-bar', h('span', { style: { width: pct(g.progress) } }));
+          const detail = g.currentBpm && g.targetBpm
+            ? `${g.currentBpm.toFixed(1)} → ${g.targetBpm.toFixed(1)} BPM`
+            : `${g.currentRate.toFixed(3)}× → ${g.toRate.toFixed(2)}×`;
+          rows.push(row('Tempo glide', h('span', `Returning to original tempo: ${detail}  ·  ${g.remainingSec.toFixed(1)} s left`, bar), 'good'));
+        } else {
+          rows.push(row('Beat lock', 'mix done, easing back to its own tempo'));
+        }
       }
       if (s.outcome) rows.push(row('Verdict', s.outcome.during ? 'mixing: rate it with the thumbs in the player (skipping alone teaches nothing)'
         : `thumbs window open for about 20 s of listening (${Math.min(20, s.outcome.listened || 0).toFixed(0)} s so far): only your ratings teach transition preferences`));
@@ -881,13 +895,30 @@ async function autoMixTab(cleanups) {
   const timer = setInterval(render, 500);
   cleanups.push(() => clearInterval(timer));
 
+  const bmControls = h('div.automix-beatmatch-opts',
+    sliderRow('Max tempo bridge', 'How far apart two songs’ tempos can be and still beatmatch cleanly using dual-deck tempo ramping.',
+      { min: 8, max: 16, step: 1, value: Math.round(normalizeBridgeStretch(settings.beatmatchMaxStretch) * 100), unit: '%' },
+      v => saveSettings({ beatmatchMaxStretch: v / 100 })),
+    chipRow('Tempo return', 'How gently the incoming song glides back to its original tempo after the blend.',
+      Object.values(GLIDE_PROFILES).map(p => ({ id: p.id, label: p.label })),
+      normalizeGlideProfile(settings.beatmatchGlide),
+      v => saveSettings({ beatmatchGlide: v })),
+    toggleRow('Dual-deck tempo ramp', 'Glide both songs together during the blend so the incoming song arrives closer to its native BPM without breaking beat lock.',
+      settings.beatmatchDualRamp !== false,
+      on => saveSettings({ beatmatchDualRamp: on }))
+  );
+  const syncBmVisibility = () => { bmControls.hidden = !isBeatmatchStyle(settings.transitionStyle); };
+  syncBmVisibility();
+  cleanups.push(store.on('settings', syncBmVisibility));
+
   return h('div',
     card('Auto mix', 'DJ-style transitions that learn from every song and every rating. Updates live while you listen.',
       toggleRow('Auto mix', 'Beat-matched mixes between songs. Also in Playback → Crossfade.', settings.autoMix === true, (on) => saveSettings({ autoMix: on })),
-      selectRow('Transition style', 'Smooth blend mixes over the end of each song. Drop cut skips to the next song’s drop. Auto picks what suits the music: a quick cut for hip-hop, a double drop for drum and bass or dubstep, a slow filter fade for deep house and ambient, and a drop cut for energetic electronic pairs with a clear drop.',
-        [{ id: 'blend', label: 'Smooth blend (default)' }, { id: 'auto', label: 'Auto' }, { id: 'dropcut', label: 'Drop cut' },
+      selectRow('Transition style', 'Seamless DJ locks beats with a PI phase loop, bridges wider BPM gaps across both decks, and glides smoothly back to the original tempo. Smooth blend mixes over the end of each song. Drop cut skips to the next song’s drop. Auto picks by genre.',
+        [{ id: 'blend', label: 'Smooth blend (default)' }, { id: 'beatmatch', label: 'Seamless DJ (Beatmatch & Tempo Glide)' }, { id: 'auto', label: 'Auto' }, { id: 'dropcut', label: 'Drop cut' },
           { id: 'lab-blend', label: 'Lab DJ: Smooth blend' }, { id: 'lab-dropcut', label: 'Lab DJ: Drop cut' }, { id: 'lab', label: 'Lab DJ: Everything' }],
         settings.transitionStyle || 'blend', value => saveSettings({ transitionStyle: value, transitionStyleChosen: true })),
+      bmControls,
       now),
     card('What it has learned', 'Slowly, per genre and tempo range: what it tries next starts from these. A genre starts from the any-genre values for its tempo.', learned, autoMixLearning()),
     labCard(),

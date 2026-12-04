@@ -19,7 +19,7 @@ const LAB_STYLES = { 'lab-blend': ['blend'], 'lab-dropcut': ['drop', 'cut'], lab
 
 /** Transition styles the setting accepts */
 export function transitionStyles() {
-  return ['auto', 'blend', 'dropcut', ...Object.keys(LAB_STYLES)];
+  return ['auto', 'blend', 'dropcut', 'beatmatch', ...Object.keys(LAB_STYLES)];
 }
 
 /** One of the Lab DJ style names */

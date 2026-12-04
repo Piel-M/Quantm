@@ -48,7 +48,11 @@ export function createTransitionTab(player, view, { slides = defaultSlides, fram
   function draw(f) {
     const values = curveValues(f, f?.style === 'dropcut');
     view.setCurves(curvePath(values.fadeOut), curvePath(values.fadeIn));
-    view.setStyle(f ? styleName(f.style, f.lab?.recipe?.id, f.genre) : styleName('blend'));
+    let label = f ? styleName(f.style, f.lab?.recipe?.id, f.genre) : styleName('blend');
+    if (f?.bridge && Math.abs(f.bridge.ratio - 1) >= 0.004) {
+      label += ` · ${Math.round(f.bridge.bpmOut)} → ${Math.round(f.bridge.nativeBpmIn)} BPM`;
+    }
+    view.setStyle(label);
     run.sig = f ? signature(f) : [];
     const schedule = f ? curveSchedule(f, f.style === 'dropcut') : null;
     run.length = f ? (schedule ? schedule.end - schedule.start : f.seconds) : 0;

@@ -3,6 +3,7 @@ import * as api from './api.js';
 import { normalizeEqualizer } from './equalizer.js';
 import { Emitter } from './dom.js';
 import { transitionStyles } from './lab.js';
+import { DEFAULT_MAX_BRIDGE, DEFAULT_GLIDE_PROFILE, normalizeBridgeStretch, normalizeGlideProfile } from './beatmatch.js';
 import { toast } from './ui.js';
 import { isExternal } from './sources.js';
 
@@ -145,7 +146,10 @@ const defaults = {
   keepPitch: true,          // custom speed keeps the original pitch
   crossfade: 0,             // seconds (0-12), 0 = off
   autoMix: false,           // DJ-style transitions: beat-matched, bass swap (automix.js)
-  transitionStyle: 'blend', // Auto mix: blend / auto / dropcut / Lab DJ styles; pair overrides win
+  transitionStyle: 'blend', // Auto mix: blend / auto / dropcut / beatmatch / Lab DJ styles; pair overrides win
+  beatmatchMaxStretch: DEFAULT_MAX_BRIDGE,   // Seamless DJ: max tempo bridge (+/-8% to +/-16%)
+  beatmatchGlide: DEFAULT_GLIDE_PROFILE,     // Seamless DJ: tempo return speed (slow | balanced | brisk)
+  beatmatchDualRamp: true,                   // Seamless DJ: dual-deck synchronized tempo ramp during blend
   transitionTab: true,      // a small tab drops in during a transition and shows the fades (transition-tab.js)
   mixOrder: false,          // shuffle orders songs so each blends into the next (needs autoMix; mixorder.js)
   ...VISUALIZER_DEFAULTS
@@ -156,11 +160,17 @@ export const settings = Object.assign({}, defaults, savedSettings);
 
 settings.eq = normalizeEqualizer(settings.eq);
 settings.transitionStyle = transitionStyles().includes(settings.transitionStyle) ? settings.transitionStyle : defaults.transitionStyle;
+settings.beatmatchMaxStretch = normalizeBridgeStretch(settings.beatmatchMaxStretch);
+settings.beatmatchGlide = normalizeGlideProfile(settings.beatmatchGlide);
+settings.beatmatchDualRamp = settings.beatmatchDualRamp !== false;
 // 1.2.2-dev.3 saved 'auto' as the default; smooth blend is the default now unless 'auto' was picked on purpose
 if (savedSettings?.transitionStyle === 'auto' && !savedSettings.transitionStyleChosen) settings.transitionStyle = 'blend';
 
 export function saveSettings(patch) {
   if ('transitionStyle' in patch && !transitionStyles().includes(patch.transitionStyle)) patch = { ...patch, transitionStyle: defaults.transitionStyle };
+  if ('beatmatchMaxStretch' in patch) patch = { ...patch, beatmatchMaxStretch: normalizeBridgeStretch(patch.beatmatchMaxStretch) };
+  if ('beatmatchGlide' in patch) patch = { ...patch, beatmatchGlide: normalizeGlideProfile(patch.beatmatchGlide) };
+  if ('beatmatchDualRamp' in patch) patch = { ...patch, beatmatchDualRamp: !!patch.beatmatchDualRamp };
   if (patch.eq) patch = { ...patch, eq: normalizeEqualizer(patch.eq) };
   Object.assign(settings, patch);
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
