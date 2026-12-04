@@ -192,3 +192,44 @@ test('djDockAuto setting persists cleanly', () => {
   saveSettings({ djDockAuto: true });
   assert.equal(settings.djDockAuto, true);
 });
+
+test('player.jumpToTransition seeks right before the planned transition in Seamless DJ mode only', t => {
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  t.mock.method(globalThis, 'setTimeout', () => 0);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+
+  saveSettings({ autoMix: true, transitionStyle: 'beatmatch' });
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    p.fading = null;
+    saveSettings({ autoMix: false, transitionStyle: 'blend' });
+  });
+  cues._reset(); mixmemory.reset(); mixlearn.reset();
+
+  const a = { id: 801, title: 'Track A', duration: 240000 };
+  const b = { id: 802, title: 'Track B', duration: 240000 };
+  p.queue = [a, b]; p.index = 0; p.active = 0; p.loadId = 7;
+  Object.assign(p.decks[0].audio, {
+    readyState: 4, paused: false, seeking: false, duration: 240, playbackRate: 1, currentTime: 10,
+    pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); }
+  });
+  p.decks[0].track = a;
+  p.normalizer = { ctx: { currentTime: 10 }, addDeck: () => true, setEqualizer() {} };
+  t.mock.method(p, 'prepareNext', () => {});
+  t.mock.method(p, 'checkCrossfade', () => {});
+  t.mock.method(p.beats, 'grid', () => null);
+
+  // When already planned & pre-rolled, seeks 3 s before mixAt
+  p.mixAt = { loadId: p.loadId, at: 208 };
+  p.prepared = { loadId: p.loadId, track: b, stream: { track: {} }, preroll: { deck: p.decks[1], track: b, done: true } };
+  assert.equal(p.jumpToTransition(), true);
+  near(p.audio.currentTime, 205, 0.01);
+
+  // Outside Seamless DJ mode, returns false without seeking
+  p.audio.currentTime = 15;
+  saveSettings({ transitionStyle: 'blend' });
+  assert.equal(p.jumpToTransition(), false);
+  near(p.audio.currentTime, 15, 0.01);
+});

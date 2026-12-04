@@ -128,11 +128,21 @@ export function mountPlayerBar(root, { offline = false } = {}) {
     unmount: () => { mixRateEl.hidden = true; }
   }, { reducedMotion: reduceMotion });
   const pbLeft = h('div.pb-left', art, pbText, likeSlot, addBtn, mixRateEl);
+  const nextBtn = iconButton('next', 'Next (Ctrl+→)', () => player.next(), 'pb-skip');
+  nextBtn.addEventListener('contextmenu', (e) => {
+    if (!player.autoMix || !player.beatmatchActive() || !player.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    menu([
+      { label: 'Aller à la transition', icon: 'turntable', onclick: () => player.jumpToTransition() },
+      { label: 'Mix now', icon: 'mixOrder', onclick: () => player.triggerMixNow() }
+    ], e);
+  });
   const controls = h('div.pb-controls',
     shuffleBtn,
     iconButton('prev', 'Previous (Ctrl+←)', () => player.prev(), 'pb-skip'),
     playBtn,
-    iconButton('next', 'Next (Ctrl+→)', () => player.next(), 'pb-skip'),
+    nextBtn,
     repeatBtn
   );
   const pbCenter = h('div.pb-center', controls, progressRow);

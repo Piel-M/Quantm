@@ -882,6 +882,45 @@ class Player extends Emitter {
     return true;
   }
 
+  /**
+   * Seek near the current song's planned transition (Seamless DJ mode): leaves just enough lead time
+   * for pre-roll beat analysis if the next track isn't analyzed yet, or 3 s ahead when it already is.
+   */
+  jumpToTransition() {
+    if (this.fading || this.loading || !this.current || !this.autoMix || !this.beatmatchActive()) return false;
+    const upcoming = this.queue[this.index + 1] || (this.repeat === 'all' && this.queue.length > 1 ? this.queue[0] : null);
+    if (!upcoming) {
+      toast('Add a next track to the queue to jump to the transition');
+      return false;
+    }
+    const audio = this.audio;
+    const dur = this.duration;
+    if (!(dur > 0)) return false;
+    const rate = audio.playbackRate || 1;
+    const prep = this.prepared?.loadId === this.loadId ? this.prepared : null;
+    const ready = !!(prep?.stream && prep.preroll?.done);
+    const leadSec = (ready ? 3 : AUTO_LEAD) * rate;
+
+    let mixStart = this.mixAt?.loadId === this.loadId ? this.mixAt.at : null;
+    if (mixStart == null) {
+      const known = this.structureOf(this.current.id);
+      const grid = this.outgoingGrid(audio, dur);
+      const estSpan = mixSeconds(grid, rate, 1, BEATMATCH_MAX_SECONDS);
+      const phrase = phraseMix({ grid, dur, now: 0, rate, factor: 1, maxSeconds: BEATMATCH_MAX_SECONDS,
+        outroStart: known.outroStart != null && dur - known.outroStart >= 6 * rate && dur - known.outroStart <= BEATMATCH_MAX_SECONDS * rate ? known.outroStart : null });
+      mixStart = phrase ? phrase.at : Math.max(0, dur - Math.min(estSpan, dur * 0.45));
+    }
+
+    const target = Math.max(0, Math.min(dur - 4 * rate, mixStart - leadSec));
+    this.beats.watch(audio);
+    if (audio.paused) this.play();
+    this.seek(target);
+    if (!prep) this.prepareNext();
+    this.checkCrossfade();
+    this.logMix('plan', `Jumped to ${mmss(target)} (approaching transition into ${quote(upcoming)})`);
+    return true;
+  }
+
   /** Add a line to the Auto mix activity log (kind: plan, listen, mix, memory, good, bad) */
   logMix(kind, text) {
     this.mixLog.unshift({ at: Date.now(), kind, text });
