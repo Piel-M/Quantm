@@ -659,3 +659,160 @@ test('Seamless DJ keeps Deck A and Deck B live BPMs strictly matched during mix 
   assert.ok(snap.deckA.liveBpm > 169 && snap.deckB.liveBpm > 169, `both decks locked near 170 BPM: A=${snap.deckA.liveBpm}, B=${snap.deckB.liveBpm}`);
   near(snap.deckA.liveBpm, snap.deckB.liveBpm, 0.05);
 });
+
+test('Disabling Auto mix cleans up mixAt/mixPlan/prepared, stops Seamless DJ label, and restores normal speed', t => {
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  t.mock.method(globalThis, 'setTimeout', () => 0);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    p.fading = null;
+    saveSettings({ autoMix: false, transitionStyle: 'blend', beatmatchMasterBpm: null });
+  });
+  cues._reset(); mixmemory.reset(); mixlearn.reset();
+  const a = { id: 9401, title: 'Out 165', duration: 240000 };
+  const b = { id: 9402, title: 'Next 175', duration: 240000 };
+  p.queue = [a, b]; p.index = 0; p.active = 0; p.loadId = 5;
+  p.decks[0].track = a;
+  Object.assign(p.decks[0].audio, { currentTime: 40, duration: 240, playbackRate: 170 / 165, paused: false });
+  p.normalizer = { ctx: { currentTime: 5 }, addDeck: () => true, setEqualizer() {}, clearDropCut() {}, clearEchoOut() {} };
+  p.trackAnalyses.set(a.id, { grid: { bpm: 165, period: 60 / 165, offset: 0, confidence: 0.9 }, full: true });
+
+  saveSettings({ autoMix: true, transitionStyle: 'beatmatch', beatmatchMasterBpm: 170 });
+  p.mixAt = { loadId: p.loadId, at: 150 };
+  p.mixPlan = { loadId: p.loadId, span: 20 };
+  p.mixNowPending = p.loadId;
+  p.prepared = { loadId: p.loadId, from: 0, auto: true, track: b, preroll: null };
+
+  const snapOn = p.djSnapshot();
+  assert.equal(snapOn.styleLabel, 'Seamless DJ');
+  assert.equal(snapOn.masterBpmLock, 170);
+  assert.ok(snapOn.mixInSec > 0);
+
+  // Turning Auto mix OFF must clear all planned transition state & restore 1.0x speed immediately
+  saveSettings({ autoMix: false });
+  assert.equal(p.mixAt, null);
+  assert.equal(p.mixPlan, null);
+  assert.equal(p.mixNowPending, null);
+  assert.equal(p.prepared, null);
+  near(p.decks[0].audio.playbackRate, 1, 1e-6);
+
+  const snapOff = p.djSnapshot();
+  assert.equal(snapOff.autoMix, false);
+  assert.equal(snapOff.styleLabel, 'Auto mix: Off');
+  assert.equal(snapOff.mixInSec, null);
+  assert.equal(snapOff.masterBpmLock, null);
+});
+
+test('djSnapshot rejects stale prepared track mismatched with queue[index+1], and Smart Match ignores fake 5 Hz waveform BPMs', t => {
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    saveSettings({ autoMix: false, transitionStyle: 'blend', djSmartMatch: false });
+  });
+  cues._reset(); mixmemory.reset(); mixlearn.reset();
+
+  const cur = { id: 9501, title: 'Current Tekno', duration: 240000 };
+  const realNext = { id: 9502, title: 'Promoted Next', duration: 240000 };
+  const stale = { id: 9503, title: 'Old Stale Track', duration: 240000 };
+  p.queue = [cur, realNext, stale]; p.index = 0; p.active = 0; p.loadId = 7;
+  p.decks[0].track = cur;
+  Object.assign(p.decks[0].audio, { currentTime: 50, duration: 240, playbackRate: 1, paused: false });
+  p.normalizer = { ctx: { currentTime: 10 }, addDeck: () => true, setEqualizer() {} };
+  p.trackAnalyses.set(cur.id, { grid: { bpm: 170, period: 60 / 170, offset: 0, confidence: 0.9 }, full: true });
+
+  // Stale prepared track differs from queue[1]: Deck B MUST show realNext, never stale!
+  p.prepared = { loadId: p.loadId, from: 0, auto: true, wrap: false, track: stale, preroll: null };
+  saveSettings({ autoMix: true, transitionStyle: 'beatmatch' });
+  const snap = p.djSnapshot();
+  assert.equal(snap.deckB.track.id, realNext.id, 'incoming deck always reflects actual queue[index + 1]');
+
+  // A track with ONLY a 5 Hz SoundCloud waveform envelope (no real PCM/live/memory/title BPM) must NOT produce a fake BPM!
+  const fakeWave = Array.from({ length: 1200 }, (_, i) => (i % 3 === 0 ? 1 : 0.1)); // 5 Hz -> pulses every 0.6s -> fake 100 BPM
+  p.waveSamples.set(realNext.id, fakeWave);
+  p.mixFeatureCache.delete(realNext.id);
+  assert.equal(p.realBpmOf(realNext), null, 'ignores aliased 5 Hz waveform BPM guess');
+  assert.equal(p.smartFeatures(realNext).bpm, null, 'smartFeatures refuses fake waveform BPM');
+  assert.equal(p.smartMatchScore(realNext, cur), null, 'smartMatchScore returns null until real BPM is known');
+});
+
+test('DJ Booth renders minimal 5-control header with Options popover & Master BPM lock, and aligns Up next during fading', async t => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const hadRaf = 'requestAnimationFrame' in globalThis;
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  const hadRemoveAttr = typeof document.documentElement.removeAttribute === 'function';
+  if (!hadRemoveAttr) document.documentElement.removeAttribute = k => document.documentElement.attributes.delete(k);
+  const hadCreateNS = typeof document.createElementNS === 'function';
+  if (!hadCreateNS) document.createElementNS = (_, tag) => document.createElement(tag);
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+
+  const origQueue = player.queue;
+  const origIndex = player.index;
+  const origFading = player.fading;
+  const origActive = player.active;
+
+  saveSettings({ autoMix: true, transitionStyle: 'beatmatch', beatmatchMasterBpm: 170 });
+  const t0 = { id: 9601, title: 'Track Outgoing A', duration: 200000, user: { username: 'ArtistA' } };
+  const t1 = { id: 9602, title: 'Track Incoming B', duration: 200000, user: { username: 'ArtistB' } };
+  const t2 = { id: 9603, title: 'Track Queued C', duration: 200000, user: { username: 'ArtistC' } };
+  player.queue = [t0, t1, t2];
+  // Simulate active crossfade where player.index has already advanced to 1 (t1)
+  player.index = 1;
+  player.active = 1;
+  player.fading = {
+    from: t0, to: t1, outgoing: player.decks[0], incoming: player.decks[1],
+    seconds: 24, progress: 0.3, startedAt: null, style: 'blend', genre: 'beatmatch'
+  };
+  const page = document.createElement('div');
+  const cleanup = await renderDjBooth(page);
+  t.after(() => {
+    cleanup();
+    if (hadRaf) globalThis.requestAnimationFrame = prevRaf; else delete globalThis.requestAnimationFrame;
+    if (prevCancelRaf !== undefined) globalThis.cancelAnimationFrame = prevCancelRaf; else delete globalThis.cancelAnimationFrame;
+    player.queue = origQueue;
+    player.index = origIndex;
+    player.fading = origFading;
+    player.active = origActive;
+    saveSettings({ autoMix: false, transitionStyle: 'blend', beatmatchMasterBpm: null });
+  });
+
+  // Lightweight recursive lookup (test browser stub stores children in childNodes)
+  const findAll = (node, cls, acc = []) => {
+    if (!node) return acc;
+    if (node.classList?.contains?.(cls) || (typeof node.className === 'string' && node.className.split(/\s+/).includes(cls))) acc.push(node);
+    for (const ch of (node.childNodes || node.children || [])) findAll(ch, cls, acc);
+    return acc;
+  };
+  const findOne = (node, cls) => findAll(node, cls)[0] || null;
+  const textOf = node => (node?.textContent || (node?.childNodes || []).map(c => textOf(c)).join(''));
+
+  // Header should have Options popover (closed by default) and Master BPM 170 lock button
+  const optsBtn = findOne(page, 'dj-opts-btn');
+  const optsPop = findOne(page, 'dj-opts-popover');
+  const bpmLock = findOne(page, 'dj-bpm-lock');
+  assert.ok(optsBtn && optsPop && bpmLock, 'minimal header renders Options popover and Master BPM lock');
+  assert.ok(optsPop.hidden === true || optsPop.attributes?.has('hidden'), 'popover starts hidden');
+  assert.match(textOf(bpmLock), /170/);
+  optsBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(optsPop.hidden, false, 'clicking Options opens popover');
+  optsBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(optsPop.hidden, true, 'clicking Options again closes popover');
+
+  // Up next row 0 = Track Outgoing A (side A, current), row 1 = Track Incoming B (side B, next), row 2 = Track Queued C
+  const rows = findAll(page, 'dj-crate-row');
+  assert.equal(rows.length, 3);
+  assert.equal(textOf(findOne(rows[0], 'dj-crate-name')), 'Track Outgoing A');
+  assert.equal(textOf(findOne(rows[0], 'dj-crate-idx')), 'A');
+  assert.equal(textOf(findOne(rows[1], 'dj-crate-name')), 'Track Incoming B');
+  assert.equal(textOf(findOne(rows[1], 'dj-crate-idx')), 'B');
+  assert.equal(textOf(findOne(rows[2], 'dj-crate-name')), 'Track Queued C');
+});

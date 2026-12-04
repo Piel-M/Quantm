@@ -570,7 +570,9 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
       const startMedia = nowTime + (-halfWin + shift) * rate;
       const endMedia = nowTime + (halfWin + shift) * rate;
 
-      if (bands?.low?.length && bands.rate > 0) {
+      const bandsDur = bands?.low?.length && bands.rate > 0 ? (bands.duration || bands.low.length / bands.rate) : 0;
+      const bandsCover = bandsDur > 0 && (endMedia <= bandsDur + 0.5 || bandsDur >= (deck.duration || 0) - 2 || !deck.waveform?.length);
+      if (bandsCover) {
         const i0 = Math.max(0, Math.floor(startMedia * bands.rate) - 2);
         const i1 = Math.min(bands.low.length - 1, Math.ceil(endMedia * bands.rate) + 2);
         const binPx = pxPerSec / (bands.rate * rate);
@@ -2082,7 +2084,7 @@ export function initDjDock(player) {
 
   // Auto-open during transitions & keep open through the Tempo Glide, then gently fold away
   function syncAuto() {
-    const busy = !!(player.fading || player.tempoRelease || player.mixNowPending === player.loadId);
+    const busy = !!(player.autoMix && (player.fading || player.tempoRelease || player.mixNowPending === player.loadId));
     if (busy) {
       clearTimeout(closeTimer);
       closeTimer = null;

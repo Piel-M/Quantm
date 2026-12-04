@@ -69,20 +69,40 @@ export function mountPlayerBar(root, { offline = false } = {}) {
   const syncEq = () => { eqBtn.classList.toggle('active', settings.eq.enabled); eqBtn.setAttribute('aria-pressed', String(settings.eq.enabled)); };
   store.on('settings', syncEq);
   syncEq();
-  const djBtn = h('button.pb-speed.pb-dj', { title: 'DJ Deck (D)', 'aria-label': 'DJ Deck', onclick: (e) => {
+  const djBtn = h('button.pb-speed.pb-dj', { title: 'DJ / Auto mix', 'aria-label': 'DJ / Auto mix', onclick: (e) => {
     e.stopPropagation();
-    if (document.documentElement.hasAttribute('data-dj-booth')) location.hash = '#/home';
-    else getDjDock()?.toggle();
+    const dock = getDjDock();
+    const onBooth = document.documentElement.hasAttribute('data-dj-booth');
+    const autoOn = settings.autoMix === true;
+    const styleTxt = settings.transitionStyle === 'beatmatch' ? 'Seamless DJ' : settings.transitionStyle === 'dropcut' ? 'Drop cut' : 'Auto mix';
+    menu([
+      { label: autoOn ? `Désactiver ${styleTxt}` : `Activer ${styleTxt}`, icon: 'mixOrder', onclick: () => {
+        saveSettings({ autoMix: !autoOn });
+      } },
+      'separator',
+      { label: dock?.isOpen?.() ? 'Fermer le DJ Deck (D)' : 'Ouvrir le DJ Deck (D)', icon: 'turntable', onclick: () => {
+        if (onBooth) location.hash = '#/home';
+        else dock?.toggle();
+      } },
+      { label: onBooth ? 'Quitter le DJ Booth' : 'Ouvrir le DJ Booth plein écran', icon: 'headphones', onclick: () => {
+        location.hash = onBooth ? '#/home' : '#/dj';
+      } },
+      { label: 'Réglages Auto mix', icon: 'settings', onclick: () => { location.hash = '#/settings/automix'; } }
+    ], e);
   } }, h('span.pb-dj-dot', { 'aria-hidden': 'true' }), 'DJ');
   const syncDj = () => {
     const dock = getDjDock();
+    const autoOn = settings.autoMix === true;
     const open = !!(dock?.isOpen?.() || document.documentElement.hasAttribute('data-dj-booth'));
-    const live = !!(player.fading || player.tempoRelease || player.mixNowPending === player.loadId);
-    djBtn.classList.toggle('active', open);
+    const live = !!(autoOn && (player.fading || player.tempoRelease || player.mixNowPending === player.loadId));
+    djBtn.classList.toggle('active', autoOn);
+    djBtn.classList.toggle('dock-open', open);
     djBtn.classList.toggle('live', live);
-    djBtn.setAttribute('aria-pressed', String(open));
+    djBtn.setAttribute('aria-pressed', String(autoOn));
+    djBtn.title = autoOn ? 'Auto mix: On — Cliquer pour options DJ (D pour le dock)' : 'Auto mix: Off — Cliquer pour options DJ (D pour le dock)';
   };
   onDjDockChange(syncDj);
+  store.on('settings', syncDj);
   player.on('transition', syncDj);
   player.on('automix', syncDj);
   syncDj();

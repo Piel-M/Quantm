@@ -26,16 +26,16 @@ export const BRIDGE_CHOICES = Object.freeze([
 ]);
 
 export const GLIDE_PROFILES = Object.freeze({
-  slow: Object.freeze({ id: 'slow', label: 'Ultra-smooth', ratePerSec: 0.0022, minSec: 6, maxSec: 32 }),
-  balanced: Object.freeze({ id: 'balanced', label: 'Natural', ratePerSec: 0.0032, minSec: 5, maxSec: 24 }),
-  brisk: Object.freeze({ id: 'brisk', label: 'Brisk', ratePerSec: 0.005, minSec: 3.5, maxSec: 16 })
+  slow: Object.freeze({ id: 'slow', label: 'Ultra-smooth', ratePerSec: 0.0014, minSec: 8, maxSec: 45 }),
+  balanced: Object.freeze({ id: 'balanced', label: 'Natural', ratePerSec: 0.0024, minSec: 6, maxSec: 34 }),
+  brisk: Object.freeze({ id: 'brisk', label: 'Brisk', ratePerSec: 0.0045, minSec: 4, maxSec: 18 })
 });
 
 export const OUT_HOLD_PROFILES = Object.freeze({
-  short: Object.freeze({ id: 'short', label: 'Short', outStart: 0.58, maxSeconds: 32, tailFrac: 0.44 }),
-  balanced: Object.freeze({ id: 'balanced', label: 'Balanced', outStart: 0.68, maxSeconds: 38, tailFrac: 0.50 }),
-  long: Object.freeze({ id: 'long', label: 'Long (default)', outStart: 0.78, maxSeconds: 46, tailFrac: 0.56 }),
-  extended: Object.freeze({ id: 'extended', label: 'Extended', outStart: 0.85, maxSeconds: 56, tailFrac: 0.62 })
+  short: Object.freeze({ id: 'short', label: 'Short', outStart: 0.62, maxSeconds: 32, tailFrac: 0.44 }),
+  balanced: Object.freeze({ id: 'balanced', label: 'Balanced', outStart: 0.72, maxSeconds: 38, tailFrac: 0.50 }),
+  long: Object.freeze({ id: 'long', label: 'Long (default)', outStart: 0.84, maxSeconds: 48, tailFrac: 0.58 }),
+  extended: Object.freeze({ id: 'extended', label: 'Extended', outStart: 0.89, maxSeconds: 58, tailFrac: 0.64 })
 });
 
 export const DROP_MODE_PROFILES = Object.freeze({
@@ -259,6 +259,24 @@ export function bridgeStretchLimit(value) {
   return norm === 'any' ? ANY_BRIDGE_STRETCH : norm;
 }
 
+/** Normalize an optional fixed Master BPM lock (null = free/auto, or 60..220 BPM) */
+export function normalizeMasterBpm(value) {
+  if (value == null || value === '' || value === false || value === 'auto') return null;
+  const n = Number(value);
+  if (!finite(n) || n < 60 || n > 220) return null;
+  return Math.round(n * 2) / 2;
+}
+
+/** Compute the playbackRate required for a track at `nativeBpm` to play at `masterBpm` (octave-folded cleanly). */
+export function masterRateFor(nativeBpm, masterBpm, baseRate = 1) {
+  const bRate = finite(baseRate) && baseRate > 0 ? baseRate : 1;
+  const target = normalizeMasterBpm(masterBpm);
+  if (!target || !(nativeBpm > 0)) return bRate;
+  const fit = tempoRatio(target, nativeBpm, ANY_BRIDGE_STRETCH);
+  if (!fit) return bRate;
+  return clamp(bRate * fit.ratio, 0.55, 1.85);
+}
+
 /** Whether a transitionStyle id is our Seamless DJ mode */
 export const isBeatmatchStyle = (style) => style === BEATMATCH_STYLE;
 
@@ -319,10 +337,50 @@ export function planTempoBridge(gridOut, gridIn, {
   dualRamp = true,
   maxOutDrift = MAX_OUT_DRIFT,
   rampStart = 0.4,
-  rampEnd = 0.96
+  rampEnd = 0.96,
+  masterBpm = null
 } = {}) {
   if (!gridOut || !gridIn || !(gridOut.bpm > 0) || !(gridIn.bpm > 0)) return null;
   const limit = maxStretch === 'any' || maxStretch === Infinity ? ANY_BRIDGE_STRETCH : maxStretch;
+  const lockedMaster = normalizeMasterBpm(masterBpm);
+  if (lockedMaster) {
+    const outFit = tempoRatio(lockedMaster, gridOut.bpm, ANY_BRIDGE_STRETCH);
+    const inFit = tempoRatio(lockedMaster, gridIn.bpm, ANY_BRIDGE_STRETCH);
+    if (outFit && inFit && outFit.ratio >= 0.55 && outFit.ratio <= 1.85 && inFit.ratio >= 0.55 && inFit.ratio <= 1.85) {
+      const ratio = inFit.ratio / outFit.ratio;
+      // Preserve beat-phase invariant: inRate / gridIn2.period === outRate / gridOut.period
+      const alignedBpmIn = gridOut.bpm * (inFit.bpmIn / outFit.bpmIn);
+      const gridIn2 = Object.assign({}, gridIn, {
+        bpm: alignedBpmIn,
+        period: 60 / alignedBpmIn,
+        offset: gridIn.downbeat ?? gridIn.offset
+      });
+      const bars = !!(gridOut.phrase && gridIn.phrase && finite(gridOut.downbeat) && finite(gridIn.downbeat) &&
+        Math.abs(gridIn2.period / gridIn.period - 1) < 0.02);
+      return {
+        ratio,
+        delta: Math.abs(ratio - 1),
+        bpmOut: gridOut.bpm,
+        bpmIn: alignedBpmIn,
+        nativeBpmIn: gridIn.bpm,
+        gridOut,
+        gridIn: gridIn2,
+        ...(bars ? { bars: true } : {}),
+        dualRamp: false,
+        lockedMaster,
+        bpmStart: lockedMaster,
+        bpmBridge: lockedMaster,
+        outStart: outFit.ratio,
+        outEnd: outFit.ratio,
+        inStart: inFit.ratio,
+        inEnd: inFit.ratio,
+        rampStart: 0.4,
+        rampEnd: 0.96,
+        remainingDelta: 0,
+        halfOrDouble: Math.abs(gridIn2.period / gridIn.period - 1) >= 0.02
+      };
+    }
+  }
   const match = tempoRatio(gridOut.bpm, gridIn.bpm, limit);
   if (!match) return null;
   // Keep incoming playbackRate inside browser time-stretch safety range [0.55, 1.85]
@@ -503,6 +561,7 @@ export function computePhaseResnap(match, outTime, inTime, {
 /** Human-readable summary of a tempo bridge for logs and the live monitor */
 export function describeBridge(bridge) {
   if (!bridge) return '';
+  if (bridge.lockedMaster) return `locked at ${bridge.lockedMaster.toFixed(1)} BPM (Master)`;
   const a = bridge.bpmOut.toFixed(1);
   const b = bridge.nativeBpmIn.toFixed(1);
   if (Math.abs(bridge.ratio - 1) < 0.004) return `locked at ${a} BPM`;
@@ -641,6 +700,7 @@ export function computePreCueState({
   dropInTime = null,
   maxStretch = DEFAULT_MAX_BRIDGE,
   dualRamp = true,
+  masterBpm = null,
   leadSec = PRECUE_LEAD_SEC,
   alignFn = null
 } = {}) {
@@ -651,10 +711,10 @@ export function computePreCueState({
   if (!(remSec > 0) || remSec > leadSec) return null;
 
   const bridge = gridOut?.bpm > 0 && gridIn?.bpm > 0
-    ? planTempoBridge(gridOut, gridIn, { maxStretch, dualRamp })
+    ? planTempoBridge(gridOut, gridIn, { maxStretch, dualRamp, masterBpm })
     : null;
   const ratio = bridge ? bridge.ratio : 1;
-  const inRate = bridge ? rOut * ratio : rBase;
+  const inRate = bridge ? (bridge.lockedMaster ? rBase * bridge.inStart : rOut * ratio) : rBase;
 
   let startAt = Math.max(0, finite(baseStartAt) ? baseStartAt : 0);
   if (finite(nextDropOutTime) && finite(dropInTime) && dropInTime >= 1 && nextDropOutTime > mixAt + 1 * rOut) {

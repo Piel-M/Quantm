@@ -903,6 +903,98 @@ html[data-dj-booth] .page {
   color: var(--accent-text, #fff);
 }
 
+/* Master BPM Lock pill (- | BPM: 170 🔒 | +) */
+.dj-master-bpm {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.dj-master-bpm[hidden] { display: none; }
+.dj-bpm-step {
+  width: 24px;
+  height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: 700 13px/1 var(--font);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+.dj-bpm-step[hidden] { display: none; }
+.dj-bpm-step:hover { border-color: var(--accent); color: var(--accent); }
+.dj-bpm-lock { font-variant-numeric: tabular-nums; }
+
+/* Options ▾ popover (keeps DJ Booth header minimal and focused) */
+.dj-opts-wrap {
+  position: relative;
+}
+.dj-opts-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  width: 292px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface) 98%, #05070b);
+  border: 1px solid var(--border);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, .52);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dj-opts-popover[hidden] { display: none; }
+.dj-opt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.dj-opt-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.dj-opt-label { font-size: 12px; font-weight: 600; color: var(--text); }
+.dj-opt-hint { font-size: 10px; color: var(--muted); line-height: 1.25; }
+.dj-opt-val {
+  flex: 0 0 auto;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font: 600 11px/1 var(--font);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dj-opt-val:hover { border-color: var(--accent); }
+.dj-opt-val.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text, #fff);
+}
+.dj-opt-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 0;
+}
+.dj-opt-link {
+  display: block;
+  padding: 5px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
+  text-align: center;
+}
+.dj-opt-link:hover { background: var(--hover); }
+
 /* Lower Booth Split: Mixer + Platters (left) | Live Up-Next Crate (right) -> Zero page scroll */
 .dj-booth-lower {
   flex: 1 1 auto;
@@ -1080,6 +1172,13 @@ html[data-dj-booth] .page {
   border-radius: 50%;
   background: currentColor;
   opacity: .35;
+}
+.pb-dj.dock-open {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.pb-dj.active .pb-dj-dot {
+  background: var(--accent);
+  opacity: 1;
 }
 .pb-dj.live .pb-dj-dot {
   background: var(--dj-good);

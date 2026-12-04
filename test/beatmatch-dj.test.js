@@ -13,6 +13,8 @@ import {
   outHoldProfile,
   pickTargetDropOut,
   planBassRecalls,
+  normalizeMasterBpm,
+  masterRateFor,
   MAX_OUT_DRIFT,
   BEATMATCH_STYLE
 } from '../src/js/beatmatch.js';
@@ -256,8 +258,8 @@ test('BeatLock drives a dual-deck tempo bridge in lockstep and hands off into a 
   assert.ok(lock.glide && lock.glideInfo);
   const glideTimer = lock.glide;
 
-  // Advance 2 seconds of glide
-  for (let i = 0; i < 50; i++) {
+  // Advance 4 seconds of glide (gradual Natural profile eases in gently)
+  for (let i = 0; i < 100; i++) {
     now += 40;
     timers.get(glideTimer)();
   }
@@ -274,7 +276,7 @@ test('BeatLock drives a dual-deck tempo bridge in lockstep and hands off into a 
   // Resume and finish glide cleanly
   incoming.paused = false;
   let prevRate = incoming.playbackRate;
-  for (let i = 0; i < 800 && !released; i++) {
+  for (let i = 0; i < 1200 && !released; i++) {
     now += 40;
     timers.get(glideTimer)?.();
     assert.ok(incoming.playbackRate >= prevRate - 1e-9, 'monotonic return to native tempo');
@@ -786,4 +788,61 @@ test('planBassRecalls & bassLevel deliver constant-power bass teasing/recalls, a
   };
   p.snapBassSwap(fakeFading);
   assert.equal(fakeFading.bassOpts.bassCenter, 0.417, 'fixedBassSwap keeps exact drop-anchored bassCenter intact');
+});
+
+test('Master BPM Lock locks both decks to exact fixed BPM (with half/double-time phase invariant) and zero release yoyo', t => {
+  assert.equal(normalizeMasterBpm(null), null);
+  assert.equal(normalizeMasterBpm('auto'), null);
+  assert.equal(normalizeMasterBpm(170), 170);
+  assert.equal(normalizeMasterBpm(50), null);
+  near(masterRateFor(165, 170), 170 / 165, 1e-6);
+  near(masterRateFor(85, 170), 1.0, 1e-6); // half-time folds cleanly to 1x
+
+  // Standard Tekno pair: 165 BPM -> 175 BPM locked at 170 BPM Master
+  const gA = makeGrid(165);
+  const gB = makeGrid(175);
+  const br = planTempoBridge(gA, gB, { masterBpm: 170, dualRamp: true });
+  assert.ok(br && br.lockedMaster === 170);
+  assert.equal(br.dualRamp, false);
+  assert.equal(br.remainingDelta, 0);
+  near(br.outStart, 170 / 165, 1e-6);
+  near(br.inStart, 170 / 175, 1e-6);
+  assert.match(describeBridge(br), /170\.0 BPM \(Master\)/);
+
+  // Half/double-time phase invariant: 85 BPM -> 175 BPM locked at 170 BPM Master
+  const brHalf = planTempoBridge(makeGrid(85), makeGrid(175), { masterBpm: 170 });
+  assert.ok(brHalf && brHalf.lockedMaster === 170 && brHalf.halfOrDouble === true);
+  near(brHalf.inStart / brHalf.gridIn.period, brHalf.outStart / brHalf.gridOut.period, 1e-9);
+
+  // BeatLock.release with targetRate = 170/175 keeps track locked with zero tempo glide
+  t.mock.method(globalThis, 'setInterval', () => 1);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  const outA = { currentTime: 60, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 200 };
+  const inB = { currentTime: 10, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 200 };
+  const lock = new BeatLock(outA, inB, br, 1, true, { bridge: br });
+  near(outA.playbackRate, 170 / 165, 1e-6);
+  near(inB.playbackRate, 170 / 175, 1e-6);
+  let released = false;
+  lock.release(() => { released = true; }, { targetRate: 170 / 175 });
+  assert.equal(released, true, 'immediate settle with zero tempo return yoyo');
+  assert.equal(lock.glide, null);
+  near(inB.playbackRate, 170 / 175, 1e-6);
+});
+
+test('eqLevels keeps outgoing hi-hats open late into Seamless DJ blends while mids ease out cleanly', () => {
+  const outStart = outHoldProfile('long').outStart; // 0.84
+  // Before outStart: both outgoing mid and high stay completely open (0 dB)
+  const at75 = eqLevels(false, 0.75, 1, 0.5, null, outStart);
+  near(at75.mid, 0, 1e-6);
+  near(at75.high, 0, 1e-6);
+
+  // Past outStart (0.90): outgoing mids have clearly eased out (-2.85 dB), while hi-hats remain untouched (0 dB)!
+  const at90 = eqLevels(false, 0.90, 1, 0.5, null, outStart);
+  assert.ok(at90.mid < -2.5, `outgoing mids ease out (${at90.mid.toFixed(2)} dB)`);
+  assert.ok(at90.high > -0.1, `outgoing hi-hats remain open (${at90.high.toFixed(2)} dB)`);
+
+  // End of blend (1.0): hi-hats finish with a gentle -6 dB roll-off (not a harsh -14 dB cut) while mids reach -9 dB
+  const atEnd = eqLevels(false, 1.0, 1, 0.5, null, outStart);
+  near(atEnd.high, -6, 1e-4);
+  near(atEnd.mid, -9, 1e-4);
 });

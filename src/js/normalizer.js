@@ -111,13 +111,16 @@ export const eqLevels = (fadeIn, t, amount = 0, center = 0.5, hold = null, outSt
     const mid = fadeIn ? 1 - smooth((t - (center - 0.05)) / 0.15) : smooth((t - center) / 0.35);
     return { mid: Math.min(MID_DIP * mid * a, held), high: HIGH_DIP * high * a };
   }
-  // Bass-first DJ layering: outgoing mids & highs stay open and musical after the bass swap until `outStart`,
-  // then ease out gracefully so track A rides on top of track B's new bassline instead of vanishing abruptly.
+  // Bass-first DJ layering (Tekno / Club standard):
+  //  - Outgoing LOW is already cut at the bass swap; outgoing MIDS ease gently down from `os` so synths/leads clear.
+  //  - Outgoing HIGHS (hi-hats / rides / top percussion) stay open much longer (`highStart` -> gentle -6 dB tail)
+  //    so Track A's top groove keeps driving cleanly over Track B's new kick until the end of the phrase!
   const os = Math.max(center, Math.min(0.92, outStart));
-  const highStart = Math.max(0.68, os + (1 - os) * 0.30);
-  const high = fadeIn ? 1 - smooth((t - 0.08) / 0.18) : smooth((t - highStart) / Math.max(0.08, 1 - highStart));
+  const highStart = Math.max(0.84, os + (1 - os) * 0.50);
+  const high = fadeIn ? 1 - smooth((t - 0.08) / 0.18) : smooth((t - highStart) / Math.max(0.06, 1 - highStart));
   const mid = fadeIn ? 1 - smooth((t - (center - 0.08)) / 0.16) : smooth((t - os) / Math.max(0.10, 1 - os));
-  return { mid: Math.min(MID_DIP * mid * a, held), high: HIGH_DIP * high * a };
+  const outHighDip = fadeIn ? HIGH_DIP : -6;
+  return { mid: Math.min(MID_DIP * mid * a, held), high: outHighDip * high * a };
 };
 
 export class Normalizer {

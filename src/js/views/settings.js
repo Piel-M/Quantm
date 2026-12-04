@@ -15,7 +15,7 @@ import * as mixlearn from '../mixlearn.js';
 import * as mixpairs from '../mixpairs.js';
 import * as lab from '../lab.js';
 import { styleName } from '../transitions.js';
-import { BRIDGE_CHOICES, GLIDE_PROFILES, OUT_HOLD_PROFILES, DROP_MODE_PROFILES, isBeatmatchStyle, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold, normalizeDropMode } from '../beatmatch.js';
+import { BRIDGE_CHOICES, GLIDE_PROFILES, OUT_HOLD_PROFILES, DROP_MODE_PROFILES, isBeatmatchStyle, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold, normalizeDropMode, normalizeMasterBpm } from '../beatmatch.js';
 import * as look from '../appearance.js';
 import { pageHeader, button, toast, avatar, confirmDialog, promptDialog, removeAllDownloads } from '../ui.js';
 import { subscribeUpdates, performUpdate, updateStatusText } from '../updates.js';
@@ -895,7 +895,22 @@ async function autoMixTab(cleanups) {
   const timer = setInterval(render, 500);
   cleanups.push(() => clearInterval(timer));
 
+  const MASTER_BPM_CHOICES = [
+    { id: 'auto', label: 'Libre (auto)' },
+    { id: '160', label: '160' },
+    { id: '165', label: '165' },
+    { id: '170', label: '170' },
+    { id: '175', label: '175' },
+    { id: '180', label: '180' },
+    { id: '185', label: '185' }
+  ];
+  const masterBpmRow = chipRow('Master BPM (tempo fixe)', 'Lock the entire Seamless DJ set to a fixed BPM so tracks never speed up or slow down between transitions. Choose Libre (auto) for gradual tempo bridging.',
+    MASTER_BPM_CHOICES,
+    String(normalizeMasterBpm(settings.beatmatchMasterBpm) ?? 'auto'),
+    v => saveSettings({ beatmatchMasterBpm: v === 'auto' ? null : Number(v) }));
+
   const bmControls = h('div.automix-beatmatch-opts',
+    masterBpmRow,
     chipRow('Max tempo bridge', 'Never skips songs. Any always beatmatches (using half/double-time when closer) then glides back to the original BPM; tighter limits fall back to a plain fade on larger gaps.',
       BRIDGE_CHOICES.map(c => ({ id: String(c.id), label: c.label })),
       String(normalizeBridgeStretch(settings.beatmatchMaxStretch)),
@@ -925,17 +940,28 @@ async function autoMixTab(cleanups) {
       settings.beatmatchSkipNoBeat === true,
       on => saveSettings({ beatmatchSkipNoBeat: on }))
   );
-  const syncBmVisibility = () => { bmControls.hidden = !isBeatmatchStyle(settings.transitionStyle); };
-  syncBmVisibility();
-  cleanups.push(store.on('settings', syncBmVisibility));
+  const autoMixRow = toggleRow('Auto mix', 'Beat-matched mixes between songs. Also in Playback → Crossfade.', settings.autoMix === true, (on) => saveSettings({ autoMix: on }));
+  const styleRow = selectRow('Transition style', 'Seamless DJ locks beats with a PI phase loop, bridges wider BPM gaps across both decks, and glides smoothly back to the original tempo. Smooth blend mixes over the end of each song. Drop cut skips to the next song’s drop. Auto picks by genre.',
+    [{ id: 'blend', label: 'Smooth blend (default)' }, { id: 'beatmatch', label: 'Seamless DJ (Beatmatch & Tempo Glide)' }, { id: 'auto', label: 'Auto' }, { id: 'dropcut', label: 'Drop cut' },
+      { id: 'lab-blend', label: 'Lab DJ: Smooth blend' }, { id: 'lab-dropcut', label: 'Lab DJ: Drop cut' }, { id: 'lab', label: 'Lab DJ: Everything' }],
+    settings.transitionStyle || 'blend', value => saveSettings({ transitionStyle: value, transitionStyleChosen: true }));
+
+  const syncAutoMixControls = () => {
+    const autoInput = autoMixRow.querySelector?.('input');
+    if (autoInput) autoInput.checked = settings.autoMix === true;
+    const styleSel = styleRow.querySelector?.('select');
+    if (styleSel) styleSel.value = settings.transitionStyle || 'blend';
+    bmControls.hidden = !isBeatmatchStyle(settings.transitionStyle);
+    const curMaster = String(normalizeMasterBpm(settings.beatmatchMasterBpm) ?? 'auto');
+    masterBpmRow.querySelectorAll?.('.chip')?.forEach((chip, i) => chip.classList.toggle('active', MASTER_BPM_CHOICES[i].id === curMaster));
+  };
+  syncAutoMixControls();
+  cleanups.push(store.on('settings', syncAutoMixControls));
 
   return h('div',
     card('Auto mix', 'DJ-style transitions that learn from every song and every rating. Updates live while you listen.',
-      toggleRow('Auto mix', 'Beat-matched mixes between songs. Also in Playback → Crossfade.', settings.autoMix === true, (on) => saveSettings({ autoMix: on })),
-      selectRow('Transition style', 'Seamless DJ locks beats with a PI phase loop, bridges wider BPM gaps across both decks, and glides smoothly back to the original tempo. Smooth blend mixes over the end of each song. Drop cut skips to the next song’s drop. Auto picks by genre.',
-        [{ id: 'blend', label: 'Smooth blend (default)' }, { id: 'beatmatch', label: 'Seamless DJ (Beatmatch & Tempo Glide)' }, { id: 'auto', label: 'Auto' }, { id: 'dropcut', label: 'Drop cut' },
-          { id: 'lab-blend', label: 'Lab DJ: Smooth blend' }, { id: 'lab-dropcut', label: 'Lab DJ: Drop cut' }, { id: 'lab', label: 'Lab DJ: Everything' }],
-        settings.transitionStyle || 'blend', value => saveSettings({ transitionStyle: value, transitionStyleChosen: true })),
+      autoMixRow,
+      styleRow,
       bmControls,
       toggleRow('Auto-open live DJ Deck', 'Slide open the Serato-style DJ Deck automatically during transitions and tempo glides. Press D or click DJ in the player bar any time.',
         settings.djDockAuto !== false, (on) => saveSettings({ djDockAuto: on })),
@@ -976,6 +1002,13 @@ async function playbackTab(cleanups) {
     saveSettings({ notifications: on });
   };
 
+  const playbackAutoMixRow = toggleRow('Auto mix', 'Mix songs into each other like a DJ: the beats line up, the tempo follows and the bass swaps halfway. Picks its own length; songs without a clear beat get a normal blend.',
+    settings.autoMix === true, (on) => saveSettings({ autoMix: on }));
+  cleanups.push(store.on('settings', () => {
+    const inp = playbackAutoMixRow.querySelector?.('input');
+    if (inp) inp.checked = settings.autoMix === true;
+  }));
+
   return h('div',
     card('Playback', null,
       toggleRow('Autoplay related tracks', 'Keep the music going with similar tracks when the queue ends.', settings.autoplayRelated,
@@ -1002,8 +1035,7 @@ async function playbackTab(cleanups) {
       sliderRow('Crossfade', '0 turns it off. Songs shorter than twice this length play normally.',
         { min: 0, max: 12, step: 0.5, value: Math.min(12, Math.max(0, Number(settings.crossfade) || 0)), unit: 's' },
         (v) => saveSettings({ crossfade: v })),
-      toggleRow('Auto mix', 'Mix songs into each other like a DJ: the beats line up, the tempo follows and the bass swaps halfway. Picks its own length; songs without a clear beat get a normal blend.',
-        settings.autoMix === true, (on) => saveSettings({ autoMix: on })),
+      playbackAutoMixRow,
       toggleRow('Show transition graph', 'A small tab drops in during a transition and shows the fades.',
         settings.transitionTab !== false, (on) => saveSettings({ transitionTab: on })),
       autoMixLearning(),

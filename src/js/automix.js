@@ -29,7 +29,7 @@ const INTEGRAL_GAIN = 0.65;       // PI integral gain: cancels steady-state BPM 
 const INTEGRAL_LIMIT = 0.015;     // anti-windup cap (+/-1.5% residual tempo trim — prevents wild multi-BPM swings)
 const AUDIBLE_NUDGE_LIMIT = 0.015;// max +/-1.5% transient phase nudge while audible (keeps A & B live BPM virtually identical)
 const PRELOCK_NUDGE_LIMIT = 0.035;// silent pre-lock catch-up ceiling (big offsets are snapped directly via resnapIfSilent)
-const RATE_EPS = 0.0004;          // minimum playbackRate delta before writing to the audio element
+const RATE_EPS = 0.0002;          // minimum playbackRate delta before writing to the audio element
 const RELEASE_SECONDS = 8;        // fallback release length if adaptive duration is unavailable
 const PRELOCK_TOLERANCE = 0.012;  // 12 ms: kicks must sit within this window before opening the incoming fader
 const PRELOCK_TICKS = 4;          // 4 consecutive ticks (~120 ms) of stable kick lock before opening gain
@@ -512,7 +512,10 @@ export class BeatLock {
     this.glideInfo = null;
     this.timer = lock ? setInterval(() => this.tick(), LOCK_MS) : null;
     this.audioTimer = lock && this.normalizer ? setInterval(() => this.sampleAudio(), AUDIO_SAMPLE_MS) : null;
-    if (lock) incoming.playbackRate = this.target;
+    if (lock) {
+      incoming.playbackRate = this.target;
+      if (this.bridge?.lockedMaster && !outgoing.ended) outgoing.playbackRate = this.outTarget;
+    }
   }
 
   /** Sample both decks' pre-fader < 180 Hz kick energy on the same real clock (cancels WSOLA & currentTime lag). */
@@ -639,6 +642,11 @@ export class BeatLock {
       this.rampProgress = br.rampProgress;
       if (Math.abs(this.outTarget - outgoing.playbackRate) > RATE_EPS) outgoing.playbackRate = this.outTarget;
     } else if (this.bridge?.dualRamp) {
+      if (Math.abs(this.outTarget - outgoing.playbackRate) > RATE_EPS) outgoing.playbackRate = this.outTarget;
+    } else if (this.bridge?.lockedMaster) {
+      this.outTarget = this.baseRate * this.bridge.outStart;
+      this.target = this.baseRate * this.bridge.inStart;
+      this.masterBpm = this.bridge.lockedMaster * this.baseRate;
       if (Math.abs(this.outTarget - outgoing.playbackRate) > RATE_EPS) outgoing.playbackRate = this.outTarget;
     } else {
       // Keep incoming locked to the ACTUAL outgoing playbackRate so A and B live BPM never diverge
@@ -783,6 +791,9 @@ export class BeatLock {
       const br = bridgeRatesAt(this.bridge, this.progress(), rate, this.blendSeconds);
       this.outTarget = br.outRate;
       this.target = br.inRate;
+    } else if (this.bridge?.lockedMaster) {
+      this.outTarget = rate * this.bridge.outStart;
+      this.target = rate * this.bridge.inStart;
     } else {
       this.outTarget = rate;
       this.target = rate * this.match.ratio;
@@ -791,13 +802,13 @@ export class BeatLock {
     clearInterval(this.glide);
     this.glide = null;
     this.glideInfo = null;
-    this.incoming.playbackRate = rate;
+    this.incoming.playbackRate = this.bridge?.lockedMaster ? this.target : rate;
     const done = this.onReleased;
     this.onReleased = null;
     done?.();
   }
 
-  /** The mix is over: ease the incoming song seamlessly back to its native tempo (pause-aware, C2/Hermite) */
+  /** The mix is over: ease the incoming song seamlessly back to its target tempo (native or locked Master BPM) */
   release(onDone = () => {}, opts = {}) {
     clearInterval(this.timer);
     clearInterval(this.audioTimer);
@@ -814,7 +825,7 @@ export class BeatLock {
     };
     const audio = this.incoming;
     const from = audio.playbackRate;
-    const to = this.baseRate;
+    const to = Number.isFinite(opts.targetRate) && opts.targetRate > 0 ? opts.targetRate : this.baseRate;
     const delta = Math.abs(from - to);
     if (delta < 0.0005) { audio.playbackRate = to; done(); return; }
 

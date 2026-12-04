@@ -3,7 +3,7 @@ import * as api from './api.js';
 import { normalizeEqualizer } from './equalizer.js';
 import { Emitter } from './dom.js';
 import { transitionStyles } from './lab.js';
-import { DEFAULT_MAX_BRIDGE, DEFAULT_GLIDE_PROFILE, DEFAULT_OUT_HOLD, DEFAULT_DROP_MODE, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold, normalizeDropMode } from './beatmatch.js';
+import { DEFAULT_MAX_BRIDGE, DEFAULT_GLIDE_PROFILE, DEFAULT_OUT_HOLD, DEFAULT_DROP_MODE, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold, normalizeDropMode, normalizeMasterBpm } from './beatmatch.js';
 import { toast } from './ui.js';
 import { isExternal } from './sources.js';
 
@@ -153,6 +153,7 @@ const defaults = {
   beatmatchDropMode: DEFAULT_DROP_MODE,      // Seamless DJ: drop target mode (last | aggressive | outro)
   beatmatchRecalls: true,                    // Seamless DJ: rhythmic DJ bass tease & post-swap recalls
   beatmatchDualRamp: true,                   // Seamless DJ: dual-deck synchronized tempo ramp during blend
+  beatmatchMasterBpm: null,                  // Seamless DJ: optional locked Master BPM (null = auto/gradual, or 60..220)
   beatmatchSkipNoBeat: false,                // Seamless DJ: optionally skip queued tracks with no analyzable BPM
   djSmartMatch: false,                       // Seamless DJ: auto-pick & pre-analyze the best BPM+key matching track in the queue
   djDockAuto: true,                          // Auto-open the live Serato-style DJ Deck during transitions
@@ -178,6 +179,7 @@ settings.beatmatchOutHold = normalizeOutHold(settings.beatmatchOutHold);
 settings.beatmatchDropMode = normalizeDropMode(settings.beatmatchDropMode);
 settings.beatmatchRecalls = settings.beatmatchRecalls !== false;
 settings.beatmatchDualRamp = settings.beatmatchDualRamp !== false;
+settings.beatmatchMasterBpm = normalizeMasterBpm(settings.beatmatchMasterBpm);
 settings.beatmatchSkipNoBeat = settings.beatmatchSkipNoBeat === true;
 settings.djSmartMatch = settings.djSmartMatch === true;
 settings.djDockAuto = settings.djDockAuto !== false;
@@ -199,6 +201,7 @@ export function saveSettings(patch) {
   if ('beatmatchDropMode' in patch) patch = { ...patch, beatmatchDropMode: normalizeDropMode(patch.beatmatchDropMode) };
   if ('beatmatchRecalls' in patch) patch = { ...patch, beatmatchRecalls: !!patch.beatmatchRecalls };
   if ('beatmatchDualRamp' in patch) patch = { ...patch, beatmatchDualRamp: !!patch.beatmatchDualRamp };
+  if ('beatmatchMasterBpm' in patch) patch = { ...patch, beatmatchMasterBpm: normalizeMasterBpm(patch.beatmatchMasterBpm) };
   if ('beatmatchSkipNoBeat' in patch) patch = { ...patch, beatmatchSkipNoBeat: !!patch.beatmatchSkipNoBeat };
   if ('djSmartMatch' in patch) patch = { ...patch, djSmartMatch: !!patch.djSmartMatch };
   if ('djDockAuto' in patch) patch = { ...patch, djDockAuto: !!patch.djDockAuto };
