@@ -315,16 +315,15 @@ export function analyze(samples, opts = {}) {
   const frameRate = opts.frameRate ?? FRAME_RATE;
   const envelope = resample(samples, frameRate);
   if (!envelope) return null;
-  let onsets = onsetStrength(envelope.values, frameRate);
-  let tempo = estimateTempo(onsets, frameRate, opts);
+  const kickOnsets = onsetStrength(envelope.values, frameRate);
+  let tempo = estimateTempo(kickOnsets, frameRate, opts);
   // Syncopated kicks (hip-hop, drum & bass) hide the beat; snares and hi-hats (h) bring it back.
+  let mixed = null;
   const highs = resample(samples, frameRate, 'h');
-  if (highs && highs.start === envelope.start && highs.values.length === onsets.length) {
-    const mixed = blend(onsets, onsetStrength(highs.values, frameRate));
+  if (highs && highs.start === envelope.start && highs.values.length === kickOnsets.length) {
+    mixed = blend(kickOnsets, onsetStrength(highs.values, frameRate));
     const both = estimateTempo(mixed, frameRate, opts);
     if (both && (!tempo || both.confidence > tempo.confidence + 0.05)) tempo = both;
-    // the beat's phase always uses both: kicks alone can land on and off the beat equally often
-    onsets = mixed;
   }
   if (!tempo) return null;
   // A tempo already known for this song (opts.bpm, from its memory) only needs the beat's phase;
@@ -335,22 +334,32 @@ export function analyze(samples, opts = {}) {
   }
   const period = 60 / tempo.bpm;
   const frames = period * frameRate;
-  const score = phase => {
+  const scoreSeries = (series, phase) => {
     let sum = 0;
-    for (let position = phase; position < onsets.length - 1; position += frames) {
+    for (let position = phase; position < series.length - 1; position += frames) {
       const index = Math.floor(position), fraction = position - index;
-      sum += onsets[index] * (1 - fraction) + onsets[index + 1] * fraction;
+      sum += series[index] * (1 - fraction) + series[index + 1] * fraction;
     }
     return sum;
   };
-  let best = 0, bestScore = -1;
   // Search to one millisecond at the default frame rate.
   const steps = Math.ceil(frames * 10);
-  for (let i = 0; i < steps; i++) {
-    const phase = frames * i / steps;
-    const value = score(phase);
-    if (value > bestScore) { best = phase; bestScore = value; }
-  }
+  const findBestPhase = series => {
+    let best = 0, bestScore = -1;
+    for (let i = 0; i < steps; i++) {
+      const phase = frames * i / steps;
+      const value = scoreSeries(series, phase);
+      if (value > bestScore) { best = phase; bestScore = value; }
+    }
+    return { best, bestScore };
+  };
+  // Anchor phase strictly to the kick (< 180 Hz) whenever kicks pick one clear beat phase over the
+  // half-beat (so sharp off-beat hi-hats/claps can never pull the grid off a round kick). Fall back to
+  // mixed kick+snare onsets when kicks are weak or syncopated across on- and off-beats (e.g. DnB breakbeats).
+  const kickPhase = findBestPhase(kickOnsets);
+  const kickHalf = scoreSeries(kickOnsets, (kickPhase.best + frames * 0.5) % frames);
+  const clearKickPhase = kickPhase.bestScore > 0 && kickPhase.bestScore > kickHalf * 1.35;
+  const best = (clearKickPhase || !mixed) ? kickPhase.best : findBestPhase(mixed).best;
   // A first difference belongs halfway between its two energy samples.
   const offset = envelope.start + wrap((best - 0.5) / frames) * period;
   return { bpm: tempo.bpm, period, offset, confidence: tempo.confidence };

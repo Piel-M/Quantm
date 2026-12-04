@@ -572,7 +572,10 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     // Phase meter & state pill
     let tone = 'idle';
     if (snap.state === 'mixing') {
-      if (snap.bridging && snap.bridge) {
+      if (snap.prelocking) {
+        phaseState.textContent = 'Pre-locking kicks…';
+        tone = 'warn';
+      } else if (snap.bridging && snap.bridge) {
         phaseState.textContent = `Bridging ${snap.bridge.bpmOut.toFixed(0)} → ${snap.bridge.nativeBpmIn.toFixed(0)} BPM`;
         tone = snap.locked ? 'good' : 'warn';
       } else if (snap.locked) {

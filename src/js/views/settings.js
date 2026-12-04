@@ -15,7 +15,7 @@ import * as mixlearn from '../mixlearn.js';
 import * as mixpairs from '../mixpairs.js';
 import * as lab from '../lab.js';
 import { styleName } from '../transitions.js';
-import { GLIDE_PROFILES, isBeatmatchStyle, normalizeBridgeStretch, normalizeGlideProfile } from '../beatmatch.js';
+import { BRIDGE_CHOICES, GLIDE_PROFILES, isBeatmatchStyle, normalizeBridgeStretch, normalizeGlideProfile } from '../beatmatch.js';
 import * as look from '../appearance.js';
 import { pageHeader, button, toast, avatar, confirmDialog, promptDialog, removeAllDownloads } from '../ui.js';
 import { subscribeUpdates, performUpdate, updateStatusText } from '../updates.js';
@@ -896,9 +896,10 @@ async function autoMixTab(cleanups) {
   cleanups.push(() => clearInterval(timer));
 
   const bmControls = h('div.automix-beatmatch-opts',
-    sliderRow('Max tempo bridge', 'How far apart two songs’ tempos can be and still beatmatch cleanly using dual-deck tempo ramping.',
-      { min: 8, max: 16, step: 1, value: Math.round(normalizeBridgeStretch(settings.beatmatchMaxStretch) * 100), unit: '%' },
-      v => saveSettings({ beatmatchMaxStretch: v / 100 })),
+    chipRow('Max tempo bridge', 'Never skips songs. Any always beatmatches (using half/double-time when closer) then glides back to the original BPM; tighter limits fall back to a plain fade on larger gaps.',
+      BRIDGE_CHOICES.map(c => ({ id: String(c.id), label: c.label })),
+      String(normalizeBridgeStretch(settings.beatmatchMaxStretch)),
+      v => saveSettings({ beatmatchMaxStretch: v === 'any' ? 'any' : Number(v) })),
     chipRow('Tempo return', 'How gently the incoming song glides back to its original tempo after the blend.',
       Object.values(GLIDE_PROFILES).map(p => ({ id: p.id, label: p.label })),
       normalizeGlideProfile(settings.beatmatchGlide),

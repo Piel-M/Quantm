@@ -29,6 +29,9 @@ const INTEGRAL_GAIN = 0.65;       // PI integral gain: cancels steady-state BPM 
 const INTEGRAL_LIMIT = 0.015;     // anti-windup cap (+/-1.5% residual tempo drift)
 const RATE_EPS = 0.0004;          // minimum playbackRate delta before writing to the audio element
 const RELEASE_SECONDS = 8;        // fallback release length if adaptive duration is unavailable
+const PRELOCK_TOLERANCE = 0.012;  // 12 ms: kicks must sit within this window before opening the incoming fader
+const PRELOCK_TICKS = 4;          // 4 consecutive ticks (~120 ms) of stable kick lock before opening gain
+const PRELOCK_MAX_MS = 2200;      // safety ceiling so a slow stream never stalls the transition
 
 const KEY_EVERY = 0.15;           // media seconds between spectra fed to key detection (a few times a second is plenty)
 const KEY_EDGE = 10;              // the first and last seconds are intro noise, fades and outros: not the song's key
@@ -466,6 +469,11 @@ export class BeatLock {
     this.blendSeconds = Number.isFinite(opts.blendSeconds) && opts.blendSeconds > 0 ? opts.blendSeconds : 16;
     this.glideProfile = opts.glideProfile || DEFAULT_GLIDE_PROFILE;
     this.snapBars = !!opts.snapBars;
+    this.prelock = !!opts.prelock;
+    this.prelockStartedAt = null;
+    this.prelockTicks = 0;
+    this.prelockDone = !this.prelock;
+    this.onPrelockReady = typeof opts.onPrelockReady === 'function' ? opts.onPrelockReady : null;
     this.outTarget = baseRate * (this.bridge?.outStart ?? 1);
     this.target = baseRate * (this.bridge?.inStart ?? match.ratio);
     this.startedAt = null;
@@ -482,9 +490,19 @@ export class BeatLock {
     if (lock) incoming.playbackRate = this.target;
   }
 
+  /** Whether the silent pre-lock phase has finished and the incoming fader may open */
+  isPrelocked() {
+    if (!this.prelock || this.prelockDone) return true;
+    if (this.prelockStartedAt != null && performance.now() - this.prelockStartedAt >= PRELOCK_MAX_MS) {
+      this.prelockDone = true;
+      return true;
+    }
+    return false;
+  }
+
   /**
    * Silent pre-fade phase re-snap: cancels HTMLAudioElement.play() startup latency (typically 30-120 ms)
-   * right before the incoming deck's gain opens from 0, so the very first audible beat is already locked.
+   * while the incoming deck's gain is still 0, so the very first audible beat is already locked.
    */
   resnapIfSilent() {
     const { outgoing, incoming, match } = this;
@@ -498,6 +516,7 @@ export class BeatLock {
     incoming.currentTime = snap.target;
     this.error = 0;
     this.integral = 0;
+    this.prelockTicks = 0;
     this.resnapped = true;
     return snap;
   }
@@ -514,8 +533,8 @@ export class BeatLock {
     this.lastTickAt = now;
 
     // Dual-deck synchronized tempo bridge: both decks ride the same C2 master BPM curve
-    // while keeping inRate / outRate === ratio constant so beat phase stays locked throughout.
-    if (this.bridge?.dualRamp && this.progress) {
+    // while keeping inRate / outRate === ratio constant. Wait until pre-lock completes before ramping.
+    if (this.bridge?.dualRamp && this.progress && this.prelockDone) {
       const br = bridgeRatesAt(this.bridge, this.progress(), this.baseRate, this.blendSeconds);
       this.outTarget = br.outRate;
       this.target = br.inRate;
@@ -529,6 +548,26 @@ export class BeatLock {
     if (!Number.isFinite(ahead)) return;
     const outRate = outgoing.playbackRate || 1;
     const raw = ahead * match.gridOut.period / outRate;
+
+    // Silent pre-lock phase: verify kicks are locked within 12 ms before the incoming fader ever opens
+    if (this.prelock && !this.prelockDone) {
+      if (this.prelockStartedAt === null) this.prelockStartedAt = now;
+      if (!this.resnapped && Math.abs(raw) > 0.018) {
+        const snapped = this.resnapIfSilent();
+        if (snapped) return; // let the seek settle before measuring lock stability
+      }
+      if ((incoming.readyState ?? 4) >= 3 && Math.abs(raw) <= PRELOCK_TOLERANCE) {
+        this.prelockTicks++;
+      } else {
+        this.prelockTicks = 0;
+      }
+      if (this.prelockTicks >= PRELOCK_TICKS || now - this.prelockStartedAt >= PRELOCK_MAX_MS) {
+        this.prelockDone = true;
+        const cb = this.onPrelockReady;
+        this.onPrelockReady = null;
+        cb?.();
+      }
+    }
     // Exponential smoothing prevents timer jitter from causing audible flutter
     this.error = this.error == null ? raw : this.error * 0.65 + raw * 0.35;
     // Continuous soft dead-zone: avoids step-discontinuity limit cycles at the boundary

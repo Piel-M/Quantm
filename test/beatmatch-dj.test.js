@@ -93,12 +93,20 @@ test('planTempoBridge handles close, moderate, wide (up to 16%), and half/double
   // Wide gap (120 -> 136 BPM = 11.8%): impossible in old 8% mode, bridged cleanly here
   const wide = planTempoBridge(makeGrid(120), makeGrid(136), { maxStretch: 0.14 });
   assert.ok(wide && wide.dualRamp);
-  assert.ok(wide.rampStart <= 0.15, 'wide gap starts dual-deck ramp early while incoming is quiet');
+  assert.ok(wide.rampStart <= 0.25 && wide.rampStart < small.rampStart, 'wide gap stabilizes kicks first then starts dual-deck ramp earlier than small gaps');
   near(wide.outStart, 1, 1e-9, 'outgoing track never jumps suddenly at t=0');
   assert.ok(wide.outEnd <= 1 + MAX_OUT_DRIFT + 1e-9);
 
-  // Beyond maxStretch (100 -> 130 BPM = 23%): cleanly rejected
+  // Explicit cap (100 -> 130 BPM = 23%): cleanly rejected when numeric maxStretch is set
   assert.equal(planTempoBridge(makeGrid(100), makeGrid(130), { maxStretch: 0.14 }), null);
+
+  // Default maxStretch ('any'): NEVER skips or rejects a song even across wide BPM gaps (uses closest octave)
+  const anyGap = planTempoBridge(makeGrid(100), makeGrid(130));
+  assert.ok(anyGap && anyGap.dualRamp, 'default Any mode bridges 100 -> 130 BPM without skipping');
+  near(anyGap.outStart, 1, 1e-9);
+  assert.ok(anyGap.inStart > 0.55 && anyGap.inStart < 1.85);
+  const extremeGap = planTempoBridge(makeGrid(95), makeGrid(132), { maxStretch: 'any' });
+  assert.ok(extremeGap && extremeGap.dualRamp, 'Any mode bridges 95 -> 132 BPM cleanly');
 
   // Half / double-time (87.5 -> 174 BPM): matched via double-time
   const dnb = planTempoBridge(makeGrid(87.5), makeGrid(174), { maxStretch: 0.14 });
@@ -364,11 +372,29 @@ test('Seamless DJ mode plans full 16-bar blends at 120 BPM (32 s), bridges 120 -
   assert.ok(p.fading.bridge && p.fading.bridge.dualRamp, 'dual-deck tempo bridge active for 120 -> 134 BPM');
   assert.ok(p.lock && p.lock.bridge === p.fading.bridge);
 
-  // Simulate 70 ms startup latency before beginFade opens incoming gain
+  // Simulate 70 ms startup latency before beginFade opens incoming gain:
+  // Silent pre-lock MUST hold incoming silent (startedAt === null) until kicks are locked!
   outgoing.audio.currentTime += 0.07;
   p.beginFade();
+  assert.equal(p.fading.startedAt, null, 'incoming stays silent while pre-locking kicks');
+  assert.equal(p.lock.isPrelocked(), false, 'BeatLock not yet prelocked with 70 ms offset');
+  assert.equal(p.djSnapshot().prelocking, true, 'DJ snapshot reports prelocking state');
+
+  // Tick BeatLock: first tick performs silent resnap, then 4 consecutive locked ticks confirm < 12 ms
+  const lockTick = timers.get(p.lock.timer);
+  assert.ok(lockTick, 'BeatLock interval active');
+  for (let i = 0; i < 6 && !p.lock.isPrelocked(); i++) {
+    now += 40;
+    outgoing.audio.currentTime += 0.04 * outgoing.audio.playbackRate;
+    incoming.audio.currentTime += 0.04 * incoming.audio.playbackRate;
+    lockTick();
+  }
+  assert.equal(p.lock.isPrelocked(), true, 'BeatLock confirmed kick lock');
+  assert.notEqual(p.fading.startedAt, null, 'onPrelockReady opened the fade once kicks locked');
   const errAfterResnap = Math.abs(phaseError(gOut, outgoing.audio.currentTime, p.lock.match.gridIn, incoming.audio.currentTime) * gOut.period * 1000);
-  assert.ok(errAfterResnap < 5, `pre-fade silent resnap corrected startup latency (${errAfterResnap.toFixed(2)} ms)`);
+  assert.ok(errAfterResnap < 5, `silent pre-lock resnapped and locked startup latency (${errAfterResnap.toFixed(2)} ms)`);
+  assert.equal(p.djSnapshot().prelocking, false);
+  assert.equal(p.djSnapshot().locked, true);
   assert.ok(tabEvents.some(s => s === 'Seamless DJ · 120 → 134 BPM'), `tab style label: ${tabEvents.join(', ')}`);
 
   // 4) Live status reports bridging during mix, then gliding after mix
@@ -397,12 +423,52 @@ test('Seamless DJ mode plans full 16-bar blends at 120 BPM (32 s), bridges 120 -
   near(incoming.audio.playbackRate, 1, 1e-9);
 });
 
-test('Seamless DJ settings persist and clamp out-of-range values cleanly', () => {
-  saveSettings({ transitionStyle: 'beatmatch', beatmatchMaxStretch: 0.99, beatmatchGlide: 'invalid', beatmatchDualRamp: false });
+test('Seamless DJ mixes earlier on active drums (before outroStart or 10 s before unknown tail) and eagerly preloads next track', t => {
+  const { p, from, to, outgoing } = playerFixture(t);
+  const gOut = makeGrid(128, { downbeat: 0, offset: 0 });
+  // Track with drumless outro starting at 175 s (of 240 s): blend must end near 175 + 2 bars (~178.75 s),
+  // meaning it starts ~16 bars BEFORE outroStart while kicks are strong!
+  mixmemory.learn(from.id, { grid: gOut, outroStart: 175 });
+  outgoing.audio.currentTime = 135;
+  const planOutro = p.planMix(outgoing.audio, 240);
+  assert.ok(planOutro.at != null && planOutro.at < 175, `mix starts before outroStart (at=${planOutro.at})`);
+  assert.ok(planOutro.at + planOutro.span <= 175 + 8 * gOut.period + 0.5,
+    `mix finishes near outroStart + 2 bars (end=${(planOutro.at + planOutro.span).toFixed(2)})`);
+
+  // Track with unknown outro (first play, beatToEnd false): leaves ~10 s tail margin
+  mixmemory.reset();
+  mixmemory.learn(from.id, { grid: gOut });
+  p.mixPlan = null;
+  outgoing.audio.currentTime = 180;
+  const planUnknown = p.planMix(outgoing.audio, 240);
+  assert.ok(planUnknown.at != null && planUnknown.at + planUnknown.span <= 230.5,
+    `unknown tail ends ~10 s early (end=${(planUnknown.at + planUnknown.span).toFixed(2)})`);
+
+  // Eager preloading in Seamless DJ mode: triggers prepareNext at t = 5 s (not waiting until final 45 s)
+  let preparedCalls = 0;
+  t.mock.method(p, 'prepareNext', () => { preparedCalls++; });
+  outgoing.audio.currentTime = 5;
+  p.prepared = null;
+  p.checkCrossfade();
+  assert.equal(preparedCalls, 1, 'Seamless DJ eagerly preloads the next track early in the song');
+
+  // Once prepared without preroll, checkCrossfade eagerly kicks off silent preroll analysis
+  let prerollCalls = 0;
+  t.mock.method(p, 'preroll', () => { prerollCalls++; });
+  p.prepared = { loadId: p.loadId, from: 0, auto: true, track: to, stream: { track: {} }, preroll: null };
+  p.checkCrossfade();
+  assert.equal(prerollCalls, 1, 'Seamless DJ eagerly pre-analyzes the next track during playback');
+});
+
+test('Seamless DJ settings persist Any default and clamp out-of-range numeric values cleanly', () => {
+  saveSettings({ transitionStyle: 'beatmatch', beatmatchMaxStretch: 'any', beatmatchGlide: 'invalid', beatmatchDualRamp: false });
   assert.equal(settings.transitionStyle, 'beatmatch');
-  assert.equal(settings.beatmatchMaxStretch, 0.16);
+  assert.equal(settings.beatmatchMaxStretch, 'any');
   assert.equal(settings.beatmatchGlide, 'balanced');
   assert.equal(settings.beatmatchDualRamp, false);
+
+  saveSettings({ beatmatchMaxStretch: 0.99 });
+  assert.equal(settings.beatmatchMaxStretch, 0.16);
 
   saveSettings({ beatmatchMaxStretch: 0.01, beatmatchGlide: 'slow', beatmatchDualRamp: true });
   assert.equal(settings.beatmatchMaxStretch, 0.08);
@@ -410,5 +476,5 @@ test('Seamless DJ settings persist and clamp out-of-range values cleanly', () =>
   assert.equal(settings.beatmatchDualRamp, true);
 
   // Restore defaults
-  saveSettings({ transitionStyle: 'blend', beatmatchMaxStretch: 0.14, beatmatchGlide: 'balanced', beatmatchDualRamp: true });
+  saveSettings({ transitionStyle: 'blend', beatmatchMaxStretch: 'any', beatmatchGlide: 'balanced', beatmatchDualRamp: true });
 });

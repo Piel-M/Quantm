@@ -10,11 +10,19 @@ import { tempoRatio, phaseError } from './beats.js';
 export const BEATMATCH_STYLE = 'beatmatch';
 export const BEATMATCH_MAX_SECONDS = 36;      // allows full 16-bar blends even at 110-128 BPM (32 s at 120 BPM)
 export const BEATMATCH_LONG_SECONDS = 48;     // harmonic & close-tempo 32-bar ceiling
-export const DEFAULT_MAX_BRIDGE = 0.14;       // default +/-14% beatmatch window via dual-deck bridging
+export const DEFAULT_MAX_BRIDGE = 'any';      // default: always beatmatch (using closest 1x/0.5x/2x octave) and glide back
 export const MIN_BRIDGE_STRETCH = 0.08;
 export const MAX_BRIDGE_STRETCH = 0.16;
-export const MAX_OUT_DRIFT = 0.055;           // never bend the outgoing song more than +/-5.5% so it always sounds natural
+export const ANY_BRIDGE_STRETCH = 1.0;        // covers all possible BPM pairs after octave folding (worst case is sqrt(2)-1 = 41.4%)
+export const MAX_OUT_DRIFT = 0.06;            // never bend the outgoing song more than +/-6% so it always sounds natural
 export const MAX_SINGLE_DECK_STRETCH = 0.095; // soft cap on initial incoming stretch before sharing the load with outgoing
+
+export const BRIDGE_CHOICES = Object.freeze([
+  { id: 'any', label: 'Any (default)' },
+  { id: 0.16, label: '±16%' },
+  { id: 0.12, label: '±12%' },
+  { id: 0.08, label: '±8%' }
+]);
 
 export const GLIDE_PROFILES = Object.freeze({
   slow: Object.freeze({ id: 'slow', label: 'Ultra-smooth', ratePerSec: 0.0022, minSec: 6, maxSec: 32 }),
@@ -32,10 +40,17 @@ export function normalizeGlideProfile(value) {
   return typeof value === 'string' && Object.hasOwn(GLIDE_PROFILES, value) ? value : DEFAULT_GLIDE_PROFILE;
 }
 
-/** Clamp the user's max tempo-bridge stretch setting */
+/** Normalize the user's max tempo-bridge setting: 'any' or a numeric stretch clamped to [0.08, 0.16] */
 export function normalizeBridgeStretch(value) {
+  if (value === 'any' || value === Infinity || value === 'Infinity') return 'any';
   const n = Number(value);
   return finite(n) ? Math.round(clamp(n, MIN_BRIDGE_STRETCH, MAX_BRIDGE_STRETCH) * 100) / 100 : DEFAULT_MAX_BRIDGE;
+}
+
+/** Convert a normalized bridge setting ('any' or number) into the numeric limit passed to tempoRatio() */
+export function bridgeStretchLimit(value) {
+  const norm = normalizeBridgeStretch(value);
+  return norm === 'any' ? ANY_BRIDGE_STRETCH : norm;
 }
 
 /** Whether a transitionStyle id is our Seamless DJ mode */
@@ -97,12 +112,15 @@ export function planTempoBridge(gridOut, gridIn, {
   maxStretch = DEFAULT_MAX_BRIDGE,
   dualRamp = true,
   maxOutDrift = MAX_OUT_DRIFT,
-  rampStart = 0.35,
+  rampStart = 0.4,
   rampEnd = 0.96
 } = {}) {
   if (!gridOut || !gridIn || !(gridOut.bpm > 0) || !(gridIn.bpm > 0)) return null;
-  const match = tempoRatio(gridOut.bpm, gridIn.bpm, maxStretch);
+  const limit = maxStretch === 'any' || maxStretch === Infinity ? ANY_BRIDGE_STRETCH : maxStretch;
+  const match = tempoRatio(gridOut.bpm, gridIn.bpm, limit);
   if (!match) return null;
+  // Keep incoming playbackRate inside browser time-stretch safety range [0.55, 1.85]
+  if (match.ratio < 0.55 || match.ratio > 1.85) return null;
 
   const bpmOut = gridOut.bpm;
   const bpmIn = match.bpmIn; // effective incoming BPM (already half/double-time resolved)
@@ -128,7 +146,9 @@ export function planTempoBridge(gridOut, gridIn, {
 
   if (canRamp) {
     if (delta > MAX_SINGLE_DECK_STRETCH) {
-      effectiveRampStart = Math.min(rampStart, 0.12);
+      // Wait until the incoming track is well-established (~25%) before starting the dual-deck ramp
+      // so initial kick lock is rock-solid first
+      effectiveRampStart = Math.min(rampStart, 0.25);
     }
 
     // Target tempo reached by the end of the blend:

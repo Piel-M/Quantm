@@ -318,3 +318,25 @@ test('a title tempo doubles or halves the measured tempo instead of replacing it
   close(tempoOptions({ genre: 'Drum & Bass', title: 'Song [174]' }, 87.4).bpm, 174.8, 1e-9);
   close(tempoOptions({ title: 'Song 87 bpm' }, 174.8).bpm, 87.4, 1e-9);
 });
+
+test('loud sharp off-beat hi-hats do not pull beat phase away from rounder on-beat kicks', () => {
+  const bpm = 128;
+  const period = 60 / bpm;
+  const offset = 0.14;
+  const samples = [];
+  for (let t = 0; t <= 16; t += 0.01) {
+    const ph = ((t - offset) % period + period) % period;
+    // Round 808-style kick on the beat (slower decay -> lower peak/mean onset ratio)
+    const kick = Math.exp(-ph / 0.11);
+    // Razor-sharp loud hi-hat strictly on the off-beat (+0.5 beat)
+    const off = ((t - offset - period * 0.5) % period + period) % period;
+    const hat = Math.exp(-off / 0.012);
+    samples.push({ t, v: kick, h: hat });
+  }
+  const grid = analyze(samples);
+  assert.ok(grid);
+  close(grid.bpm, bpm, 0.3);
+  const errBeats = phaseError({ ...grid, offset }, offset, grid, grid.offset);
+  const errMs = Math.abs(errBeats * period * 1000);
+  assert.ok(errMs < 12, `expected kick-anchored phase within 12 ms, got ${errMs.toFixed(2)} ms (offset=${grid.offset})`);
+});

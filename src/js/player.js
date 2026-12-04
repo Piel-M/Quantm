@@ -8,7 +8,7 @@ import { toast } from './ui.js';
 import { Normalizer, fadeLevel, bassLevel, eqLevels } from './normalizer.js';
 import { applyCurve } from './transition-model.js';
 import { BeatWatcher, BeatLock, KeyListener, ANALYZE_SECONDS, ANALYZE_MAX_SECONDS, MAX_MIX_SECONDS, matchTempo, alignedStart, mixSeconds, memoryGrid, phraseMix, labBlendStart, shortenForClash, PHRASE_LEAD, LONG_MIX_SECONDS, LONG_MIX_STRETCH, longBlendFits, longPhraseMix } from './automix.js';
-import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, normalizeGlideProfile } from './beatmatch.js';
+import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, bridgeStretchLimit, normalizeGlideProfile } from './beatmatch.js';
 import { mergeKey, camelot, keyName } from './keys.js';
 import { VocalRecorder, VocalMap, VOCAL_LEVEL, mergeVocals, planVocalClash } from './vocals.js';
 import { usableBlend, findCleanBar, loopPlanFor, echoPlan, chooseEnding } from './endings.js';
@@ -646,6 +646,12 @@ class Player extends Emitter {
     }
     if (wantsDrop && !this.prepared) this.prepareNext();
     if (wantsDrop && this.prepared?.stream && !this.prepared.preroll) this.preroll(this.prepared);
+    // Seamless DJ: eagerly preload and beat-analyze the next track as soon as the current song settles,
+    // so BPM/kicks are known well ahead of the transition (and Mix now / Go to transition are instant).
+    const rateNow = audio.playbackRate || 1;
+    const eagerBm = auto && this.beatmatchActive() && !t.custom && audio.currentTime >= 3 * rateNow && dur - audio.currentTime > 15 * rateNow;
+    if (eagerBm && (!this.prepared || this.prepared.loadId !== this.loadId)) this.prepareNext();
+    if (eagerBm && this.prepared?.loadId === this.loadId && this.prepared.stream && !this.prepared.preroll) this.preroll(this.prepared);
     // a double drop is planned long before the usual last-minute plan, and replaces it
     if (auto && !t.custom) this.planDoubleDrop(audio, dur);
     const plan = auto && !t.custom ? this.planMix(audio, dur) : null;
@@ -789,7 +795,8 @@ class Player extends Emitter {
       bassSwapCenter: swapCenter,
       bassSwapped: !!(f?.bass && progress >= swapCenter),
       phaseMs,
-      locked: activeLock && phaseMs != null && Math.abs(phaseMs) < 10,
+      prelocking: !!(f && activeLock && !L.isPrelocked()),
+      locked: activeLock && L.isPrelocked() && phaseMs != null && Math.abs(phaseMs) < 10,
       bridging: !!(activeLock && L.bridge?.dualRamp),
       bridge: f?.bridge || L?.bridge || null,
       glide: L?.glideInfo ? { ...L.glideInfo } : null,
@@ -855,7 +862,7 @@ class Player extends Emitter {
     const grid = this.outgoingGrid(audio, dur);
     const bmOn = this.beatmatchActive();
     const choice = mixlearn.choose(mixlearn.bucketFor(grid?.bpm, this.mixFamily(this.current)));
-    if (bmOn) choice.params = { ...choice.params, dj: 1, stretch: normalizeBridgeStretch(settings.beatmatchMaxStretch) };
+    if (bmOn) choice.params = { ...choice.params, dj: 1, stretch: bridgeStretchLimit(settings.beatmatchMaxStretch) };
     const maxMix = Math.min(bmOn ? BEATMATCH_MAX_SECONDS : MAX_MIX_SECONDS, Math.max(4, (left - 1) / rate));
     const span = Math.min(left - 0.5 * rate, mixSeconds(grid, rate, 1, maxMix));
     this.mixPlan = {
@@ -883,6 +890,19 @@ class Player extends Emitter {
   }
 
   /**
+   * Effective end point for a Seamless DJ blend: finish right as the outgoing drums leave (outroStart + ~2 bars)
+   * so the two tracks mix on top of the active kick groove instead of starting in a drumless fade-out tail.
+   * When no outro is known, leave a small end margin (10 s on full tracks) to stay out of quiet tails.
+   */
+  beatmatchEnd(dur, rate, known, grid = null) {
+    if (known?.outroStart != null && known.outroStart > dur * 0.5 && known.outroStart < dur - 3 * rate) {
+      return Math.min(dur, known.outroStart + (grid?.period > 0 ? 8 * grid.period : 4 * rate));
+    }
+    if (known?.beatToEnd) return dur;
+    return dur > 100 * rate ? dur - 10 * rate : Math.max(dur * 0.78, dur - 4 * rate);
+  }
+
+  /**
    * Seek near the current song's planned transition (Seamless DJ mode): leaves just enough lead time
    * for pre-roll beat analysis if the next track isn't analyzed yet, or 3 s ahead when it already is.
    */
@@ -905,10 +925,10 @@ class Player extends Emitter {
     if (mixStart == null) {
       const known = this.structureOf(this.current.id);
       const grid = this.outgoingGrid(audio, dur);
+      const bmEnd = this.beatmatchEnd(dur, rate, known, grid);
       const estSpan = mixSeconds(grid, rate, 1, BEATMATCH_MAX_SECONDS);
-      const phrase = phraseMix({ grid, dur, now: 0, rate, factor: 1, maxSeconds: BEATMATCH_MAX_SECONDS,
-        outroStart: known.outroStart != null && dur - known.outroStart >= 6 * rate && dur - known.outroStart <= BEATMATCH_MAX_SECONDS * rate ? known.outroStart : null });
-      mixStart = phrase ? phrase.at : Math.max(0, dur - Math.min(estSpan, dur * 0.45));
+      const phrase = phraseMix({ grid, dur: bmEnd, now: 0, rate, factor: 1, maxSeconds: BEATMATCH_MAX_SECONDS, outroStart: null });
+      mixStart = phrase ? phrase.at : Math.max(0, bmEnd - Math.min(estSpan, bmEnd * 0.45));
     }
 
     const target = Math.max(0, Math.min(dur - 4 * rate, mixStart - leadSec));
@@ -1275,7 +1295,8 @@ class Player extends Emitter {
     return {
       grid: memoryGrid(mem),
       drumsIn: mem && mem.drumsIn != null ? mem.drumsIn : wave ? wave.drumsIn : null,
-      outroStart: mem && mem.beatToEnd ? null : mem && mem.outroStart != null ? mem.outroStart : wave ? wave.outroStart : null
+      outroStart: mem && mem.beatToEnd ? null : mem && mem.outroStart != null ? mem.outroStart : wave ? wave.outroStart : null,
+      beatToEnd: !!(mem && mem.beatToEnd)
     };
   }
 
@@ -1388,7 +1409,11 @@ class Player extends Emitter {
     // new knowledge about singing only re-checks the vocal handling of the plan as it stands (its timing is kept)
     const keep = () => previous.vocalSig !== vocalSig && previous.base ? this.replanVocals(previous, { audio, upcoming, vocalSig }) : previous;
     const rate = audio.playbackRate || 1;
-    const left = dur - audio.currentTime;
+    const known = this.structureOf(this.current.id);
+    const labOn = this.labActive();
+    const bmOn = this.beatmatchActive();
+    const earlyEnd = bmOn ? this.beatmatchEnd(dur, rate, known, known.grid) : dur;
+    const left = earlyEnd - audio.currentTime;
     // decide just before the longest mix's look-ahead would have to begin
     // a filter fade is a long blend: it is looked for a little earlier (tags, memory and the waveform say so before the beat is heard)
     const soon = max => left <= (max + AUTO_LEAD + 1) * rate;
@@ -1400,23 +1425,21 @@ class Player extends Emitter {
       if (oriented.period === previous.grid.period) return keep();
     } else if (previous && !staleUsual && audio.currentTime - previous.checkedAt < 2) return keep();
     // Lab DJ blends can run over a minute: they need the beat and the decision earlier
-    const labOn = this.labActive();
-    const bmOn = this.beatmatchActive();
     if (left < (labOn ? lab.MAX_BLEND_SECONDS + AUTO_LEAD : AUTO_LISTEN) * rate) this.beats.watch(audio);
     // a pair that may blend long (keys and tempos known to fit) is looked at as early as a filter fade
     const longMaybe = !labOn && this.autoMix && this.longBlendMaybe(upcoming);
     const earlyCeiling = labOn ? lab.MAX_BLEND_SECONDS : longMaybe ? Math.max(FILTER_MAX_SECONDS, LONG_MIX_SECONDS) : Math.max(FILTER_MAX_SECONDS, BEATMATCH_MAX_SECONDS);
     if (!soon(earlyCeiling)) return { span: 0 };
     if (!labOn && !bmOn && !soon(MAX_MIX_SECONDS) && !(longMaybe && soon(LONG_MIX_SECONDS)) && !(this.autoMix && this.genreChoice(upcoming).style === 'filterfade')) return { span: 0 };
-    const known = this.structureOf(this.current.id);
     const grid = this.outgoingGrid(audio, dur);
+    const bmEnd = bmOn ? this.beatmatchEnd(dur, rate, known, grid) : dur;
     const filter = !labOn && !bmOn && this.autoMix && this.genreChoice(upcoming, { grid }).style === 'filterfade';
     const maxMix = bmOn ? BEATMATCH_MAX_SECONDS : filter ? FILTER_MAX_SECONDS : MAX_MIX_SECONDS;
     // learned taste for this genre and tempo: a small variation is tried each time (mixlearn.js).
     // The family is the outgoing song's: its genre and tempo set the mood of the mix.
     let choice = previous && !grid ? previous.choice : mixlearn.choose(mixlearn.bucketFor(grid?.bpm, this.mixFamily(this.current)));
     if (bmOn) {
-      choice = { ...choice, params: { ...choice.params, dj: 1, stretch: normalizeBridgeStretch(settings.beatmatchMaxStretch) } };
+      choice = { ...choice, params: { ...choice.params, dj: 1, stretch: bridgeStretchLimit(settings.beatmatchMaxStretch) } };
     }
     let span = mixSeconds(grid, rate, bmOn ? 1 : choice.params.length, maxMix);
     // Lab DJ: a recipe that blends sets the overlap in bars (the other recipes plan a normal blend to fall back on). What
@@ -1431,17 +1454,23 @@ class Player extends Emitter {
       span = labBlend.span;
       choice = { ...choice, params: { ...choice.params, dj: 1 } };
     }
-    // a song whose outro is known: mix over the whole outro, in whole bars
-    const outro = !labBlend && known.outroStart != null ? dur - known.outroStart : 0;
+    // a song whose outro is known: in regular modes mix over the outro; in Seamless DJ we mix BEFORE the outro (bmEnd)
+    const outro = !labBlend && !bmOn && known.outroStart != null ? dur - known.outroStart : 0;
     if (outro >= 6 * rate && outro <= maxMix * rate) {
       const bar = grid ? 4 * grid.period : 0;
       span = bar && Math.floor(outro / bar) * bar >= 6 * rate ? Math.floor(outro / bar) * bar : outro;
     }
     // phrase-perfect: begin on a bar line a whole number of phrases into the song and run a whole number of bars
-    // (not for Lab DJ blends, whose recipe sets its own bars); songs without a known downbeat keep the beat-aligned timing
-    let phrase = labBlend ? (labStart?.phrase ? labStart : null) : phraseMix({ grid, dur, now: audio.currentTime, rate, factor: bmOn ? 1 : choice.params.length, maxSeconds: maxMix,
-      outroStart: outro >= 6 * rate && outro <= maxMix * rate ? known.outroStart : null });
+    // (in Seamless DJ, anchor the phrase end to bmEnd so the blend runs while the outgoing kicks are still strong)
+    let phrase = labBlend ? (labStart?.phrase ? labStart : null) : phraseMix({ grid, dur: bmOn ? bmEnd : dur, now: audio.currentTime, rate, factor: bmOn ? 1 : choice.params.length, maxSeconds: maxMix,
+      outroStart: !bmOn && outro >= 6 * rate && outro <= maxMix * rate ? known.outroStart : null });
     if (phrase) span = phrase.span;
+    // Seamless DJ fallback when no downbeat is known yet (first play): still finish at bmEnd, snapped to a beat line
+    const bmFallbackAt = bmOn && !phrase ? (() => {
+      let at = Math.max(audio.currentTime + 1 * rate, bmEnd - span);
+      if (grid?.period > 0) at = grid.offset + Math.round((at - grid.offset) / grid.period) * grid.period;
+      return Math.min(dur - span, Math.max(audio.currentTime + 0.5 * rate, at));
+    })() : null;
     // a pair that fits well (keys, tempos, grids, learned taste) may blend over a whole 16 or 32 bars, past the usual 24 s
     const long = !labOn && !labBlend && !filter && this.autoMix && !previous?.earlyUsual ? this.planLongBlend({ audio, dur, rate, grid, upcoming, choice, known, genreStyle: this.genreChoice(upcoming, { grid }).style }) : null;
     let longer = long && long.span > (phrase?.span ?? span) + 1e-6 ? long : null;
@@ -1459,7 +1488,7 @@ class Player extends Emitter {
       let span = sp, phrase = ph;
       const shorter = clash && shortenForClash({ span, phrase, grid, dur, now: audio.currentTime, rate, factor: choice.params.length, outroStart: outroAt });
       if (shorter) { span = shorter.span; phrase = shorter.phrase; }
-      let at = labStart ? labStart.at : phrase ? phrase.at : null, bars = labStart ? labStart.bars : phrase ? phrase.bars : 0;
+      let at = labStart ? labStart.at : phrase ? phrase.at : bmFallbackAt, bars = labStart ? labStart.bars : phrase ? phrase.bars : 0;
       const base = { span, at, bars, phrase: !!phrase }; // the plan before any vocal handling
       // A song whose beat stops just before the end has no outro to blend over: a DJ loops its last clean bars or
       // throws an echo (endings.js). Lab DJ keeps its own plans.
@@ -1496,7 +1525,7 @@ class Player extends Emitter {
       long: isLong ? { reason: longer.reason, early, usual: { span: usual.span, at: usual.at, bars: usual.bars, base: usual.base, ending: usual.ending, vocals: usual.vocals } } : null,
       base, ending, vocalSig: vocalSig ?? this.vocalSig(upcoming), vocals: shaped.vocals,
       lab: labBlend && { ...labBlend, recipe: pick.recipe, tier: pick.tier } };
-    if (staleUsual && upcoming) this.restageIncoming(upcoming);
+    if ((staleUsual || (bmOn && this.prerollOf(upcoming)?.done)) && upcoming) this.restageIncoming(upcoming);
     if (ending.kind !== 'blend' && ending.kind !== 'fallback' && previous?.ending?.kind !== ending.kind) {
       this.logMix('plan', `The beat stops before the end of ${quote(this.current)}: ${ending.kind === 'loop' ? 'a loop of its last bars will make room for the blend' : ending.reason}`);
     }
@@ -2089,9 +2118,9 @@ class Player extends Emitter {
     const candidate = wantsDrop ? (remembered?.drop?.confidence >= 0.65 ? null :
       this.waves.get(prep.track.id)?.dropCandidates?.find(c => c.time >= transition.in && !(prep.rejectedDrops || []).includes(c.time))) : null;
     const drop = wantsDrop && remembered?.drop?.confidence >= 0.65 ? remembered.drop : null;
-    // Early preparation is for drop candidates only. Ordinary intro analysis still waits for
-    // the blend plan, so its drums-in start point and normalization stay unchanged.
-    if (!candidate && !drop && !transition.custom && !this.mixPlan) return;
+    // Early preparation is for drop candidates and Seamless DJ (which pre-analyzes the next track early).
+    // Ordinary intro analysis still waits for the blend plan, so its drums-in start point and normalization stay unchanged.
+    if (!candidate && !drop && !transition.custom && !this.mixPlan && !this.beatmatchActive()) return;
     const blendStart = this.autoStartAt(prep.track, transition.in || 0);
     const startAt = candidate ? Math.max(0, candidate.time - 12) : blendStart;
     const opts = tempoOptions(prep.track, remembered?.bpm);
@@ -2151,6 +2180,21 @@ class Player extends Emitter {
       }
       if (heard < ANALYZE_SECONDS) return;
       pre.grid = orientGrid(this.beats.grid(deck.audio, 20, knownBpm), opts);
+      // Seamless DJ: if a first-play intro has no clear kick yet, probe forward to the energetic part
+      // of the track (from waveform drumsIn or ~22% in) to capture a rock-solid BPM before rewinding.
+      if (this.beatmatchActive() && (!pre.grid || pre.grid.confidence < 0.35) && !pre.probed) {
+        const trackDur = isFinite(deck.audio.duration) && deck.audio.duration > 0 ? deck.audio.duration : (prep.track.duration || 0) / 1000;
+        const waveDrums = this.waves.get(prep.track.id)?.drumsIn || 0;
+        const probeAt = Math.min(Math.max(0, trackDur - 15), Math.max(waveDrums, Math.min(28, trackDur * 0.22)));
+        if (probeAt > deck.audio.currentTime + 3) {
+          pre.probed = true;
+          this.beats.unwatch(deck.audio);
+          this.beats.watch(deck.audio);
+          deck.audio.currentTime = probeAt;
+          lastPosition = probeAt;
+          return;
+        }
+      }
       // Seamless DJ listens up to ANALYZE_MAX_SECONDS when confidence is still moderate (< 0.55) for tighter BPM & phase lock
       const bmNeedMore = this.beatmatchActive() && pre.grid && pre.grid.confidence < 0.55 && heard < ANALYZE_MAX_SECONDS;
       // a drumless intro: keep listening a little longer for the beat to come in
@@ -2433,7 +2477,9 @@ class Player extends Emitter {
           progress: () => this.fadeProgress(fading),
           blendSeconds: seconds,
           glideProfile: normalizeGlideProfile(settings.beatmatchGlide),
-          snapBars: !!selected.beatmatch
+          snapBars: !!selected.beatmatch,
+          prelock: !!selected.beatmatch,
+          onPrelockReady: () => { if (this.fading === fading) this.beginFade(); }
         });
       }
       if (dropcut) incoming.audio.playbackRate = rate * match.ratio;
@@ -2480,6 +2526,17 @@ class Player extends Emitter {
     // event, its time must also have moved; and the outgoing song's ramp back to full level must have finished
     const stuck = f.heldAt != null && Math.abs(a.currentTime - f.heldAt) < 0.2;
     if (a.readyState < 3 || stuck || (f.restoredAt != null && norm.ctx.currentTime < f.restoredAt)) { this.waitForIncoming(f); return; }
+    // Silent pre-lock gate (Seamless DJ): keep incoming deck at gain 0 while BeatLock settles the seek
+    // and confirms kicks are locked within 12 ms, before opening the audible crossfade.
+    if (f.progress === 0 && this.lock?.incoming === a && !this.lock.isPrelocked()) {
+      const out = f.outgoing.audio;
+      const outLeft = (out.duration - out.currentTime) / (out.playbackRate || 1);
+      if (outLeft > 2.5) {
+        this.waitForIncoming(f, 50);
+        return;
+      }
+      this.lock.prelockDone = true;
+    }
     let left = f.seconds * (1 - f.progress);
     if (f.delayed) {
       // the blend was held up: only the outgoing audio really left can carry it, plus what a loop's unplayed repeats will still add
@@ -2562,7 +2619,7 @@ class Player extends Emitter {
    * (checked again on its playing event and every quarter second). If the outgoing song runs out first, this is just a
    * normal song change: the incoming song starts when it can, with the usual buffering indicator.
    */
-  waitForIncoming(f) {
+  waitForIncoming(f, delayMs = 250) {
     const a = f.incoming.audio;
     f.delayed = true;
     if (f.onPlaying) a.removeEventListener('playing', f.onPlaying);
@@ -2576,7 +2633,7 @@ class Player extends Emitter {
       this.clearMixOutcome();
       this.logMix('mix', 'The next song was not ready in time: it starts as a normal song change');
       this.cutFade();
-    }, 250);
+    }, delayMs);
   }
 
   /** While a blend runs, notice an incoming song whose time has stopped moving (a stall that sends no event) */
