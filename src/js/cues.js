@@ -41,6 +41,12 @@ const time = (t) => {
   return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
 };
 
+/** Millisecond precision (0.001 s) for manual DJ drop markers so kicks can be aligned to ±1 ms. */
+const preciseTime = (t) => {
+  const n = Number(t);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 1000) / 1000 : null;
+};
+
 function entry(id) {
   const key = String(id);
   if (!data.tracks[key]) data.tracks[key] = { cues: [], mixIn: null, mixOut: null, dropIn: null, dropOut: null };
@@ -108,7 +114,7 @@ export function setMixOut(id, t) {
 /** Manual incoming drop point (where this track's main drop lands when entering as Deck B; null = auto) */
 export function setDropIn(id, t) {
   const e = entry(id);
-  e.dropIn = t == null ? null : time(t);
+  e.dropIn = t == null ? null : preciseTime(t);
   tidy(id);
   persist(id);
 }
@@ -116,7 +122,7 @@ export function setDropIn(id, t) {
 /** Manual outgoing drop/cut point (where bass & focus hand over to the incoming track; null = auto) */
 export function setDropOut(id, t) {
   const e = entry(id);
-  e.dropOut = t == null ? null : time(t);
+  e.dropOut = t == null ? null : preciseTime(t);
   tidy(id);
   persist(id);
 }

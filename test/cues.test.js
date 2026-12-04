@@ -38,10 +38,10 @@ test('manual drop points (dropIn / dropOut) persist across sessions, emit change
   cues.setDropOut(42, 184.254);
   off();
   assert.deepEqual(seen, [42, 42]);
-  assert.deepEqual(cues.getCues(42), { cues: [], mixIn: null, mixOut: null, dropIn: 31.88, dropOut: 184.25 });
+  assert.deepEqual(cues.getCues(42), { cues: [], mixIn: null, mixOut: null, dropIn: 31.876, dropOut: 184.254 });
   const saved = JSON.parse(localStorage.getItem('quantm.cues'));
-  assert.equal(saved.tracks['42'].dropIn, 31.88);
-  assert.equal(saved.tracks['42'].dropOut, 184.25);
+  assert.equal(saved.tracks['42'].dropIn, 31.876);
+  assert.equal(saved.tracks['42'].dropOut, 184.254);
 
   cues.setDropIn(42, null);
   cues.setDropOut(42, null);

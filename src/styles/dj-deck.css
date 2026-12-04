@@ -232,6 +232,10 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   transition: background .15s ease, border-color .15s ease, color .15s ease;
 }
 .dj-action-btn { padding: 7px 12px; font-size: 12px; white-space: nowrap; }
+.dj-drops-btn.has-drops:not(.active) {
+  border-color: rgba(250, 204, 21, .5);
+  color: #fde047;
+}
 .dj-drops-btn.active {
   background: rgba(250, 204, 21, .18);
   border-color: rgba(250, 204, 21, .65);

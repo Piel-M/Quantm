@@ -356,14 +356,15 @@ test('djWaveStyle persists valid styles and drawDualWaveforms renders all 4 styl
 test('snapToNearestKick snaps onto <200 Hz kick attacks and falls back to beatgrid lines', () => {
   const rate = 40; // 40 Hz (25 ms per sample), matching track-analyzer.js
   const low = new Uint8Array(400).fill(12);
-  // Put a strong kick spike at t = 4.00 s (index 160)
-  low[159] = 45;
+  // Put a strong kick spike at t = 4.00 s (index 160), slightly asymmetric to test sub-sample ms precision
+  low[159] = 90;
   low[160] = 240;
   low[161] = 150;
   const deckWithBands = { bands: { low, rate, duration: 10 }, grid: null };
-  // Clicking 60 ms off the kick snaps onto the kick peak
-  near(snapToNearestKick(4.06, deckWithBands), 4.00, 0.03);
-  near(snapToNearestKick(3.94, deckWithBands), 4.00, 0.03);
+  // Clicking 60 ms off the kick snaps onto the interpolated kick peak with ms precision
+  const snapped = snapToNearestKick(4.06, deckWithBands);
+  near(snapped, 4.003, 0.005);
+  near(snapToNearestKick(3.94, deckWithBands), snapped, 0.001);
 
   // Without bands, falls back to the beatgrid (120 BPM => beats every 0.5 s)
   const deckGridOnly = { bands: null, grid: { bpm: 120, period: 0.5, offset: 0 } };

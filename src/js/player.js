@@ -804,10 +804,10 @@ class Player extends Emitter {
     const gridPhaseMs = activeLock && Number.isFinite(ahead) ? (ahead * L.match.gridOut.period / (L.outgoing.playbackRate || 1) + (L.audioPhaseBias || 0)) * 1000 : null;
     const audioPhaseMs = activeLock && Number.isFinite(L.audioLeadMs) ? L.audioLeadMs : null;
     const phaseMs = audioPhaseMs != null ? audioPhaseMs : gridPhaseMs;
-    let rawKickTrace = activeLock && typeof L.recentKicks === 'function' ? L.recentKicks(4.2) : null;
+    let rawKickTrace = activeLock && typeof L.recentKicks === 'function' ? L.recentKicks(6.2) : null;
     if (!rawKickTrace && audioOut && this.beats.isWatching(audioOut)) {
       const nowOut = audioOut.currentTime || 0;
-      const recentOut = this.beats.since(audioOut, nowOut - 4.4 * rateOut);
+      const recentOut = this.beats.since(audioOut, nowOut - 6.4 * rateOut);
       if (recentOut.length >= 2) {
         rawKickTrace = recentOut.map(s => ({ dt: (s.t - nowOut) / rateOut, a: s.v, b: 0 }));
       }
@@ -2639,6 +2639,7 @@ class Player extends Emitter {
     //  3) If A is past its last drop, ignore A bass-returns; bring B's lows in early if A is already bassless.
     //  4) Keep the outgoing track audible longer according to settings.beatmatchOutHold (default 'long').
     let bmBassCenter = null;
+    let manualDropPair = false;
     const bmHold = selected.beatmatch ? outHoldProfile(settings.beatmatchOutHold) : null;
     if (bass && selected.beatmatch && match && !labBlend && !ddBlend && !transition.custom) {
       const analysisA = this.trackAnalyses.get(from.id);
@@ -2655,10 +2656,15 @@ class Player extends Emitter {
 
       if (nextDropA && dropB != null && dropB >= 1) {
         const dropOffsetSec = (nextDropA.time - audio.currentTime) / rate;
-        const targetStartB = Math.max(0, dropB - dropOffsetSec * rate * match.ratio);
+        const rawStartB = dropB - dropOffsetSec * rate * match.ratio;
+        const targetStartB = Math.max(0, rawStartB);
         if (dropB - targetStartB >= 1.5) {
           startAt = targetStartB;
-          bmBassCenter = Math.max(0.15, Math.min(0.85, dropOffsetSec / seconds));
+          // If targetStartB was clamped to 0 (dropB is closer to start than dropOffsetSec), place the bass swap
+          // where B's drop actually arrives rather than leaving it desynchronized.
+          const actualSwapSec = rawStartB < 0 ? (dropB / (rate * match.ratio)) : dropOffsetSec;
+          bmBassCenter = Math.max(0.15, Math.min(0.85, actualSwapSec / seconds));
+          manualDropPair = !!(manualDropIn != null && nextDropA.manual && rawStartB >= 0);
           if (bar > 0) bassWidth = Math.min(bassWidth, bar / 4 / seconds);
           selected.reason = (selected.reason ? `${selected.reason} · ` : '') +
             (manualDropIn != null || nextDropA.manual ? 'manual drop-swap' : "drop-swap on B's 1st drop");
@@ -2735,10 +2741,10 @@ class Player extends Emitter {
     this.stopLock();
     if (dropcut) audio.playbackRate = rate;
     if (pre) {
-      // start on the beat; BeatLock then keeps it there and matches the tempo
-      // a double drop looks half a bar either side of where the incoming song should be, so it lands on the outgoing drop whether the blend starts a hair early or late
+      // start on the beat; BeatLock then keeps it there and matches the tempo.
+      // When the listener placed both manual DROP OUT and manual DROP IN, honor the exact ms-aligned startAt directly!
       const from = dd && match ? startAt - 0.5 * (match.bars ? 4 : 1) * match.gridIn.period : startAt;
-      incoming.audio.currentTime = this.clampStart(incoming.audio, !dropcut && match ? alignedStart(match, audio.currentTime, from) : startAt);
+      incoming.audio.currentTime = this.clampStart(incoming.audio, !dropcut && match && !manualDropPair ? alignedStart(match, audio.currentTime, from) : startAt);
       if (match && !dropcut) {
         this.lock = new BeatLock(audio, incoming.audio, match, this.rate, true, {
           bridge: fading.bridge,
