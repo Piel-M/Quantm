@@ -151,6 +151,7 @@ const defaults = {
   beatmatchGlide: DEFAULT_GLIDE_PROFILE,     // Seamless DJ: tempo return speed (slow | balanced | brisk)
   beatmatchOutHold: DEFAULT_OUT_HOLD,        // Seamless DJ: how long the outgoing track stays audible (short | balanced | long | extended)
   beatmatchDropMode: DEFAULT_DROP_MODE,      // Seamless DJ: drop target mode (last | aggressive | outro)
+  beatmatchRecalls: true,                    // Seamless DJ: rhythmic DJ bass tease & post-swap recalls
   beatmatchDualRamp: true,                   // Seamless DJ: dual-deck synchronized tempo ramp during blend
   beatmatchSkipNoBeat: false,                // Seamless DJ: optionally skip queued tracks with no analyzable BPM
   djDockAuto: true,                          // Auto-open the live Serato-style DJ Deck during transitions
@@ -173,6 +174,7 @@ settings.beatmatchMaxStretch = normalizeBridgeStretch(settings.beatmatchMaxStret
 settings.beatmatchGlide = normalizeGlideProfile(settings.beatmatchGlide);
 settings.beatmatchOutHold = normalizeOutHold(settings.beatmatchOutHold);
 settings.beatmatchDropMode = normalizeDropMode(settings.beatmatchDropMode);
+settings.beatmatchRecalls = settings.beatmatchRecalls !== false;
 settings.beatmatchDualRamp = settings.beatmatchDualRamp !== false;
 settings.beatmatchSkipNoBeat = settings.beatmatchSkipNoBeat === true;
 settings.djDockAuto = settings.djDockAuto !== false;
@@ -189,6 +191,7 @@ export function saveSettings(patch) {
   if ('beatmatchGlide' in patch) patch = { ...patch, beatmatchGlide: normalizeGlideProfile(patch.beatmatchGlide) };
   if ('beatmatchOutHold' in patch) patch = { ...patch, beatmatchOutHold: normalizeOutHold(patch.beatmatchOutHold) };
   if ('beatmatchDropMode' in patch) patch = { ...patch, beatmatchDropMode: normalizeDropMode(patch.beatmatchDropMode) };
+  if ('beatmatchRecalls' in patch) patch = { ...patch, beatmatchRecalls: !!patch.beatmatchRecalls };
   if ('beatmatchDualRamp' in patch) patch = { ...patch, beatmatchDualRamp: !!patch.beatmatchDualRamp };
   if ('beatmatchSkipNoBeat' in patch) patch = { ...patch, beatmatchSkipNoBeat: !!patch.beatmatchSkipNoBeat };
   if ('djDockAuto' in patch) patch = { ...patch, djDockAuto: !!patch.djDockAuto };

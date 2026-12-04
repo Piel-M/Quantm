@@ -12,6 +12,7 @@ import {
   describeBridge,
   outHoldProfile,
   pickTargetDropOut,
+  planBassRecalls,
   MAX_OUT_DRIFT,
   BEATMATCH_STYLE
 } from '../src/js/beatmatch.js';
@@ -22,7 +23,7 @@ installBrowser();
 const startup = mock.method(globalThis, 'setInterval', () => 0);
 const { player } = await import('../src/js/player.js');
 const { settings, saveSettings } = await import('../src/js/store.js');
-const { fadeLevel, eqLevels } = await import('../src/js/normalizer.js');
+const { fadeLevel, bassLevel, eqLevels } = await import('../src/js/normalizer.js');
 const { createTransitionTab } = await import('../src/js/transition-tab.js');
 const mixmemory = await import('../src/js/mixmemory.js');
 const mixlearn = await import('../src/js/mixlearn.js');
@@ -750,4 +751,39 @@ test('pickTargetDropOut & Seamless DJ drop-first planning anchor transitions on 
   assert.equal(plan.dropTarget?.time, 156);
   // Short intro drop-tightening: B's 1st drop is 9 s, so lead before 156 s is tightened close to 9 s!
   assert.ok(156 - plan.at <= 11.5, `lead tightened to match B's 9 s intro drop (lead=${(156 - plan.at).toFixed(2)} s)`);
+});
+
+test('planBassRecalls & bassLevel deliver constant-power bass teasing/recalls, and snapBassSwap preserves fixedBassSwap', t => {
+  const recalls = planBassRecalls({ seconds: 32, barSec: 1.5, bassCenter: 0.45, outStart: 0.80, enabled: true });
+  assert.ok(recalls.some(r => r.kind === 'tease'), 'plans pre-swap bass tease(s)');
+  assert.ok(recalls.some(r => r.kind === 'recall'), 'plans post-swap outgoing recall');
+  assert.deepEqual(planBassRecalls({ seconds: 32, barSec: 1.5, bassCenter: 0.45, outStart: 0.80, enabled: false }), []);
+
+  // Verify constant-power complementarity (gainA^2 + gainB^2 === 1) at every point including during teases & recalls!
+  const tease = recalls.find(r => r.kind === 'tease');
+  const midTease = (tease.start + tease.end) / 2;
+  const dbInTease = bassLevel(true, midTease, 0.05, 0.45, false, recalls);
+  const dbOutTease = bassLevel(false, midTease, 0.05, 0.45, false, recalls);
+  assert.ok(dbInTease > -3, `incoming B teases strongly (${dbInTease.toFixed(1)} dB)`);
+  assert.ok(dbOutTease < -8, `outgoing A ducks cleanly during tease (${dbOutTease.toFixed(1)} dB)`);
+  const powSum = Math.pow(10, dbInTease / 10) + Math.pow(10, dbOutTease / 10);
+  near(powSum, 1, 0.03);
+
+  const recall = recalls.find(r => r.kind === 'recall');
+  const midRecall = (recall.start + recall.end) / 2;
+  const dbInRec = bassLevel(true, midRecall, 0.05, 0.45, false, recalls);
+  const dbOutRec = bassLevel(false, midRecall, 0.05, 0.45, false, recalls);
+  assert.ok(dbOutRec > -12, `outgoing A briefly recalls after swap (${dbOutRec.toFixed(1)} dB)`);
+  near(Math.pow(10, dbInRec / 10) + Math.pow(10, dbOutRec / 10), 1, 0.03);
+
+  // snapBassSwap must NEVER wipe a fixed drop-anchored bassCenter when swapGrid is null
+  const { p } = playerFixture(t);
+  const fakeFading = {
+    fixedBassSwap: true,
+    swapGrid: null,
+    outgoing: { audio: { currentTime: 100, playbackRate: 1 } },
+    bassOpts: { bassCenter: 0.417, center: 0.417 }
+  };
+  p.snapBassSwap(fakeFading);
+  assert.equal(fakeFading.bassOpts.bassCenter, 0.417, 'fixedBassSwap keeps exact drop-anchored bassCenter intact');
 });

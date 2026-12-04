@@ -8,7 +8,7 @@ import { toast } from './ui.js';
 import { Normalizer, fadeLevel, bassLevel, eqLevels } from './normalizer.js';
 import { applyCurve } from './transition-model.js';
 import { BeatWatcher, BeatLock, KeyListener, ANALYZE_SECONDS, ANALYZE_MAX_SECONDS, MAX_MIX_SECONDS, matchTempo, alignedStart, mixSeconds, memoryGrid, phraseMix, labBlendStart, shortenForClash, PHRASE_LEAD, LONG_MIX_SECONDS, LONG_MIX_STRETCH, longBlendFits, longPhraseMix } from './automix.js';
-import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, bridgeStretchLimit, normalizeGlideProfile, outHoldProfile, pickTargetDropOut, normalizeDropMode } from './beatmatch.js';
+import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, bridgeStretchLimit, normalizeGlideProfile, outHoldProfile, pickTargetDropOut, normalizeDropMode, planBassRecalls } from './beatmatch.js';
 import { mergeKey, camelot, keyName } from './keys.js';
 import { VocalRecorder, VocalMap, VOCAL_LEVEL, mergeVocals, planVocalClash } from './vocals.js';
 import { usableBlend, findCleanBar, loopPlanFor, echoPlan, chooseEnding } from './endings.js';
@@ -889,6 +889,7 @@ class Player extends Emitter {
       mixDirection: flipped ? 'B->A' : 'A->B',
       alternateDecks: alternate,
       bassSwapCenter: swapCenter,
+      bassRecalls: f?.bassOpts?.recalls || null,
       bassSwapped: !!(f?.bass && progress >= swapCenter),
       phaseMs,
       audioPhaseMs,
@@ -1606,7 +1607,8 @@ class Player extends Emitter {
     // so it can stand in whole (launch time, start of the next song, vocals) if the longer blend does not qualify at launch.
     const shape = (ph, sp) => {
       let span = sp, phrase = ph;
-      const shorter = clash && shortenForClash({ span, phrase, grid, dur, now: audio.currentTime, rate, factor: choice.params.length, outroStart: outroAt });
+      // Seamless DJ keeps its full drop-anchored blend & outgoing hold even on key clashes (EQ handles separation instead of halving the mix!)
+      const shorter = !bmOn && clash && shortenForClash({ span, phrase, grid, dur, now: audio.currentTime, rate, factor: choice.params.length, outroStart: outroAt });
       if (shorter) { span = shorter.span; phrase = shorter.phrase; }
       let at = labStart ? labStart.at : phrase ? phrase.at : bmFallbackAt, bars = labStart ? labStart.bars : phrase ? phrase.bars : 0;
       const base = { span, at, bars, phrase: !!phrase }; // the plan before any vocal handling
@@ -2759,14 +2761,26 @@ class Player extends Emitter {
       }
     }
     const bmOutStart = bmHold ? Math.max(bmBassCenter ?? 0.5, bmHold.outStart) : null;
+    const bmRecalls = selected.beatmatch && bass && bar > 0
+      ? planBassRecalls({
+        seconds,
+        barSec: bar,
+        bassCenter: bmBassCenter ?? 0.5,
+        outStart: bmOutStart ?? 0.78,
+        enabled: settings.beatmatchRecalls !== false
+      })
+      : [];
 
     const fading = this.fading = { from, to: track, outgoing, incoming, seconds, bass, bassWidth, shapeIn: null, shapeOut: null,
       inKickSamples: pre?.kickSamples || null,
+      fixedBassSwap: bmBassCenter != null,
+      barSec: bar || 0,
       bassOpts: labBlend ? { center: labBlend.center, corner: labBlend.corner, keepBoth: true } :
         ddBlend ? { center: ddBlend.center, corner: 90, keepBoth: true } :
-          (bmBassCenter != null || bmOutStart != null) ? {
+          (bmBassCenter != null || bmOutStart != null || bmRecalls.length) ? {
             ...(bmBassCenter != null ? { bassCenter: bmBassCenter, center: bmBassCenter } : {}),
-            ...(bmOutStart != null ? { outStart: bmOutStart } : {})
+            ...(bmOutStart != null ? { outStart: bmOutStart } : {}),
+            ...(bmRecalls.length ? { recalls: bmRecalls } : {})
           } : null,
       swapGrid: bmBassCenter != null ? null : (beatSwap && ending?.kind !== 'loop' ? grid : null), swapRate: rate,
       genre: selected.genre || null, filter: !!selected.filter, bridge: selected.beatmatch ? match : null,
@@ -2929,6 +2943,8 @@ class Player extends Emitter {
    * ahead; with no reliable grid the swap stays at the middle of the blend.
    */
   snapBassSwap(f) {
+    // Drop-anchored Seamless DJ swaps already have an exact target bassCenter — never clear or move it!
+    if (f.fixedBassSwap) return;
     const g = f.swapGrid, out = f.outgoing.audio;
     const held = f.bassOpts?.bassCenter;
     if (!g || !(g.period > 0) || (g.confidence != null && g.confidence < 0.6)) { if (f.bassOpts) delete f.bassOpts.bassCenter; return; }
@@ -2948,7 +2964,20 @@ class Player extends Emitter {
       if (held == null && f.bassOpts) delete f.bassOpts.bassCenter;
       return;
     }
-    f.bassOpts = { ...f.bassOpts, bassCenter: center };
+    const nextRecalls = f.genre === 'beatmatch' && f.barSec > 0
+      ? planBassRecalls({
+        seconds: f.seconds,
+        barSec: f.barSec,
+        bassCenter: center,
+        outStart: f.bassOpts?.outStart ?? 0.78,
+        enabled: settings.beatmatchRecalls !== false
+      })
+      : f.bassOpts?.recalls;
+    f.bassOpts = {
+      ...f.bassOpts,
+      bassCenter: center,
+      ...(nextRecalls?.length ? { recalls: nextRecalls } : {})
+    };
   }
 
   /** The outgoing song has no audio left to carry a blend */

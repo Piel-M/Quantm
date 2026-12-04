@@ -204,7 +204,7 @@ function miniMetersSpectral(low, mid, high) {
  *  - 'minimeters': MiniMeters Peak + RMS dual-envelope with spectral color & dB scale
  *  - 'overlay':    Deck A (cyan) & Deck B (orange) superposed on one center axis with live & future kicks
  */
-export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 'serato') {
+export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 'serato', smooth = null) {
   if (!canvas || typeof canvas.getContext !== 'function') return;
   const rect = canvas.getBoundingClientRect?.() || { width: 640, height: 84 };
   const cssW = Math.max(120, Math.round(rect.width || 640));
@@ -228,8 +228,20 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   const playheadX = cssW / 2;
   const pxPerSec = cssW / SCOPE_WINDOW_SEC;
   const halfWin = SCOPE_WINDOW_SEC / 2;
-  const biasA = snap.state === 'mixing' && snap.incomingSide === 'A' ? (snap.audioPhaseBiasSec || 0) : 0;
-  const biasB = snap.state === 'mixing' && snap.incomingSide !== 'A' ? (snap.audioPhaseBiasSec || 0) : 0;
+
+  // Smooth-interpolated media times & phase bias eliminate HTMLAudioElement currentTime step jitter
+  const timeOf = (deck, isDeckB) => {
+    if (smooth) {
+      const t = isDeckB ? smooth.timeB : smooth.timeA;
+      if (finite(t)) return t;
+    }
+    return deck?.time || 0;
+  };
+  const activeBias = snap.state === 'mixing'
+    ? (smooth && finite(smooth.bias) ? smooth.bias : (snap.audioPhaseBiasSec || 0))
+    : 0;
+  const biasA = snap.incomingSide === 'A' ? activeBias : 0;
+  const biasB = snap.incomingSide !== 'A' ? activeBias : 0;
 
   if (mode === 'minimeters') {
     // MiniMeters dB gridlines (0, -6, -12 dB) + subtle 1-second time markers
@@ -253,8 +265,24 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     ctx.fillRect(0, 0, cssW, midY);
   }
 
-  // Bass swap highlight zone on future side of playhead when mixing
+  // Bass swap & rhythmic recall highlight zones on future side of playhead when mixing
   if (snap.state === 'mixing' && snap.seconds > 0) {
+    if (Array.isArray(snap.bassRecalls) && snap.bassRecalls.length) {
+      for (const r of snap.bassRecalls) {
+        const x0 = playheadX + (r.start - snap.progress) * snap.seconds * pxPerSec;
+        const x1 = playheadX + (r.end - snap.progress) * snap.seconds * pxPerSec;
+        if (x1 < 0 || x0 > cssW) continue;
+        const isTease = r.kind === 'tease';
+        ctx.fillStyle = isTease ? 'rgba(192, 132, 252, 0.16)' : 'rgba(56, 189, 248, 0.14)';
+        ctx.fillRect(x0, 0, Math.max(3, x1 - x0), cssH);
+        ctx.strokeStyle = isTease ? 'rgba(216, 180, 254, 0.72)' : 'rgba(125, 211, 252, 0.72)';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(x0, 0);
+        ctx.lineTo(x0, cssH);
+        ctx.stroke();
+      }
+    }
     const swapDelta = (snap.bassSwapCenter - snap.progress) * snap.seconds;
     const swapX = playheadX + swapDelta * pxPerSec;
     if (swapX >= 0 && swapX <= cssW) {
@@ -269,11 +297,11 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     }
   }
 
-  // Drop markers on both decks (manual DROP IN / DROP OUT + auto-detected 1st drop)
-  const drawDropPin = (deck, dropTime, label, color, top, laneH, shiftRealSec) => {
+  // Drop markers on both decks (manual DROP IN / DROP OUT + auto-detected target drop)
+  const drawDropPin = (deck, isDeckB, dropTime, label, color, top, laneH, shiftRealSec) => {
     if (!deck?.track || !finite(dropTime)) return;
     const rate = deck.rate || 1;
-    const dtDrop = (dropTime - (deck.time || 0)) / rate - shiftRealSec;
+    const dtDrop = (dropTime - timeOf(deck, isDeckB)) / rate - shiftRealSec;
     if (dtDrop < -halfWin || dtDrop > halfWin) return;
     const dx = playheadX + dtDrop * pxPerSec;
     ctx.save();
@@ -292,12 +320,12 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   const topB = mode === 'overlay' ? 0 : midY + 1, hB = mode === 'overlay' ? cssH : midY - 1;
   const outDropA = snap.deckA && !snap.deckA.isIncoming ? (snap.deckA.dropOut ?? (snap.deckA.autoDropKind ? snap.deckA.autoDropOut : null)) : null;
   const outDropB = snap.deckB && !snap.deckB.isIncoming ? (snap.deckB.dropOut ?? (snap.deckB.autoDropKind ? snap.deckB.autoDropOut : null)) : null;
-  if (finite(outDropA)) drawDropPin(snap.deckA, outDropA, snap.deckA.dropOut != null ? 'DROP OUT' : 'AUTO DROP OUT', snap.deckA.dropOut != null ? '#fb7185' : 'rgba(251, 113, 133, 0.78)', topA, hA, biasA);
-  if (finite(outDropB)) drawDropPin(snap.deckB, outDropB, snap.deckB.dropOut != null ? 'DROP OUT' : 'AUTO DROP OUT', snap.deckB.dropOut != null ? '#fb7185' : 'rgba(251, 113, 133, 0.78)', topB, hB, biasB);
-  if (snap.deckA?.isIncoming && finite(snap.deckA.firstDrop)) drawDropPin(snap.deckA, snap.deckA.firstDrop, snap.deckA.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topA, hA, biasA);
-  if (snap.deckB?.isIncoming && finite(snap.deckB.firstDrop)) drawDropPin(snap.deckB, snap.deckB.firstDrop, snap.deckB.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topB, hB, biasB);
+  if (finite(outDropA)) drawDropPin(snap.deckA, false, outDropA, snap.deckA.dropOut != null ? 'DROP OUT' : 'AUTO DROP OUT', snap.deckA.dropOut != null ? '#fb7185' : 'rgba(251, 113, 133, 0.78)', topA, hA, biasA);
+  if (finite(outDropB)) drawDropPin(snap.deckB, true, outDropB, snap.deckB.dropOut != null ? 'DROP OUT' : 'AUTO DROP OUT', snap.deckB.dropOut != null ? '#fb7185' : 'rgba(251, 113, 133, 0.78)', topB, hB, biasB);
+  if (snap.deckA?.isIncoming && finite(snap.deckA.firstDrop)) drawDropPin(snap.deckA, false, snap.deckA.firstDrop, snap.deckA.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topA, hA, biasA);
+  if (snap.deckB?.isIncoming && finite(snap.deckB.firstDrop)) drawDropPin(snap.deckB, true, snap.deckB.firstDrop, snap.deckB.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topB, hB, biasB);
 
-  // Sample pre-rolled kick envelope (media-time indexed) at mediaTime for Deck B fallback
+  // Sample pre-rolled kick envelope (media-time indexed) at mediaTime for fallback
   const sampleKickEnv = (samples, mediaTime, maxVal) => {
     if (!samples || !samples.length || !(maxVal > 1e-7)) return null;
     if (mediaTime < samples[0].t || mediaTime > samples[samples.length - 1].t) return null;
@@ -322,10 +350,10 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   const preB = kickSamplesInfo(snap.deckB?.kickSamples);
 
   // Beatgrid helper styled authentically for Serato / Rekordbox CDJ-3000 / MiniMeters
-  const drawBeatgrid = (deck, topY, laneH, shiftRealSec = 0) => {
+  const drawBeatgrid = (deck, isDeckB, topY, laneH, shiftRealSec = 0) => {
     if (!deck.track || !(deck.grid?.period > 0)) return;
     const rate = deck.rate || 1;
-    const nowTime = deck.time || 0;
+    const nowTime = timeOf(deck, isDeckB);
     const period = deck.grid.period;
     const origin = finite(deck.grid.downbeat) ? deck.grid.downbeat : (deck.grid.offset || 0);
     const halfMedia = (halfWin + Math.abs(shiftRealSec)) * rate;
@@ -348,7 +376,6 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
       if (isBar) {
         ctx.fillStyle = '#ef4444';
         if (mode === 'rekordbox') {
-          // Official CDJ-3000 red downbeat triangle pointing down from top edge
           ctx.beginPath();
           ctx.moveTo(x - 3.5, topY + 1);
           ctx.lineTo(x + 3.5, topY + 1);
@@ -356,117 +383,133 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
           ctx.closePath();
           ctx.fill();
         } else {
-          // Official Serato red bar flag at top of gridline
           ctx.fillRect(x, topY + 1, 7, 3.5);
         }
       }
     }
   };
 
-  // Evaluate 3-band + Peak/RMS sample at pixel x (real decoded bands first, waveform fallback otherwise)
-  const sampleAtX = (deck, x, shiftRealSec = 0, isDeckB = false) => {
-    const rate = deck.rate || 1;
-    const nowTime = deck.time || 0;
-    const dtReal = (x - playheadX) / pxPerSec + shiftRealSec;
-    const mediaT = nowTime + dtReal * rate;
-    if (mediaT < 0 || (deck.duration > 0 && mediaT > deck.duration)) return null;
-    const b = sampleBandsAt(deck.bands, mediaT);
-    if (b) return { ...b, mediaT, dtReal, real: true };
-    const raw = deck.waveform
-      ? sampleWaveAt(deck.waveform, deck.duration, mediaT)
-      : fallbackWaveAt(deck.grid, mediaT, deck.telemetry?.vu || 0.45);
-    if (raw == null) return null;
-    // Synthesize plausible 3-band split while offline decode finishes (~0.3 s)
-    let kickBoost = 0.48;
-    const preInfo = isDeckB ? preB : preA;
-    if (preInfo.max > 1e-7) {
-      const pk = sampleKickEnv(preInfo.samples, mediaT, preInfo.max);
-      if (pk != null) kickBoost = 0.15 + pk * 0.85;
-    } else if (deck.grid?.period > 0) {
-      const origin = finite(deck.grid.downbeat) ? deck.grid.downbeat : (deck.grid.offset || 0);
-      const ph = (((mediaT - origin) / deck.grid.period) % 1 + 1) % 1;
-      kickBoost = 0.25 + Math.exp(-ph * 8) * 0.72;
+  // --- Style 1: Serato DJ Pro RGB | Style 2: Pioneer Rekordbox 3Band | Style 3: MiniMeters Peak+RMS ---
+  // Media-time-anchored bin rendering: each bar corresponds to a fixed sample bin sliding smoothly in sub-pixels,
+  // completely eliminating screen-grid aliasing, shimmer, and flicker!
+  const drawLaneBar = (x, barW, centerY, maxAmp, a, low, mid, high, peak, rms, bassGain, midGain, highGain) => {
+    if (mode === 'rekordbox') {
+      const hHigh = Math.max(1.2, Math.max(peak * 0.55, high) * (0.35 + 0.65 * highGain) * maxAmp);
+      const hMid = Math.max(1.2, mid * (0.3 + 0.7 * midGain) * maxAmp * 0.94);
+      const hLow = low * (0.08 + 0.92 * bassGain) * maxAmp * 0.92;
+      ctx.globalAlpha = a * 0.9;
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(x, centerY - hHigh, barW, hHigh * 2);
+      ctx.globalAlpha = a * 0.95;
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(x, centerY - hMid, barW, hMid * 2);
+      if (hLow > 1) {
+        ctx.globalAlpha = a;
+        ctx.fillStyle = '#2563eb';
+        ctx.fillRect(x, centerY - hLow, barW, hLow * 2);
+      }
+    } else if (mode === 'minimeters') {
+      const col = miniMetersSpectral(low * (0.15 + 0.85 * bassGain), mid * (0.3 + 0.7 * midGain), high * (0.35 + 0.65 * highGain));
+      const hPeak = Math.max(1.5, peak * maxAmp);
+      const hRms = Math.max(1, Math.min(hPeak, rms * maxAmp * 1.15));
+      ctx.fillStyle = col;
+      ctx.globalAlpha = a * 0.36;
+      ctx.fillRect(x, centerY - hPeak, barW, hPeak * 2);
+      ctx.globalAlpha = a * 0.96;
+      ctx.fillRect(x, centerY - hRms, barW, hRms * 2);
+    } else {
+      const hBar = Math.max(2, peak * maxAmp);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = seratoRgbColor(low * (0.12 + 0.88 * bassGain), mid * (0.28 + 0.72 * midGain), high * (0.35 + 0.65 * highGain));
+      ctx.fillRect(x, centerY - hBar, barW, hBar * 2);
     }
-    return {
-      low: clamp(raw * kickBoost, 0, 1),
-      mid: clamp(raw * 0.72, 0, 1),
-      high: clamp(raw * (0.35 + (1 - kickBoost) * 0.45), 0, 1),
-      peak: raw,
-      rms: raw * 0.62,
-      mediaT,
-      dtReal,
-      real: false
-    };
   };
 
-  // --- Style 1: Official Serato DJ Pro RGB | Style 2: Official Pioneer Rekordbox 3Band (Blue/Amber/White) ---
   const drawOfficialLane = (deck, topY, laneH, isDeckB) => {
     const centerY = topY + laneH / 2;
     const maxAmp = laneH * 0.44;
     const active = !!deck.track;
     const alpha = !active ? 0.15 : deck.isIncoming && snap.state === 'standby' ? 0.62 : 0.52 + 0.48 * clamp(deck.telemetry?.fade ?? 1, 0, 1);
     const shift = isDeckB ? biasB : biasA;
+    const rate = deck.rate || 1;
+    const nowTime = timeOf(deck, isDeckB);
 
-    drawBeatgrid(deck, topY, laneH, shift);
+    drawBeatgrid(deck, isDeckB, topY, laneH, shift);
 
     if (active) {
-      const step = 2;
-      const barW = 1.65;
       const bassGain = Math.pow(10, clamp(deck.telemetry?.bass ?? 0, -26, 0) / 20);
       const midGain = Math.pow(10, clamp(deck.telemetry?.mid ?? 0, -12, 0) / 20);
       const highGain = Math.pow(10, clamp(deck.telemetry?.high ?? 0, -14, 0) / 20);
+      const bands = deck.bands;
+      const startMedia = nowTime + (-halfWin + shift) * rate;
+      const endMedia = nowTime + (halfWin + shift) * rate;
 
-      for (let x = 0; x < cssW; x += step) {
-        const s = sampleAtX(deck, x, shift, isDeckB);
-        if (!s) continue;
-        const past = x < playheadX;
-        const a = past ? alpha * 0.62 : alpha;
-
-        if (mode === 'rekordbox') {
-          // OFFICIAL Pioneer CDJ-3000 / Rekordbox 3Band:
-          //  BLUE (#2563eb)  = LOW / KICKS (inner core, reacts live to LOW EQ)
-          //  AMBER (#f59e0b) = MID (middle layer, reacts live to MID EQ)
-          //  WHITE (#f8fafc) = HIGH (crisp outer spikes, reacts live to HIGH EQ)
-          const hHigh = Math.max(1.2, Math.max(s.peak * 0.55, s.high) * (0.35 + 0.65 * highGain) * maxAmp);
-          const hMid = Math.max(1.2, s.mid * (0.3 + 0.7 * midGain) * maxAmp * 0.94);
-          const hLow = s.low * (0.08 + 0.92 * bassGain) * maxAmp * 0.92;
-
-          ctx.globalAlpha = a * 0.9;
-          ctx.fillStyle = '#f8fafc';
-          ctx.fillRect(x, centerY - hHigh, barW, hHigh * 2);
-
-          ctx.globalAlpha = a * 0.95;
-          ctx.fillStyle = '#f59e0b';
-          ctx.fillRect(x, centerY - hMid, barW, hMid * 2);
-
-          if (hLow > 1) {
-            ctx.globalAlpha = a;
-            ctx.fillStyle = '#2563eb';
-            ctx.fillRect(x, centerY - hLow, barW, hLow * 2);
+      if (bands?.low?.length && bands.rate > 0) {
+        // Fixed 50 Hz media-anchored bins: zero shimmer or moiré while scrolling!
+        const i0 = Math.max(0, Math.floor(startMedia * bands.rate) - 1);
+        const i1 = Math.min(bands.low.length - 1, Math.ceil(endMedia * bands.rate) + 1);
+        const binPx = pxPerSec / (bands.rate * rate);
+        const stride = binPx < 1.3 ? Math.max(1, Math.round(1.6 / binPx)) : 1;
+        const firstIdx = Math.max(0, i0 - (i0 % stride));
+        const barW = Math.max(1.4, binPx * stride + 0.35);
+        for (let i = firstIdx; i <= i1; i += stride) {
+          const mediaT = i / bands.rate;
+          const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
+          if (x + barW < 0 || x > cssW) continue;
+          const a = x < playheadX ? alpha * 0.62 : alpha;
+          drawLaneBar(
+            x, barW, centerY, maxAmp, a,
+            bands.low[i] / 255, bands.mid[i] / 255, bands.high[i] / 255,
+            bands.peak[i] / 255, bands.rms[i] / 255,
+            bassGain, midGain, highGain
+          );
+        }
+      } else if (Array.isArray(deck.waveform) && deck.waveform.length > 1 && deck.duration > 0) {
+        // Fixed media-anchored SoundCloud waveform bars (while offline decode finishes)
+        const wave = deck.waveform;
+        const dur = deck.duration;
+        const preInfo = isDeckB ? preB : preA;
+        const secPerIdx = dur / (wave.length - 1);
+        const i0 = Math.max(0, Math.floor(startMedia / secPerIdx) - 1);
+        const i1 = Math.min(wave.length - 1, Math.ceil(endMedia / secPerIdx) + 1);
+        const barW = Math.max(1.6, (secPerIdx / rate) * pxPerSec + 0.35);
+        const period = deck.grid?.period || 0;
+        const origin = finite(deck.grid?.downbeat) ? deck.grid.downbeat : (deck.grid?.offset || 0);
+        for (let i = i0; i <= i1; i++) {
+          const mediaT = i * secPerIdx;
+          const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
+          if (x + barW < 0 || x > cssW) continue;
+          const raw = clamp(wave[i] ?? 0, 0, 1);
+          let kickBoost = 0.48;
+          if (preInfo.max > 1e-7) {
+            const pk = sampleKickEnv(preInfo.samples, mediaT, preInfo.max);
+            if (pk != null) kickBoost = 0.15 + pk * 0.85;
+          } else if (period > 0) {
+            const ph = (((mediaT - origin) / period) % 1 + 1) % 1;
+            kickBoost = 0.25 + Math.exp(-ph * 8) * 0.72;
           }
-        } else if (mode === 'minimeters') {
-          // OFFICIAL MiniMeters Waveform: outer translucent Peak + inner solid saturated RMS with spectral color
-          const low = s.low * (0.15 + 0.85 * bassGain);
-          const mid = s.mid * (0.3 + 0.7 * midGain);
-          const high = s.high * (0.35 + 0.65 * highGain);
-          const col = miniMetersSpectral(low, mid, high);
-          const hPeak = Math.max(1.5, s.peak * maxAmp);
-          const hRms = Math.max(1, Math.min(hPeak, s.rms * maxAmp * 1.15));
-
-          ctx.fillStyle = col;
-          ctx.globalAlpha = a * 0.36;
-          ctx.fillRect(x, centerY - hPeak, barW, hPeak * 2);
-          ctx.globalAlpha = a * 0.96;
-          ctx.fillRect(x, centerY - hRms, barW, hRms * 2);
-        } else {
-          // OFFICIAL Serato DJ Pro RGB: Red = Lows/Kicks, Green = Mids, Blue = Highs
-          const low = s.low * (0.12 + 0.88 * bassGain);
-          const mid = s.mid * (0.28 + 0.72 * midGain);
-          const high = s.high * (0.35 + 0.65 * highGain);
-          const hBar = Math.max(2, s.peak * maxAmp);
-          ctx.globalAlpha = a;
-          ctx.fillStyle = seratoRgbColor(low, mid, high);
-          ctx.fillRect(x, centerY - hBar, barW, hBar * 2);
+          const a = x < playheadX ? alpha * 0.62 : alpha;
+          drawLaneBar(
+            x, barW, centerY, maxAmp, a,
+            clamp(raw * kickBoost, 0, 1), clamp(raw * 0.72, 0, 1), clamp(raw * (0.35 + (1 - kickBoost) * 0.45), 0, 1),
+            raw, raw * 0.62,
+            bassGain, midGain, highGain
+          );
+        }
+      } else {
+        // Synthetic rhythmic pulse fallback when neither bands nor waveform exist yet
+        const stepSec = 0.04;
+        const k0 = Math.floor(startMedia / stepSec);
+        const k1 = Math.ceil(endMedia / stepSec);
+        const barW = Math.max(1.6, (stepSec / rate) * pxPerSec + 0.35);
+        for (let k = k0; k <= k1; k++) {
+          const mediaT = k * stepSec;
+          if (mediaT < 0 || (deck.duration > 0 && mediaT > deck.duration)) continue;
+          const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
+          if (x + barW < 0 || x > cssW) continue;
+          const raw = fallbackWaveAt(deck.grid, mediaT, deck.telemetry?.vu || 0.45);
+          const a = x < playheadX ? alpha * 0.62 : alpha;
+          drawLaneBar(x, barW, centerY, maxAmp, a, raw * 0.6, raw * 0.72, raw * 0.5, raw, raw * 0.62, bassGain, midGain, highGain);
         }
       }
       ctx.globalAlpha = 1;
@@ -480,15 +523,38 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     ctx.stroke();
   };
 
-  // --- Style 4: Overlay (Deck A cyan + Deck B orange superposed on one center axis) ---
+  // --- Style 4: Overlay (Deck A cyan + Deck B orange superposed on one center axis, media-anchored) ---
   const drawOverlayWave = (deck, strokeCol, fillCol, isDeckB, fullAlpha) => {
     if (!deck.track) return;
     const shift = isDeckB ? biasB : biasA;
+    const rate = deck.rate || 1;
+    const nowTime = timeOf(deck, isDeckB);
     const maxAmp = cssH * 0.42;
+    const startMedia = nowTime + (-halfWin + shift) * rate;
+    const endMedia = nowTime + (halfWin + shift) * rate;
     const pts = [];
-    for (let x = 0; x <= cssW; x += 2) {
-      const s = sampleAtX(deck, x, shift, isDeckB);
-      pts.push({ x, h: s ? Math.max(1.2, s.peak * maxAmp) : 0 });
+    const bands = deck.bands;
+    if (bands?.peak?.length && bands.rate > 0) {
+      const i0 = Math.max(0, Math.floor(startMedia * bands.rate) - 1);
+      const i1 = Math.min(bands.peak.length - 1, Math.ceil(endMedia * bands.rate) + 1);
+      for (let i = i0; i <= i1; i++) {
+        const x = playheadX + ((i / bands.rate - nowTime) / rate - shift) * pxPerSec;
+        pts.push({ x, h: Math.max(1.2, (bands.peak[i] / 255) * maxAmp) });
+      }
+    } else if (Array.isArray(deck.waveform) && deck.waveform.length > 1 && deck.duration > 0) {
+      const secPerIdx = deck.duration / (deck.waveform.length - 1);
+      const i0 = Math.max(0, Math.floor(startMedia / secPerIdx) - 1);
+      const i1 = Math.min(deck.waveform.length - 1, Math.ceil(endMedia / secPerIdx) + 1);
+      for (let i = i0; i <= i1; i++) {
+        const x = playheadX + ((i * secPerIdx - nowTime) / rate - shift) * pxPerSec;
+        pts.push({ x, h: Math.max(1.2, clamp(deck.waveform[i] ?? 0, 0, 1) * maxAmp) });
+      }
+    } else {
+      for (let x = 0; x <= cssW; x += 3) {
+        const mediaT = nowTime + ((x - playheadX) / pxPerSec + shift) * rate;
+        if (mediaT < 0 || (deck.duration > 0 && mediaT > deck.duration)) continue;
+        pts.push({ x, h: Math.max(1.2, fallbackWaveAt(deck.grid, mediaT, deck.telemetry?.vu || 0.45) * maxAmp) });
+      }
     }
     if (pts.length < 2) return;
     ctx.save();
@@ -512,8 +578,8 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   };
 
   if (mode === 'overlay') {
-    drawBeatgrid(snap.deckA, 0, cssH, 0);
-    if (snap.deckB.track && snap.state === 'mixing') drawBeatgrid(snap.deckB, midY, midY, biasB);
+    drawBeatgrid(snap.deckA, false, 0, cssH, biasA);
+    if (snap.deckB.track && snap.state === 'mixing') drawBeatgrid(snap.deckB, true, midY, midY, biasB);
     const aAlpha = 0.55 + 0.45 * clamp(snap.deckA.telemetry?.fade ?? 1, 0, 1);
     const bAlpha = snap.state === 'standby' ? 0.55 : 0.45 + 0.55 * clamp(snap.deckB.telemetry?.fade ?? 0.6, 0, 1);
     drawOverlayWave(snap.deckA, 'rgba(56, 189, 248, 0.92)', 'rgba(56, 189, 248, 0.28)', false, aAlpha);
@@ -532,7 +598,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     ctx.fillText('-6', cssW - 14, midY * 1.5 + 3);
   }
 
-  // --- Center Kick Alignment Strip (PAST live <180Hz kicks + FUTURE real decoded/pre-rolled kicks!) ---
+  // --- Center Kick Alignment Strip (Flicker-Free Global-Scale Offline Bands + Smooth Live Fallback) ---
   const maxKickH = Math.max(11, midY * 0.42);
   const drawKickPeaks = (series, maxVal, dir, fillCol, strokeCol, tickCol, minX, maxX) => {
     if (!series || series.length < 3 || !(maxVal > 1e-7)) return;
@@ -596,35 +662,92 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     }
   };
 
-  // Extract real < 200 Hz kick series directly from decoded bands (`deck.bands.low`) across any [dtFrom..dtTo] window!
-  const bandKicksInRange = (deck, shiftRealSec, dtFrom, dtTo) => {
+  // Continuous, globally-normalized < 200 Hz kick strip from `deck.bands.low` across [-halfWin..+halfWin]:
+  // Zero window renormalization, zero left/right seam at playhead, and pure shift-invariant local-max peak ticks (0% flicker!)
+  const drawStableBandKicks = (deck, isDeckB, dir, shiftRealSec, fillCol, strokeCol, tickCol) => {
     const b = deck?.bands;
-    if (!deck?.track || !b?.low?.length || !(b.rate > 0) || !(dtTo > dtFrom)) return null;
+    if (!deck?.track || !b?.low?.length || !(b.rate > 0)) return false;
     const rate = deck.rate || 1;
-    const nowT = deck.time || 0;
-    const startT = Math.max(0, nowT + (dtFrom + shiftRealSec) * rate);
-    const endT = Math.min(b.duration, nowT + (dtTo + shiftRealSec) * rate);
-    if (!(endT > startT)) return null;
+    const nowT = timeOf(deck, isDeckB);
+    const startT = Math.max(0, nowT + (-halfWin - 0.35 + shiftRealSec) * rate);
+    const endT = Math.min(b.duration, nowT + (halfWin + 0.35 + shiftRealSec) * rate);
+    if (!(endT > startT)) return false;
     const i0 = Math.max(0, Math.floor(startT * b.rate));
     const i1 = Math.min(b.low.length - 1, Math.ceil(endT * b.rate));
-    if (i1 - i0 < 4) return null;
-    const out = [];
-    let maxV = 0;
+    if (i1 - i0 < 4) return false;
+
+    ctx.save();
+    ctx.beginPath();
+    let started = false;
+    let lastX = 0;
     for (let i = i0; i <= i1; i++) {
-      const t = i / b.rate;
-      const dt = (t - nowT) / rate - shiftRealSec;
-      const lin = b.low[i] / 255;
-      const v = lin * lin; // squared energy to match live beatEnergy scale
-      if (v > maxV) maxV = v;
-      out.push({ dt, v });
+      const dt = (i / b.rate - nowT) / rate - shiftRealSec;
+      const x = playheadX + dt * pxPerSec;
+      const amp = b.low[i] / 255; // Globally normalized (98.5th pct) -> 100% rock-steady vertical scale
+      const y = midY + dir * (1 + amp * maxKickH);
+      if (!started) { ctx.moveTo(x, midY); ctx.lineTo(x, y); started = true; }
+      else ctx.lineTo(x, y);
+      lastX = x;
     }
-    return maxV > 1e-4 ? { series: out, maxV, coveredUntil: out.at(-1).dt } : null;
+    if (started) {
+      ctx.lineTo(lastX, midY);
+      ctx.closePath();
+      ctx.fillStyle = fillCol;
+      ctx.fill();
+
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      for (let i = i0; i <= i1; i++) {
+        const dt = (i / b.rate - nowT) / rate - shiftRealSec;
+        const x = playheadX + dt * pxPerSec;
+        const amp = b.low[i] / 255;
+        const y = midY + dir * (1 + amp * maxKickH);
+        if (i === i0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      // Pure shift-invariant symmetric local-maximum kick peaks (never flicker as window scrolls!)
+      const rad = Math.max(2, Math.round(0.15 * b.rate));
+      ctx.strokeStyle = tickCol;
+      ctx.fillStyle = tickCol;
+      ctx.lineWidth = 1.85;
+      const p0 = Math.max(2, i0);
+      const p1 = Math.min(b.low.length - 2, i1);
+      for (let i = p0; i <= p1; i++) {
+        const v = b.low[i];
+        if (v < 105) continue;
+        const rise = v - Math.min(b.low[i - 1], b.low[i - 2]);
+        if (rise < 32) continue;
+        let isMax = true;
+        const lo = Math.max(0, i - rad);
+        const hi = Math.min(b.low.length - 1, i + rad);
+        for (let j = lo; j <= hi; j++) {
+          if (j < i && b.low[j] > v) { isMax = false; break; }
+          if (j > i && b.low[j] >= v) { isMax = false; break; }
+        }
+        if (!isMax) continue;
+        const dt = (i / b.rate - nowT) / rate - shiftRealSec;
+        const x = playheadX + dt * pxPerSec;
+        if (x < 0 || x > cssW) continue;
+        const tickH = Math.max(7, (v / 255) * maxKickH * 0.9);
+        ctx.beginPath();
+        ctx.moveTo(x, midY);
+        ctx.lineTo(x, midY + dir * tickH);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(x, midY + dir * 2.3, 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+    return true;
   };
 
-  const drawFutureProjectedKicks = (deck, dir, color, shiftRealSec, skipUntilDt = 0) => {
+  const drawFutureProjectedKicks = (deck, isDeckB, dir, color, shiftRealSec, skipUntilDt = 0) => {
     if (!deck.track || !(deck.grid?.period > 0)) return;
     const rate = deck.rate || 1;
-    const nowTime = deck.time || 0;
+    const nowTime = timeOf(deck, isDeckB);
     const period = deck.grid.period;
     const origin = finite(deck.grid.downbeat) ? deck.grid.downbeat : (deck.grid.offset || 0);
     const startMedia = nowTime + (Math.max(0, skipUntilDt) + shiftRealSec) * rate;
@@ -660,54 +783,41 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     ctx.restore();
   };
 
-  // 1) Past real Web Audio <180Hz kicks (dt <= 0) + offline bands fill so the curve NEVER cuts off before -6 s!
+  // Primary flicker-free continuous kicks across [-6 s .. +6 s] when decoded bands exist;
+  // falls back to live Web Audio kickTrace (smoothed peak-hold) + preroll / grid kicks when bands aren't ready yet.
+  const bandsDoneA = drawStableBandKicks(snap.deckA, false, -1, biasA, 'rgba(56, 189, 248, 0.20)', 'rgba(186, 230, 253, 0.78)', '#e0f2fe');
+  const bandsDoneB = drawStableBandKicks(snap.deckB, true, +1, biasB, 'rgba(251, 146, 60, 0.22)', 'rgba(254, 240, 138, 0.82)', '#fde047');
+
   const kicks = snap.kickTrace;
   let hasLiveA = false, hasLiveB = false;
-  let minLiveDtA = 0, minLiveDtB = 0;
-  if (Array.isArray(kicks) && kicks.length >= 4) {
+  if ((!bandsDoneA || !bandsDoneB) && Array.isArray(kicks) && kicks.length >= 4) {
     let maxA = 0, maxB = 0;
     const serA = [], serB = [];
     for (let i = 0; i < kicks.length; i++) {
       const s = kicks[i];
       if (s.a > maxA) maxA = s.a;
       if (s.b > maxB) maxB = s.b;
-      if (s.a > 1e-7 && s.dt < minLiveDtA) minLiveDtA = s.dt;
-      if (s.b > 1e-7 && s.dt < minLiveDtB) minLiveDtB = s.dt;
       serA.push({ dt: s.dt, v: s.a });
       serB.push({ dt: s.dt, v: s.b });
     }
-    hasLiveA = maxA > 1e-7;
-    hasLiveB = maxB > 1e-7;
+    if (smooth) {
+      smooth.liveMaxA = maxA > smooth.liveMaxA ? maxA : smooth.liveMaxA * 0.996 + maxA * 0.004;
+      smooth.liveMaxB = maxB > smooth.liveMaxB ? maxB : smooth.liveMaxB * 0.996 + maxB * 0.004;
+      maxA = Math.max(maxA, smooth.liveMaxA);
+      maxB = Math.max(maxB, smooth.liveMaxB);
+    }
+    hasLiveA = !bandsDoneA && maxA > 1e-7;
+    hasLiveB = !bandsDoneB && maxB > 1e-7;
     if (hasLiveA) drawKickPeaks(serA, maxA, -1, 'rgba(56, 189, 248, 0.24)', 'rgba(186, 230, 253, 0.85)', '#e0f2fe', 0, playheadX + 1);
     if (hasLiveB) drawKickPeaks(serB, maxB, +1, 'rgba(251, 146, 60, 0.26)', 'rgba(254, 240, 138, 0.88)', '#fef08a', 0, playheadX + 1);
   }
-  // Fill any uncovered left-side history [-halfWin .. minLiveDt] (after seeks, startup, or standby deck) from decoded bands
-  const pastLimitA = hasLiveA ? minLiveDtA : 0;
-  if (pastLimitA > -halfWin + 0.08) {
-    const pastBandsA = bandKicksInRange(snap.deckA, biasA, -halfWin - 0.15, pastLimitA + 0.04);
-    if (pastBandsA) {
-      const clipRight = Math.min(playheadX, playheadX + pastLimitA * pxPerSec);
-      drawKickPeaks(pastBandsA.series, pastBandsA.maxV, -1, 'rgba(56, 189, 248, 0.18)', 'rgba(186, 230, 253, 0.72)', '#bae6fd', 0, clipRight);
-    }
-  }
-  const pastLimitB = hasLiveB ? minLiveDtB : 0;
-  if (pastLimitB > -halfWin + 0.08) {
-    const pastBandsB = bandKicksInRange(snap.deckB, biasB, -halfWin - 0.15, pastLimitB + 0.04);
-    if (pastBandsB) {
-      const clipRight = Math.min(playheadX, playheadX + pastLimitB * pxPerSec);
-      drawKickPeaks(pastBandsB.series, pastBandsB.maxV, +1, 'rgba(251, 146, 60, 0.20)', 'rgba(254, 240, 138, 0.78)', '#fde047', 0, clipRight);
-    }
-  }
 
-  // 2) Future real <200Hz kicks on Deck A & Deck B from full offline analysis (or preroll kickSamples on either side)
-  const futBandsA = bandKicksInRange(snap.deckA, biasA, -0.02, halfWin + 0.15);
-  const futBandsB = bandKicksInRange(snap.deckB, biasB, -0.02, halfWin + 0.15);
-  let futureCoveredA = 0;
-  let futureCoveredB = 0;
-  const drawPreKicksFallback = (deck, preInfo, dir, bias, fillCol, strokeCol, tickCol) => {
+  let futureCoveredA = bandsDoneA ? halfWin : 0;
+  let futureCoveredB = bandsDoneB ? halfWin : 0;
+  const drawPreKicksFallback = (deck, isDeckB, preInfo, dir, bias, fillCol, strokeCol, tickCol) => {
     if (!deck.track || !preInfo.samples || !(preInfo.max > 1e-7)) return 0;
     const rate = deck.rate || 1;
-    const now = deck.time || 0;
+    const now = timeOf(deck, isDeckB);
     const fut = [];
     let covered = 0;
     for (let i = 0; i < preInfo.samples.length; i++) {
@@ -720,27 +830,19 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     if (fut.length >= 4) drawKickPeaks(fut, preInfo.max, dir, fillCol, strokeCol, tickCol, playheadX, cssW);
     return covered;
   };
-  if (futBandsA) {
-    futureCoveredA = futBandsA.coveredUntil;
-    drawKickPeaks(futBandsA.series, futBandsA.maxV, -1, 'rgba(56, 189, 248, 0.18)', 'rgba(186, 230, 253, 0.72)', '#bae6fd', playheadX, cssW);
-  } else {
-    futureCoveredA = drawPreKicksFallback(snap.deckA, preA, -1, biasA, 'rgba(56, 189, 248, 0.18)', 'rgba(186, 230, 253, 0.72)', '#bae6fd');
+  if (!bandsDoneA) {
+    futureCoveredA = drawPreKicksFallback(snap.deckA, false, preA, -1, biasA, 'rgba(56, 189, 248, 0.18)', 'rgba(186, 230, 253, 0.72)', '#bae6fd');
+    drawFutureProjectedKicks(snap.deckA, false, -1, '#7dd3fc', biasA, futureCoveredA);
   }
-  if (futBandsB) {
-    futureCoveredB = futBandsB.coveredUntil;
-    drawKickPeaks(futBandsB.series, futBandsB.maxV, +1, 'rgba(251, 146, 60, 0.20)', 'rgba(254, 240, 138, 0.78)', '#fde047', playheadX, cssW);
-  } else {
-    futureCoveredB = drawPreKicksFallback(snap.deckB, preB, +1, biasB, 'rgba(251, 146, 60, 0.20)', 'rgba(254, 240, 138, 0.78)', '#fde047');
+  if (!bandsDoneB) {
+    futureCoveredB = drawPreKicksFallback(snap.deckB, true, preB, +1, biasB, 'rgba(251, 146, 60, 0.20)', 'rgba(254, 240, 138, 0.78)', '#fde047');
+    drawFutureProjectedKicks(snap.deckB, true, +1, '#fde047', biasB, futureCoveredB);
   }
 
-  // 3) Fallback projected future kicks for any uncovered span (before offline analysis finishes)
-  drawFutureProjectedKicks(snap.deckA, -1, '#7dd3fc', biasA, futureCoveredA);
-  drawFutureProjectedKicks(snap.deckB, +1, '#fde047', biasB, futureCoveredB);
-
-  if (hasLiveA || hasLiveB || futureCoveredA > 0 || futureCoveredB > 0 || snap.deckA.grid?.period > 0 || snap.deckB.grid?.period > 0) {
+  if (bandsDoneA || bandsDoneB || hasLiveA || hasLiveB || futureCoveredA > 0 || futureCoveredB > 0 || snap.deckA.grid?.period > 0 || snap.deckB.grid?.period > 0) {
     ctx.fillStyle = 'rgba(255, 255, 255, 0.56)';
     ctx.font = '600 9px system-ui, -apple-system, sans-serif';
-    const label = hasLiveB || futureCoveredB > 0 || (snap.deckB.track && snap.deckB.grid?.period > 0) ? 'KICKS A / B' : 'KICKS A';
+    const label = bandsDoneB || hasLiveB || futureCoveredB > 0 || (snap.deckB.track && snap.deckB.grid?.period > 0) ? 'KICKS A / B' : 'KICKS A';
     ctx.fillText(label, 6, midY - 4);
   }
 
@@ -1481,12 +1583,30 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
   root = h(`section.dj-console.dj-mode-${mode}`, { 'aria-label': 'Live DJ mixer console' },
     header, scopeWrap, dropEditor.el, lower);
 
-  // --- Frame Render Loop ---
+  // --- Frame Render Loop (with smooth playhead interpolation for 60 fps zero-jitter scrolling) ---
   const reducedMotion = () => !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ||
     document.documentElement.hasAttribute('data-perf');
+  const smoothState = { idA: null, timeA: 0, idB: null, timeB: 0, bias: 0, liveMaxA: 0, liveMaxB: 0 };
+  const stepSmoothClock = (idKey, timeKey, deck, dt) => {
+    const id = deck?.track?.id ?? null;
+    const raw = deck?.time || 0;
+    if (!deck?.track || id !== smoothState[idKey] || !deck.playing || !(dt > 0) || Math.abs(raw - smoothState[timeKey]) > 0.14) {
+      smoothState[idKey] = id;
+      smoothState[timeKey] = raw;
+      return raw;
+    }
+    const predicted = smoothState[timeKey] + dt * (deck.rate || 1);
+    smoothState[timeKey] = predicted + (raw - predicted) * Math.min(1, dt * 10);
+    return smoothState[timeKey];
+  };
 
   function updateUI(dtSec) {
     const snap = player.djSnapshot();
+    stepSmoothClock('idA', 'timeA', snap.deckA, dtSec);
+    stepSmoothClock('idB', 'timeB', snap.deckB, dtSec);
+    const rawBias = snap.state === 'mixing' && finite(snap.audioPhaseBiasSec) ? snap.audioPhaseBiasSec : 0;
+    if (Math.abs(rawBias - smoothState.bias) > 0.12 || snap.state !== 'mixing' || !(dtSec > 0)) smoothState.bias = rawBias;
+    else smoothState.bias += (rawBias - smoothState.bias) * Math.min(1, dtSec * 8);
     root.dataset.state = snap.state;
     const canAnimate = !reducedMotion();
 
@@ -1627,8 +1747,8 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     if (platterA) platterA.update(snap.deckA, dtSec, canAnimate);
     if (platterB) platterB.update(snap.deckB, dtSec, canAnimate);
 
-    // Parallel dual waveforms + optional manual drop editor
-    drawDualWaveforms(scopeCanvas, snap);
+    // Parallel dual waveforms (flicker-free, smooth-clocked) + optional manual drop editor
+    drawDualWaveforms(scopeCanvas, snap, settings.djWaveStyle || 'serato', smoothState);
     if (dropEditor.isOpen()) dropEditor.update(snap);
   }
 

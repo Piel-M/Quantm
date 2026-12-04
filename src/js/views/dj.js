@@ -70,6 +70,12 @@ export async function render(page) {
     }
   }, 'Sortante: Long');
 
+  const recallsToggle = h('button.dj-chip', {
+    type: 'button',
+    title: 'Rappels rythmiques des basses (Bass Tease avant le swap + rappel de A après le swap)',
+    onclick: () => saveSettings({ beatmatchRecalls: settings.beatmatchRecalls === false })
+  }, 'Rappels: On');
+
   const skipNoBpmToggle = h('button.dj-chip', {
     type: 'button',
     title: 'Passer automatiquement les morceaux sans BPM analysable (Seamless DJ)',
@@ -108,6 +114,12 @@ export async function render(page) {
     holdToggle.classList.toggle('active', holdId === 'long' || holdId === 'extended');
     holdToggle.textContent = `Sortante: ${holdLabel}`;
 
+    const recallsOn = settings.beatmatchRecalls !== false;
+    recallsToggle.hidden = !isBm;
+    recallsToggle.classList.toggle('active', recallsOn);
+    recallsToggle.setAttribute('aria-pressed', String(recallsOn));
+    recallsToggle.textContent = recallsOn ? 'Rappels: On' : 'Rappels: Off';
+
     skipNoBpmToggle.hidden = !isBm;
     skipNoBpmToggle.classList.toggle('active', skipOn);
     skipNoBpmToggle.setAttribute('aria-pressed', String(skipOn));
@@ -128,6 +140,7 @@ export async function render(page) {
       autoToggle,
       h('div.dj-chip-group', styleChips),
       dropModeToggle,
+      recallsToggle,
       altDecksToggle,
       holdToggle,
       skipNoBpmToggle,

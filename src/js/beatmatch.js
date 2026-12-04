@@ -31,10 +31,10 @@ export const GLIDE_PROFILES = Object.freeze({
 });
 
 export const OUT_HOLD_PROFILES = Object.freeze({
-  short: Object.freeze({ id: 'short', label: 'Short', outStart: 0.50, maxSeconds: 32, tailFrac: 0.42 }),
-  balanced: Object.freeze({ id: 'balanced', label: 'Balanced', outStart: 0.60, maxSeconds: 36, tailFrac: 0.48 }),
-  long: Object.freeze({ id: 'long', label: 'Long (default)', outStart: 0.70, maxSeconds: 44, tailFrac: 0.54 }),
-  extended: Object.freeze({ id: 'extended', label: 'Extended', outStart: 0.78, maxSeconds: 52, tailFrac: 0.60 })
+  short: Object.freeze({ id: 'short', label: 'Short', outStart: 0.58, maxSeconds: 32, tailFrac: 0.44 }),
+  balanced: Object.freeze({ id: 'balanced', label: 'Balanced', outStart: 0.68, maxSeconds: 38, tailFrac: 0.50 }),
+  long: Object.freeze({ id: 'long', label: 'Long (default)', outStart: 0.78, maxSeconds: 46, tailFrac: 0.56 }),
+  extended: Object.freeze({ id: 'extended', label: 'Extended', outStart: 0.85, maxSeconds: 56, tailFrac: 0.62 })
 });
 
 export const DROP_MODE_PROFILES = Object.freeze({
@@ -193,6 +193,56 @@ export function pickTargetDropOut(analysis, {
   }
 
   return null;
+}
+
+/**
+ * Plan rhythmic DJ bass recalls (call-and-response / bass teasing) locked to the bar grid of a blend:
+ *  - Pre-swap tease(s): brief 2-beat bass flicks where incoming B punches through on the tail of a phrase
+ *    (4 bars and/or 2 bars before the main swap), announcing the incoming groove before snapping back to A.
+ *  - Post-swap recall: 4 bars after the main swap (while outgoing A still rides in mids/highs), a short
+ *    2-beat musical recall lets A answer briefly before handing the low-end permanently to B.
+ *
+ * Returns an array of `{ start, end, target, edge, kind }` in normalized blend progress [0, 1],
+ * where `target` is B's bass share during the recall (0..1; near 1 = B tease, near 0.35 = A recall).
+ */
+export function planBassRecalls({ seconds, barSec, bassCenter = 0.5, outStart = 0.78, enabled = true } = {}) {
+  if (!enabled || !(seconds >= 12) || !(barSec > 0.4)) return [];
+  const beatFrac = (barSec / 4) / seconds;
+  const barFrac = barSec / seconds;
+  const edge = clamp(beatFrac * 0.18, 0.004, 0.025);
+  const recalls = [];
+
+  // Pre-swap tease windows (incoming B teases its kick/bass for 2 beats at phrase endings before the swap)
+  const barsBeforeSwap = (bassCenter * seconds) / barSec;
+  if (barsBeforeSwap >= 6) {
+    // 4 bars before swap: beats 3-4 of that bar
+    const s1 = bassCenter - 3.5 * barFrac;
+    const e1 = bassCenter - 3.0 * barFrac;
+    if (s1 > 0.08 && e1 < bassCenter - barFrac) {
+      recalls.push({ start: s1, end: e1, target: 0.82, edge, kind: 'tease' });
+    }
+  }
+  if (barsBeforeSwap >= 3.5) {
+    // 2 bars before swap: beats 3-4 right before the final build bar
+    const s2 = bassCenter - 1.5 * barFrac;
+    const e2 = bassCenter - 1.0 * barFrac;
+    if (s2 > 0.12 && e2 < bassCenter - 0.5 * barFrac) {
+      recalls.push({ start: s2, end: e2, target: 0.92, edge, kind: 'tease' });
+    }
+  }
+
+  // Post-swap recall (outgoing A briefly recalls on beats 3-4 of bar +4 while still at full volume)
+  const holdEnd = Math.max(bassCenter, Math.min(0.92, outStart ?? 0.78));
+  const barsAfterSwapHeld = ((holdEnd - bassCenter) * seconds) / barSec;
+  if (barsAfterSwapHeld >= 4.5) {
+    const s3 = bassCenter + 3.5 * barFrac;
+    const e3 = bassCenter + 4.0 * barFrac;
+    if (e3 < holdEnd - 0.25 * barFrac) {
+      recalls.push({ start: s3, end: e3, target: 0.35, edge, kind: 'recall' });
+    }
+  }
+
+  return recalls;
 }
 
 /** Normalize the user's max tempo-bridge setting: 'any' or a numeric stretch clamped to [0.08, 0.16] */
