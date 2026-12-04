@@ -151,6 +151,7 @@ const defaults = {
   beatmatchGlide: DEFAULT_GLIDE_PROFILE,     // Seamless DJ: tempo return speed (slow | balanced | brisk)
   beatmatchDualRamp: true,                   // Seamless DJ: dual-deck synchronized tempo ramp during blend
   djDockAuto: true,                          // Auto-open the live Serato-style DJ Deck during transitions
+  djWaveStyle: 'serato',                     // DJ Deck waveform style: serato | rekordbox | minimeters | overlay
   transitionTab: true,      // a small tab drops in during a transition and shows the fades (transition-tab.js)
   mixOrder: false,          // shuffle orders songs so each blends into the next (needs autoMix; mixorder.js)
   ...VISUALIZER_DEFAULTS
@@ -159,14 +160,20 @@ const defaults = {
 const savedSettings = safeParse(localStorage.getItem(SETTINGS_KEY));
 export const settings = Object.assign({}, defaults, savedSettings);
 
+const DJ_WAVE_STYLES = ['serato', 'rekordbox', 'minimeters', 'overlay'];
+const normalizeDjWaveStyle = v => (DJ_WAVE_STYLES.includes(v) ? v : 'serato');
+
 settings.eq = normalizeEqualizer(settings.eq);
 settings.transitionStyle = transitionStyles().includes(settings.transitionStyle) ? settings.transitionStyle : defaults.transitionStyle;
 settings.beatmatchMaxStretch = normalizeBridgeStretch(settings.beatmatchMaxStretch);
 settings.beatmatchGlide = normalizeGlideProfile(settings.beatmatchGlide);
 settings.beatmatchDualRamp = settings.beatmatchDualRamp !== false;
 settings.djDockAuto = settings.djDockAuto !== false;
+settings.djWaveStyle = normalizeDjWaveStyle(settings.djWaveStyle);
 // 1.2.2-dev.3 saved 'auto' as the default; smooth blend is the default now unless 'auto' was picked on purpose
 if (savedSettings?.transitionStyle === 'auto' && !savedSettings.transitionStyleChosen) settings.transitionStyle = 'blend';
+// Seamless DJ upgraded its default bridge cap from 0.14 to 'any' so no track is left un-beatmatched
+if (savedSettings?.beatmatchMaxStretch === 0.14 && !savedSettings.beatmatchMaxStretchChosen) settings.beatmatchMaxStretch = 'any';
 
 export function saveSettings(patch) {
   if ('transitionStyle' in patch && !transitionStyles().includes(patch.transitionStyle)) patch = { ...patch, transitionStyle: defaults.transitionStyle };
@@ -174,6 +181,7 @@ export function saveSettings(patch) {
   if ('beatmatchGlide' in patch) patch = { ...patch, beatmatchGlide: normalizeGlideProfile(patch.beatmatchGlide) };
   if ('beatmatchDualRamp' in patch) patch = { ...patch, beatmatchDualRamp: !!patch.beatmatchDualRamp };
   if ('djDockAuto' in patch) patch = { ...patch, djDockAuto: !!patch.djDockAuto };
+  if ('djWaveStyle' in patch) patch = { ...patch, djWaveStyle: normalizeDjWaveStyle(patch.djWaveStyle) };
   if (patch.eq) patch = { ...patch, eq: normalizeEqualizer(patch.eq) };
   Object.assign(settings, patch);
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));

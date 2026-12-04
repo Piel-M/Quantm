@@ -348,6 +348,53 @@ test('BeatLock audio-to-audio kick lock cancels a hidden 35 ms Chromium WSOLA de
   lock.stop();
 });
 
+test('BeatLock alpha-beta audio observer learns and cancels a 2.8% mis-estimated incoming BPM (124.5 vs true 128 BPM)', t => {
+  let now = 1000;
+  const timers = new Map();
+  let nextId = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', (fn, ms) => { timers.set(++nextId, { fn, ms }); return nextId; });
+  t.mock.method(globalThis, 'clearInterval', id => timers.delete(id));
+
+  const truePeriod = 60 / 128;
+  const gridOut = makeGrid(128);
+  // Mis-estimated incoming grid says 124.5 BPM while the real audio of Deck B is 128.0 BPM!
+  const wrongGridIn = makeGrid(124.5);
+  const match = { gridOut, gridIn: wrongGridIn, ratio: 128 / 124.5 };
+  const buffered = { length: 1, start: () => 0, end: () => 200 };
+  const outgoing = { currentTime: 60, playbackRate: 1, paused: false, ended: false, seeking: false, readyState: 4, duration: 200, buffered };
+  const incoming = { currentTime: 60, playbackRate: 1, paused: false, ended: false, seeking: false, readyState: 4, duration: 200, buffered };
+  const kickAt = sec => {
+    const ph = ((sec % truePeriod) + truePeriod) % truePeriod;
+    return Math.exp(-ph / 0.045);
+  };
+  const fakeNorm = {
+    beatEnergy(audio) {
+      return { low: kickAt(audio.currentTime), high: 0, full: 0.5 };
+    }
+  };
+
+  const lock = new BeatLock(outgoing, incoming, match, 1, true, { normalizer: fakeNorm });
+  const tickEntry = timers.get(lock.timer);
+  const audioEntry = timers.get(lock.audioTimer);
+
+  // Run 14 seconds of real mixing: observer detects that Deck B's kicks race ahead, learns the 2.8% BPM error,
+  // catches up the initial phase offset, and settles at true 1.000x (128 BPM) with kicks locked!
+  for (let step = 0; step < 1400; step++) {
+    now += 10;
+    outgoing.currentTime += 0.01 * outgoing.playbackRate;
+    incoming.currentTime += 0.01 * incoming.playbackRate;
+    audioEntry.fn();
+    if ((step + 1) % 3 === 0) tickEntry.fn();
+  }
+
+  assert.ok(Math.abs(incoming.playbackRate - 1) < 0.008,
+    `expected playbackRate converged near true 1.000x (128 BPM), got ${incoming.playbackRate.toFixed(4)}x (audioBiasRate=${lock.audioBiasRate.toFixed(4)})`);
+  const trueErrMs = Math.abs(phaseError(gridOut, outgoing.currentTime, gridOut, incoming.currentTime) * truePeriod * 1000);
+  assert.ok(trueErrMs < 10, `expected true kick alignment < 10 ms despite 3.5 BPM grid error, got ${trueErrMs.toFixed(2)} ms`);
+  lock.stop();
+});
+
 // ---- End-to-end Player + Settings + Transition Tab integration ------------------------------
 
 function playerFixture(t) {

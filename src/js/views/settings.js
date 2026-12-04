@@ -899,7 +899,7 @@ async function autoMixTab(cleanups) {
     chipRow('Max tempo bridge', 'Never skips songs. Any always beatmatches (using half/double-time when closer) then glides back to the original BPM; tighter limits fall back to a plain fade on larger gaps.',
       BRIDGE_CHOICES.map(c => ({ id: String(c.id), label: c.label })),
       String(normalizeBridgeStretch(settings.beatmatchMaxStretch)),
-      v => saveSettings({ beatmatchMaxStretch: v === 'any' ? 'any' : Number(v) })),
+      v => saveSettings({ beatmatchMaxStretch: v === 'any' ? 'any' : Number(v), beatmatchMaxStretchChosen: true })),
     chipRow('Tempo return', 'How gently the incoming song glides back to its original tempo after the blend.',
       Object.values(GLIDE_PROFILES).map(p => ({ id: p.id, label: p.label })),
       normalizeGlideProfile(settings.beatmatchGlide),

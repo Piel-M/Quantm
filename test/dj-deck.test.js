@@ -11,7 +11,9 @@ const {
   pitchHandlePos,
   formatBpm,
   phaseOffsetFrac,
-  knobArcPath
+  knobArcPath,
+  drawDualWaveforms,
+  WAVE_STYLES
 } = await import('../src/js/dj-deck.js');
 const { player } = await import('../src/js/player.js');
 const { settings, saveSettings } = await import('../src/js/store.js');
@@ -304,4 +306,48 @@ test('DJ Booth Up next crate displays live and pre-analyzed BPMs and refreshes w
   snapState = makeSnap('standby', 124.2, 133.8);
   player.emit('automix');
   assert.deepEqual(bpmCells(), ['124 BPM', '134 BPM'], 'refreshes Up next row with Deck B pre-analyzed BPM');
+});
+
+test('djWaveStyle persists valid styles and drawDualWaveforms renders all 4 styles with past + future kicks', () => {
+  for (const st of WAVE_STYLES) {
+    saveSettings({ djWaveStyle: st.id });
+    assert.equal(settings.djWaveStyle, st.id);
+  }
+  saveSettings({ djWaveStyle: 'invalid-style' });
+  assert.equal(settings.djWaveStyle, 'serato');
+
+  let draws = 0;
+  const fakeCtx = {
+    save() {}, restore() {}, scale() {}, fillRect() { draws++; },
+    beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+    stroke() { draws++; }, fill() { draws++; }, arc() {}, fillText() {},
+    createLinearGradient() { return { addColorStop() {} }; }
+  };
+  const canvas = {
+    width: 0, height: 0,
+    getBoundingClientRect: () => ({ width: 640, height: 120 }),
+    getContext: () => fakeCtx
+  };
+  const snap = {
+    state: 'mixing', progress: 0.3, seconds: 24, bassSwapCenter: 0.5, audioPhaseBiasSec: -0.02,
+    kickTrace: Array.from({ length: 120 }, (_, i) => ({ dt: -3 + i * 0.025, a: (i % 20 === 0) ? 0.9 : 0.05, b: (i % 20 === 0) ? 0.85 : 0.05 })),
+    deckA: {
+      track: { id: 1 }, time: 80, duration: 200, rate: 1,
+      grid: { bpm: 128, period: 60 / 128, offset: 0, downbeat: 0, phrase: true },
+      waveform: Array.from({ length: 400 }, () => 0.7),
+      telemetry: { fade: 1, bass: 0, mid: 0, high: 0, vu: 0.6 }
+    },
+    deckB: {
+      track: { id: 2 }, time: 2, duration: 190, rate: 1,
+      grid: { bpm: 128, period: 60 / 128, offset: 0, downbeat: 0, phrase: true },
+      waveform: Array.from({ length: 400 }, () => 0.65),
+      kickSamples: Array.from({ length: 160 }, (_, i) => ({ t: i * 0.05, v: (i % 10 === 0) ? 0.9 : 0.04 })),
+      telemetry: { fade: 0.5, bass: -26, mid: -4, high: 0, vu: 0.5 }
+    }
+  };
+  for (const st of WAVE_STYLES) {
+    const before = draws;
+    drawDualWaveforms(canvas, snap, st.id);
+    assert.ok(draws > before + 20, `${st.id} rendered waveform and kicks (${draws - before} draw calls)`);
+  }
 });

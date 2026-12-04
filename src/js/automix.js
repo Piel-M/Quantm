@@ -26,7 +26,7 @@ const GLIDE_MS = 40;              // 25 Hz post-mix tempo glide tick
 const CATCH_UP_SECONDS = 2;       // the first seconds of a mix may correct harder (incoming is still quiet)
 const DEAD_ZONE = 0.002;          // soft dead-zone (2 ms): continuous at boundary so proportional term never limit-cycles
 const INTEGRAL_GAIN = 0.65;       // PI integral gain: cancels steady-state BPM estimation mismatch cleanly
-const INTEGRAL_LIMIT = 0.015;     // anti-windup cap (+/-1.5% residual tempo drift)
+const INTEGRAL_LIMIT = 0.025;     // anti-windup cap (+/-2.5% residual tempo drift)
 const RATE_EPS = 0.0004;          // minimum playbackRate delta before writing to the audio element
 const RELEASE_SECONDS = 8;        // fallback release length if adaptive duration is unavailable
 const PRELOCK_TOLERANCE = 0.012;  // 12 ms: kicks must sit within this window before opening the incoming fader
@@ -486,7 +486,9 @@ export class BeatLock {
     this.onPrelockReady = typeof opts.onPrelockReady === 'function' ? opts.onPrelockReady : null;
     this.normalizer = typeof opts.normalizer?.beatEnergy === 'function' ? opts.normalizer : null;
     this.audioSamples = [];
+    this.audioBiasHistory = []; // { t, bias } in open-loop unwrapped seconds for linear regression of WSOLA offset + BPM drift
     this.audioPhaseBias = 0;
+    this.audioBiasRate = 0;
     this.audioCalibrated = false;
     this.audioResnapped = false;
     this.audioLeadMs = null;
@@ -510,7 +512,7 @@ export class BeatLock {
 
   /** Sample both decks' pre-fader < 180 Hz kick energy on the same real clock (cancels WSOLA & currentTime lag). */
   sampleAudio() {
-    const { outgoing, incoming, normalizer } = this;
+    const { outgoing, incoming, normalizer, match } = this;
     if (!normalizer || incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking || outgoing.seeking) return;
     const eA = normalizer.beatEnergy(outgoing);
     const eB = normalizer.beatEnergy(incoming);
@@ -518,7 +520,10 @@ export class BeatLock {
     const t = performance.now() / 1000;
     const list = this.audioSamples;
     if (list.length && t <= list.at(-1).t) return;
-    list.push({ t, a: eA.low, b: eB.low });
+    const ahead = beats.phaseError(match.gridOut, outgoing.currentTime, match.gridIn, incoming.currentTime);
+    const outRate = outgoing.playbackRate || 1;
+    const gridRaw = Number.isFinite(ahead) ? ahead * match.gridOut.period / outRate : 0;
+    list.push({ t, a: eA.low, b: eB.low, gridRaw });
     const cutoff = t - AUDIO_RING_SEC;
     if (list[0].t < cutoff - 0.5) {
       const keep = list.findIndex(s => s.t >= cutoff);
@@ -558,6 +563,7 @@ export class BeatLock {
     if (!ok) return false;
     incoming.currentTime = target;
     this.audioSamples.length = 0;
+    this.audioBiasHistory.length = 0;
     this.error = 0;
     this.integral = 0;
     this.prelockTicks = 0;
@@ -627,40 +633,71 @@ export class BeatLock {
     const gridRaw = ahead * beatSec;
     const maxBias = Math.min(0.18, beatSec * 0.44);
 
-    // Real-time audio-to-audio kick cross-correlation: measures the TRUE acoustic lag between
-    // outgoing and incoming < 180 Hz kicks (cancelling Chromium WSOLA delay & grid offset drift).
+    // Propagate open-loop grid-vs-audio tempo drift estimate so raw tracks true acoustic phase between checks
+    if (this.audioCalibrated && this.audioBiasRate) {
+      this.audioPhaseBias = wrapSigned(this.audioPhaseBias + this.audioBiasRate * dt, beatSec);
+    }
+    let raw = wrapSigned(gridRaw + this.audioPhaseBias, beatSec);
+
+    // Open-loop audio-to-audio kick observer:
+    // trueAudioLead(t_mid) - gridRaw(t_mid) = WSOLA_offset + gridDriftRate * t_mid (independent of PLL control!).
+    // Fitting this line cancels BOTH constant WSOLA/decoder latency AND any mis-estimated incoming BPM unconditionally!
     if (this.normalizer && this.audioSamples.length >= 40) {
       const span = this.audioSamples.at(-1).t - this.audioSamples[0].t;
       const inPrelock = this.prelock && !this.prelockDone;
-      const minSpan = inPrelock ? AUDIO_PRELOCK_MIN_SEC : 1.8;
+      const minSpan = inPrelock ? AUDIO_PRELOCK_MIN_SEC : 1.6;
       const interval = inPrelock ? 220 : AUDIO_CHECK_MS;
       if (span >= minSpan && now - this.lastAudioCheckAt >= interval) {
         this.lastAudioCheckAt = now;
-        const winStart = this.audioSamples.at(-1).t - 3.5;
+        const winSec = inPrelock ? 2.0 : 2.2;
+        const winStart = this.audioSamples.at(-1).t - winSec;
         const slice = this.audioSamples[0].t >= winStart ? this.audioSamples : this.audioSamples.filter(s => s.t >= winStart);
         const res = beats.measureKickLead(slice, beatSec);
         if (res && res.confidence >= 0.22) {
           this.audioLeadMs = res.leadSec * 1000;
-          const measuredBias = Math.max(-maxBias, Math.min(maxBias, wrapSigned(res.leadSec - gridRaw, beatSec)));
-          if (inPrelock && !this.audioCalibrated) {
-            this.audioPhaseBias = measuredBias;
+          const midSample = slice[Math.floor(slice.length / 2)];
+          const tMid = midSample.t;
+          const rawBias = wrapSigned(res.leadSec - midSample.gridRaw, beatSec);
+          const hist = this.audioBiasHistory;
+          // Unwrap consecutive bias readings so a grid BPM drift crossing +/- half-beat stays continuous
+          const unwrapped = hist.length ? hist.at(-1).bias + wrapSigned(rawBias - hist.at(-1).bias, beatSec) : rawBias;
+          hist.push({ t: tMid, bias: unwrapped });
+          if (hist.length > 16) hist.shift();
+
+          if (!this.audioCalibrated) {
+            this.audioPhaseBias = Math.max(-maxBias, Math.min(maxBias, rawBias));
             this.audioCalibrated = true;
             // While incoming gain is still 0, snap out any acoustic lag > 12 ms directly before opening the fader
-            if (Math.abs(res.leadSec) > PRELOCK_TOLERANCE && this.resnapAudioSilent(res.leadSec)) {
+            if (inPrelock && Math.abs(res.leadSec) > PRELOCK_TOLERANCE && this.resnapAudioSilent(res.leadSec)) {
               return;
             }
-          } else if (!this.audioCalibrated) {
-            this.audioPhaseBias = measuredBias;
-            this.audioCalibrated = true;
+          } else if (hist.length >= 3 && hist.at(-1).t - hist[0].t >= 1.2) {
+            // Ordinary least-squares fit on (t, unwrappedBias) -> exact offset + grid BPM drift rate!
+            let meanT = 0, meanB = 0;
+            for (const p of hist) { meanT += p.t; meanB += p.bias; }
+            meanT /= hist.length; meanB /= hist.length;
+            let num = 0, den = 0;
+            for (const p of hist) { const d = p.t - meanT; num += d * (p.bias - meanB); den += d * d; }
+            const slope = den > 1e-6 ? Math.max(-0.05, Math.min(0.05, num / den)) : 0;
+            // Only adopt slope when it clearly exceeds noise floor (> 0.35% BPM mismatch)
+            const targetRate = Math.abs(slope) > 0.0035 ? slope : 0;
+            const prevRate = this.audioBiasRate;
+            this.audioBiasRate += (targetRate - this.audioBiasRate) * 0.45;
+            // Hand off learned tempo drift cleanly from the PLL integrator to audioBiasRate so they never double-count
+            const dRate = this.audioBiasRate - prevRate;
+            this.integral = Math.max(-INTEGRAL_LIMIT, Math.min(INTEGRAL_LIMIT, this.integral - dRate));
+            const nowSec = now / 1000;
+            const predictedNow = meanB + this.audioBiasRate * (nowSec - meanT);
+            const step = wrapSigned(predictedNow - this.audioPhaseBias, beatSec) * 0.45;
+            this.audioPhaseBias = wrapSigned(this.audioPhaseBias + step, beatSec);
           } else {
-            const step = wrapSigned(measuredBias - this.audioPhaseBias, beatSec) * 0.35;
-            this.audioPhaseBias = Math.max(-maxBias, Math.min(maxBias, this.audioPhaseBias + step));
+            const step = wrapSigned(rawBias - this.audioPhaseBias, beatSec) * 0.35;
+            this.audioPhaseBias = wrapSigned(this.audioPhaseBias + step, beatSec);
           }
+          raw = wrapSigned(gridRaw + this.audioPhaseBias, beatSec);
         }
       }
     }
-
-    const raw = wrapSigned(gridRaw + this.audioPhaseBias, beatSec);
 
     // Silent pre-lock phase: verify kicks are locked within 12 ms before the incoming fader ever opens
     if (this.prelock && !this.prelockDone) {
@@ -701,7 +738,8 @@ export class BeatLock {
     }
 
     const nudge = Math.max(-limit, Math.min(limit, -kp * seconds - this.integral));
-    const rate = this.target * (1 + nudge);
+    const effectiveTarget = this.target * (1 - this.audioBiasRate);
+    const rate = effectiveTarget * (1 + nudge);
     if (Math.abs(rate - incoming.playbackRate) > RATE_EPS) incoming.playbackRate = rate;
   }
 

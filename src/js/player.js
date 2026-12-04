@@ -806,6 +806,7 @@ class Player extends Emitter {
       bassSwapped: !!(f?.bass && progress >= swapCenter),
       phaseMs,
       audioPhaseMs,
+      audioPhaseBiasSec: activeLock ? (L.audioPhaseBias || 0) : 0,
       audioLocked: !!(activeLock && L.audioCalibrated),
       kickTrace,
       prelocking: !!(f && activeLock && !L.isPrelocked()),
@@ -843,6 +844,7 @@ class Player extends Emitter {
         key: keyB ? { camelot: camelot(keyB), name: keyName(keyB) } : null,
         telemetry: telB,
         waveform: waveOf(trackB),
+        kickSamples: (f ? f.inKickSamples : pre?.kickSamples) || null,
         playing: !!audioB && !audioB.paused,
         role: f ? 'incoming' : pre && !pre.done ? 'preroll' : trackB ? 'queued' : 'empty'
       }
@@ -2139,7 +2141,9 @@ class Player extends Emitter {
     const blendStart = this.autoStartAt(prep.track, transition.in || 0);
     const startAt = candidate ? Math.max(0, candidate.time - 12) : blendStart;
     const opts = tempoOptions(prep.track, remembered?.bpm);
-    const knownBpm = opts.bpm || null;
+    // Only trust a previously audio-measured BPM as a phase-only lock; NEVER let SoundCloud's track.bpm metadata
+    // overwrite the real measured audio tempo (opts is still passed to orientGrid below for octave selection).
+    const knownBpm = remembered?.confidence >= 0.45 && remembered?.bpm > 0 ? remembered.bpm : null;
     let lastProgress = Date.now(), lastPosition = startAt;
     this.releaseDeck(deck);
     norm.setFade(deck.audio, 0);
@@ -2195,12 +2199,15 @@ class Player extends Emitter {
       }
       if (heard < ANALYZE_SECONDS) return;
       pre.grid = orientGrid(this.beats.grid(deck.audio, 20, knownBpm), opts);
-      // Seamless DJ: if a first-play intro has no clear kick yet, probe forward to the energetic part
-      // of the track (from waveform drumsIn or ~22% in) to capture a rock-solid BPM before rewinding.
-      if (this.beatmatchActive() && (!pre.grid || pre.grid.confidence < 0.35) && !pre.probed) {
+      const bmActive = this.beatmatchActive();
+      const urgent = this.mixNowPending === this.loadId ||
+        (this.mixAt?.loadId === this.loadId && this.mixAt.at - this.audio.currentTime <= 14 * (this.audio.playbackRate || 1));
+      // Seamless DJ: if a first-play intro has no strong kick yet (< 0.55 confidence), probe forward to the energetic
+      // part of the track (from waveform drumsIn or ~24% in) to capture a rock-solid BPM before rewinding.
+      if (bmActive && !urgent && (!pre.grid || pre.grid.confidence < 0.55) && !pre.probed) {
         const trackDur = isFinite(deck.audio.duration) && deck.audio.duration > 0 ? deck.audio.duration : (prep.track.duration || 0) / 1000;
         const waveDrums = this.waves.get(prep.track.id)?.drumsIn || 0;
-        const probeAt = Math.min(Math.max(0, trackDur - 15), Math.max(waveDrums, Math.min(28, trackDur * 0.22)));
+        const probeAt = Math.min(Math.max(0, trackDur - 18), Math.max(waveDrums, Math.min(32, trackDur * 0.24)));
         if (probeAt > deck.audio.currentTime + 3) {
           pre.probed = true;
           this.beats.unwatch(deck.audio);
@@ -2210,10 +2217,11 @@ class Player extends Emitter {
           return;
         }
       }
-      // Seamless DJ listens up to ANALYZE_MAX_SECONDS when confidence is still moderate (< 0.55) for tighter BPM & phase lock
-      const bmNeedMore = this.beatmatchActive() && pre.grid && pre.grid.confidence < 0.55 && heard < ANALYZE_MAX_SECONDS;
+      // Seamless DJ listens up to 14 s when not urgent so autocorrelation refines BPM to < 0.1 BPM accuracy
+      const targetSec = bmActive && !urgent && !knownBpm ? 14 : ANALYZE_MAX_SECONDS;
+      const bmNeedMore = bmActive && !urgent && pre.grid && (heard < targetSec && (pre.grid.confidence < 0.72 || heard < 11));
       // a drumless intro: keep listening a little longer for the beat to come in
-      if ((pre.grid && !bmNeedMore) || heard >= ANALYZE_MAX_SECONDS) this.endPreroll(pre);
+      if ((pre.grid && !bmNeedMore) || heard >= targetSec) this.endPreroll(pre);
     }, 250);
   }
 
@@ -2223,6 +2231,10 @@ class Player extends Emitter {
     pre.done = true;
     clearInterval(pre.timer);
     pre.loudness = this.beats.loudness(pre.deck.audio);
+    // Keep the pre-analyzed real < 180 Hz kick envelope when it covers the blend start, so the DJ waveform previews incoming kicks!
+    const rawPreKicks = this.beats.since(pre.deck.audio, -Infinity);
+    pre.kickSamples = rawPreKicks.length >= 2 && rawPreKicks[0].t <= pre.startAt + 3
+      ? rawPreKicks.map(s => ({ t: s.t, v: s.v })) : null;
     this.beats.unwatch(pre.deck.audio);
     if (pre.deck.track !== pre.track) return;
     this.logMix('listen', `Listened silently to the start of ${quote(pre.track)}: ${pre.grid ? pre.grid.bpm.toFixed(1) + ' BPM' : 'no beat yet'}${pre.startAt > 0 ? ', will start it at ' + mmss(pre.startAt) : ''}`);
@@ -2443,6 +2455,7 @@ class Player extends Emitter {
     const beatSwap = bass && !labBlend && !ddBlend && !!bar;
     if (beatSwap) bassWidth = Math.min(bassWidth, bar / 4 / seconds * (clashing ? 0.6 : 1));
     const fading = this.fading = { from, to: track, outgoing, incoming, seconds, bass, bassWidth, shapeIn: null, shapeOut: null,
+      inKickSamples: pre?.kickSamples || null,
       bassOpts: labBlend ? { center: labBlend.center, corner: labBlend.corner, keepBoth: true } : ddBlend && { center: ddBlend.center, corner: 90, keepBoth: true },
       swapGrid: beatSwap && ending?.kind !== 'loop' ? grid : null, swapRate: rate,
       genre: selected.genre || null, filter: !!selected.filter, bridge: selected.beatmatch ? match : null,
