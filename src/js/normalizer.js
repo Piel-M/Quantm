@@ -210,6 +210,8 @@ export class Normalizer {
       const tap = ctx.createGain(); // meter listens to the active deck only
       tap.gain.value = audio === this.audio ? 1 : 0;
       const fade = ctx.createGain();
+      const snap = ctx.createGain(); // dedicated zero-click micro-duck gate for instant kick-snap seeks
+      snap.gain.value = 1;
       const bass = ctx.createBiquadFilter();
       bass.type = 'lowshelf';
       bass.frequency.value = BASS_CORNER;
@@ -250,11 +252,11 @@ export class Normalizer {
       lowpass.type = 'lowpass';
       lowpass.frequency.value = Math.min(FILTER_OPEN, ctx.sampleRate / 2);
       lowpass.Q.value = 0.7;
-      source.connect(fade).connect(bass).connect(mid).connect(high).connect(level).connect(lowpass).connect(this.gain);
+      source.connect(snap).connect(fade).connect(bass).connect(mid).connect(high).connect(level).connect(lowpass).connect(this.gain);
       source.connect(kick).connect(beats).connect(silent).connect(ctx.destination);
       source.connect(snare).connect(hats).connect(silent);
       source.connect(full).connect(silent);
-      this.decks.set(audio, { source, tap, fade, bass, mid, high, level, lowpass, beats, hats, full, beatBuffer: new Float32Array(beats.fftSize),
+      this.decks.set(audio, { source, tap, fade, snap, bass, mid, high, level, lowpass, beats, hats, full, beatBuffer: new Float32Array(beats.fftSize),
         fullBuffer: new Float32Array(FULL_FFT), spectrumDb: null });
       return true;
     } catch (error) {
@@ -292,6 +294,26 @@ export class Normalizer {
     if (!deck) return;
     deck.fade.gain.cancelScheduledValues(this.ctx.currentTime);
     deck.fade.gain.setValueAtTime(level, this.ctx.currentTime);
+  }
+
+  /**
+   * Click-free ultra-short gain duck (~65 ms total) on a dedicated GainNode in series with `fade`,
+   * so an instantaneous kick-alignment seek happens at silence without disturbing crossfade automation.
+   */
+  microDuck(audio, { downMs = 14, holdMs = 30, upMs = 24 } = {}) {
+    const deck = this.decks.get(audio);
+    if (!deck?.snap || !this.ctx) return false;
+    const now = this.ctx.currentTime;
+    const g = deck.snap.gain;
+    const down = Math.max(0.004, downMs / 1000);
+    const hold = Math.max(0.008, holdMs / 1000);
+    const up = Math.max(0.008, upMs / 1000);
+    g.cancelScheduledValues(now);
+    g.setValueAtTime(Math.max(0.0001, g.value), now);
+    g.linearRampToValueAtTime(0.0001, now + down);
+    g.setValueAtTime(0.0001, now + down + hold);
+    g.linearRampToValueAtTime(1, now + down + hold + up);
+    return true;
   }
 
   /** Fade from `from` (0..1 of the whole fade) to the end over `seconds`; equal-power unless shape.dj (see fadeLevel) */

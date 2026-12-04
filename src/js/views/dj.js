@@ -29,9 +29,12 @@ export async function render(page) {
   // Live Crate (embedded beside the mixer so the full DJ Booth fits cleanly with zero page scroll)
   const crateList = h('div.dj-crate-list', { role: 'list' });
   const crateCount = h('span.muted.small');
+  const crateHint = h('div.dj-crate-hint', {
+    title: 'Smart Match et Organiser ne réordonnent que la file d’attente locale en cours, jamais tes playlists SoundCloud.'
+  });
   const organizeBtn = h('button.dj-organize-btn', {
     type: 'button',
-    title: 'Analyser la file (Essentia WASM) et organiser la playlist pour les meilleures transitions (Shuffle ON = ordre libre, Shuffle OFF = ordre souple)',
+    title: 'Scanne jusqu’à 60 pistes suivantes (Essentia WASM) et trie toute la file locale en un set continu (Shuffle ON = ordre libre, Shuffle OFF = ordre souple). Ne touche pas à ta playlist SoundCloud.',
     onclick: () => {
       if (player.smartOrganize?.active) {
         player.cancelSmartOrganize?.();
@@ -47,6 +50,7 @@ export async function render(page) {
     h('header.dj-crate-head',
       h('div.dj-crate-head-l', h('h2', 'Up next'), crateCount),
       organizeBtn),
+    crateHint,
     crateList);
 
   const consoleView = createDjConsole(player, { mode: 'booth', sidePanel: crateSection });
@@ -246,9 +250,18 @@ export async function render(page) {
     if (org?.active) {
       organizeBtn.classList.add('running');
       organizeBtn.textContent = `Stop (${org.done}/${org.total})`;
+      crateHint.textContent = `Scan Essentia (${org.done}/${org.total}) · tri de la file locale…`;
     } else {
       organizeBtn.classList.remove('running');
       organizeBtn.textContent = 'Organiser';
+      if (org?.organizedMode) {
+        const modeTxt = org.organizedMode === 'free' ? 'ordre libre' : 'ordre souple';
+        crateHint.textContent = `File locale triée (${modeTxt}) · % = transition chaînée`;
+      } else if (smartOn && isBm) {
+        crateHint.textContent = 'Smart Match : choisit auto le meilleur suivant (file locale)';
+      } else {
+        crateHint.textContent = 'File locale dans l’ordre · clique Organiser pour trier';
+      }
     }
 
     dropModeBtn.textContent = dropModeLabel;
@@ -303,6 +316,8 @@ export async function render(page) {
     const outDeckSnap = activeSide === 'B' ? snap?.deckB : snap?.deckA;
     const inDeckSnap = activeSide === 'B' ? snap?.deckA : snap?.deckB;
     const smartAnchor = f ? f.to : player.current;
+    const isOrganized = !!player.smartOrganize?.organizedMode;
+    const promotedId = player.smartPromotedId ?? null;
 
     const rows = slice.map(({ track, idx }, offset) => {
       const current = offset === 0;
@@ -316,13 +331,16 @@ export async function render(page) {
       const scanning = !bpm && (!!player.analysisJobs?.has?.(track.id) || (next && snap?.state === 'preroll'));
       const note = offset > 0 && idx > 0 ? player.blendNote?.(idx - 1) : null;
       const compareRow = f ? offset > 1 : offset > 0;
-      const smart = compareRow ? player.smartMatchScore?.(track, smartAnchor) : null;
+      // When organized via Organiser, show chained transition compatibility (prev track -> this track)
+      const prevTrack = isOrganized && offset > 0 ? slice[offset - 1]?.track : smartAnchor;
+      const smart = compareRow ? player.smartMatchScore?.(track, prevTrack) : null;
+      const smartPicked = !!(next && promotedId != null && track.id === promotedId && settings.djSmartMatch);
       const c = cues.getCues(track.id);
       const hasDrop = c.dropIn != null || c.dropOut != null;
       const side = current ? activeSide : next ? nextSide : null;
-      return { track, idx, offset, current, next, side, bpm, keyCode, scanning, note, smart, hasDrop };
+      return { track, idx, offset, current, next, side, bpm, keyCode, scanning, note, smart, smartPicked, hasDrop };
     });
-    const sig = `${player.index}|${f ? 1 : 0}|${activeSide}|${player.shuffleMode}|${settings.djSmartMatch ? 1 : 0}|${player.repeat}|${rows.map(r => `${r.track.id}:${r.bpm ? Math.round(r.bpm * 10) : r.scanning ? 's' : ''}:${r.keyCode || ''}:${r.hasDrop ? 'd' : ''}:${r.smart?.score ?? ''}:${r.note?.text || ''}`).join(',')}`;
+    const sig = `${player.index}|${f ? 1 : 0}|${activeSide}|${player.shuffleMode}|${settings.djSmartMatch ? 1 : 0}|${isOrganized ? 1 : 0}|${promotedId ?? ''}|${player.repeat}|${rows.map(r => `${r.track.id}:${r.bpm ? Math.round(r.bpm * 10) : r.scanning ? 's' : ''}:${r.keyCode || ''}:${r.hasDrop ? 'd' : ''}:${r.smart?.score ?? ''}:${r.note?.text || ''}`).join(',')}`;
     if (sig === crateSig) return;
     crateSig = sig;
     clear(crateList);
@@ -331,16 +349,18 @@ export async function render(page) {
       crateList.append(h('p.muted.small.dj-crate-empty', 'Queue is empty. Play a playlist or track to load the decks.'));
       return;
     }
-    rows.forEach(({ track, idx, offset, current, next, side, bpm, keyCode, scanning, note, smart, hasDrop }) => {
+    rows.forEach(({ track, idx, offset, current, next, side, bpm, keyCode, scanning, note, smart, smartPicked, hasDrop }) => {
       const locked = isLocked(track);
       const art = h('span.dj-crate-art');
       const src = artwork(track.artwork_url || track.user?.avatar_url, 't120x120');
       if (src) art.append(h('img', { src, alt: '', loading: 'lazy' }));
       const sideCls = side === 'A' ? '.side-a' : side === 'B' ? '.side-b' : '';
       const badges = [];
-      if (smart && (settings.djSmartMatch || next)) {
+      if (smartPicked) badges.push(h('span.dj-crate-smart', { title: 'Choisi automatiquement par Smart Match dans la file locale' }, '★ Smart'));
+      if (smart && (settings.djSmartMatch || isOrganized || next)) {
         const tier = smart.score >= 85 ? '.high' : smart.score >= 65 ? '.mid' : '.low';
-        const tip = `Compatibilité DJ : ${smart.score}%${smart.stretchPct != null ? ` (tempo ±${smart.stretchPct}%)` : ''}${smart.keyRel?.to ? ` · ${smart.keyRel.to}` : ''}`;
+        const refLabel = isOrganized ? 'Transition avec la piste précédente' : 'Compatibilité avec la piste en cours';
+        const tip = `${refLabel} : ${smart.score}%${smart.stretchPct != null ? ` (tempo ±${smart.stretchPct}%)` : ''}${smart.keyRel?.to ? ` · ${smart.keyRel.to}` : ''}`;
         badges.push(h(`span.dj-crate-match${tier}`, { title: tip }, smart.label));
       }
       if (keyCode) badges.push(h('span.dj-crate-key', keyCode));

@@ -571,10 +571,11 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
       const endMedia = nowTime + (halfWin + shift) * rate;
 
       const bandsDur = bands?.low?.length && bands.rate > 0 ? (bands.duration || bands.low.length / bands.rate) : 0;
-      const bandsCover = bandsDur > 0 && (endMedia <= bandsDur + 0.5 || bandsDur >= (deck.duration || 0) - 2 || !deck.waveform?.length);
-      if (bandsCover) {
+      const hasBandsInWin = bandsDur > 0 && startMedia < bandsDur;
+      const fullBandsCover = hasBandsInWin && (endMedia <= bandsDur + 0.5 || bandsDur >= (deck.duration || 0) - 2 || !deck.waveform?.length);
+      if (hasBandsInWin) {
         const i0 = Math.max(0, Math.floor(startMedia * bands.rate) - 2);
-        const i1 = Math.min(bands.low.length - 1, Math.ceil(endMedia * bands.rate) + 2);
+        const i1 = Math.min(bands.low.length - 1, Math.ceil(Math.min(endMedia, bandsDur) * bands.rate) + 2);
         const binPx = pxPerSec / (bands.rate * rate);
         const stride = binPx < 1.3 ? Math.max(1, Math.round(1.6 / binPx)) : 1;
         const firstIdx = Math.max(0, i0 - (i0 % stride));
@@ -623,66 +624,65 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
             );
           }
         }
-      } else if (Array.isArray(deck.waveform) && deck.waveform.length > 1 && deck.duration > 0) {
-        // SoundCloud waveform fallback: in Smooth mode renders organic curves instead of wide 26px blocks!
+      }
+      if (!fullBandsCover && Array.isArray(deck.waveform) && deck.waveform.length > 1 && deck.duration > 0) {
+        // SoundCloud waveform fallback (DRM tracks, initial 1 s load, or beyond a partial quick-scan):
+        // Sub-sample linearly at crisp <= 32 ms steps (~3 px bars) so giant 25 px blocky squares NEVER appear!
         const wave = deck.waveform;
         const dur = deck.duration;
         const preInfo = isDeckB ? preB : preA;
         const secPerIdx = dur / (wave.length - 1);
-        const i0 = Math.max(0, Math.floor(startMedia / secPerIdx) - 2);
-        const i1 = Math.min(wave.length - 1, Math.ceil(endMedia / secPerIdx) + 2);
+        const stepSec = Math.max(0.018, Math.min(secPerIdx, 0.032 * rate));
+        const regionStart = hasBandsInWin ? Math.max(startMedia, bandsDur) : Math.max(0, startMedia);
+        const regionEnd = Math.min(dur, endMedia);
+        const k0 = Math.max(0, Math.floor(regionStart / stepSec) - 1);
+        const k1 = Math.ceil(regionEnd / stepSec) + 1;
         const period = deck.grid?.period || 0;
         const origin = finite(deck.grid?.downbeat) ? deck.grid.downbeat : (deck.grid?.offset || 0);
+        const sampleFallback = (mediaT) => {
+          const base = sampleWaveAt(wave, dur, mediaT) ?? 0;
+          let kickBoost = 0.45;
+          let pulse = 1;
+          if (preInfo.max > 1e-7) {
+            const pk = sampleKickEnv(preInfo.samples, mediaT, preInfo.max);
+            if (pk != null) { kickBoost = 0.14 + pk * 0.86; pulse = 0.72 + pk * 0.32; }
+          } else if (period > 0) {
+            const ph = (((mediaT - origin) / period) % 1 + 1) % 1;
+            const env = Math.exp(-ph * 8.5);
+            kickBoost = 0.22 + env * 0.74;
+            pulse = 0.76 + env * 0.28;
+          }
+          const shaped = clamp(base * pulse, 0, 1);
+          return {
+            low: clamp(shaped * kickBoost, 0, 1),
+            mid: clamp(shaped * 0.70, 0, 1),
+            high: clamp(shaped * (0.32 + (1 - kickBoost) * 0.48), 0, 1),
+            peak: shaped,
+            rms: shaped * 0.62
+          };
+        };
         if (waveSmooth) {
           const pts = [];
-          for (let i = i0; i <= i1; i++) {
-            const mediaT = i * secPerIdx;
+          for (let k = k0; k <= k1; k++) {
+            const mediaT = k * stepSec;
+            if (mediaT < regionStart - stepSec || mediaT > dur) continue;
             const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
-            const raw = clamp(wave[i] ?? 0, 0, 1);
-            let kickBoost = 0.48;
-            if (preInfo.max > 1e-7) {
-              const pk = sampleKickEnv(preInfo.samples, mediaT, preInfo.max);
-              if (pk != null) kickBoost = 0.15 + pk * 0.85;
-            } else if (period > 0) {
-              const ph = (((mediaT - origin) / period) % 1 + 1) % 1;
-              kickBoost = 0.25 + Math.exp(-ph * 8) * 0.72;
-            }
-            pts.push({
-              x,
-              bin: i,
-              low: clamp(raw * kickBoost, 0, 1),
-              mid: clamp(raw * 0.72, 0, 1),
-              high: clamp(raw * (0.35 + (1 - kickBoost) * 0.45), 0, 1),
-              peak: raw,
-              rms: raw * 0.62
-            });
+            pts.push({ x, bin: k, ...sampleFallback(mediaT) });
           }
-          drawSmoothLane(pts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain, 1);
+          drawSmoothLane(pts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain, 3);
         } else {
-          const barW = Math.max(1.6, (secPerIdx / rate) * pxPerSec + 0.35);
-          for (let i = i0; i <= i1; i++) {
-            const mediaT = i * secPerIdx;
+          const barW = Math.max(1.6, (stepSec / rate) * pxPerSec + 0.3);
+          for (let k = k0; k <= k1; k++) {
+            const mediaT = k * stepSec;
+            if (mediaT < regionStart - stepSec * 0.5 || mediaT > dur) continue;
             const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
             if (x + barW < 0 || x > cssW) continue;
-            const raw = clamp(wave[i] ?? 0, 0, 1);
-            let kickBoost = 0.48;
-            if (preInfo.max > 1e-7) {
-              const pk = sampleKickEnv(preInfo.samples, mediaT, preInfo.max);
-              if (pk != null) kickBoost = 0.15 + pk * 0.85;
-            } else if (period > 0) {
-              const ph = (((mediaT - origin) / period) % 1 + 1) % 1;
-              kickBoost = 0.25 + Math.exp(-ph * 8) * 0.72;
-            }
+            const s = sampleFallback(mediaT);
             const a = x < playheadX ? alpha * 0.62 : alpha;
-            drawLaneBar(
-              x, barW, centerY, maxAmp, a,
-              clamp(raw * kickBoost, 0, 1), clamp(raw * 0.72, 0, 1), clamp(raw * (0.35 + (1 - kickBoost) * 0.45), 0, 1),
-              raw, raw * 0.62,
-              bassGain, midGain, highGain
-            );
+            drawLaneBar(x, barW, centerY, maxAmp, a, s.low, s.mid, s.high, s.peak, s.rms, bassGain, midGain, highGain);
           }
         }
-      } else {
+      } else if (!hasBandsInWin) {
         // Synthetic rhythmic pulse fallback when neither bands nor waveform exist yet
         const stepSec = 0.04;
         const k0 = Math.floor(startMedia / stepSec);
@@ -1857,9 +1857,14 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     // Phase meter & state pill
     let tone = 'idle';
     if (snap.state === 'mixing') {
+      const recentSnap = snap.hardSnap && (performance.now() - snap.hardSnap.at) < 2600;
       if (snap.prelocking) {
         phaseState.textContent = 'Pre-locking kicks…';
         tone = 'warn';
+      } else if (recentSnap) {
+        const s = snap.hardSnap.leadMs > 0 ? '+' : '';
+        phaseState.textContent = `Recalage net (${s}${snap.hardSnap.leadMs} ms)`;
+        tone = 'good';
       } else if (snap.bridging && snap.bridge) {
         phaseState.textContent = `Bridging ${snap.bridge.bpmOut.toFixed(0)} → ${snap.bridge.nativeBpmIn.toFixed(0)} BPM`;
         tone = snap.locked ? 'good' : 'warn';

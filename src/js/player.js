@@ -23,7 +23,7 @@ import * as lab from './lab.js';
 import { genreTransition, mellowHint, doubleDropPlan, quickCutOptions, QUICK_CUT_BEATS, FILTER_MAX_SECONDS, FILTER_OPEN, lowpassHz, styleName } from './transitions.js';
 import { licenseXhrSetup } from './drm.js';
 import { isExternal, isAudius, isBandcamp, sourceLabel, audiusStreamUrl } from './sources.js';
-import { analyzeStream } from './track-analyzer.js';
+import { analyzeStream, refineGridOffsetToKicks } from './track-analyzer.js';
 import { getCachedAnalysis, getCachedAnalyses, putCachedAnalysis } from './analysis-cache.js';
 
 /** The name of a transition style as the feed and the thumbs messages say it (learning keys: blend, dropcut and the genre styles) */
@@ -75,7 +75,9 @@ class Player extends Emitter {
     this.tempoRelease = null; // independent return to normal speed after phase locking ends
     this.masterGlideTimer = null; // smooth C2 glide when locking/unlocking/nudging Master BPM
     this.smartMasterBpm = null;   // auto-adapted Master BPM chosen by Smart Match ('smart' mode)
-    this.smartOrganize = { active: false, done: 0, total: 0, token: 0 }; // playlist Smart Match organizer state
+    this.smartOrganize = { active: false, done: 0, total: 0, token: 0, organizedMode: null }; // playlist Smart Match organizer state
+    this.smartPromotedId = null;  // track id promoted to queue[index+1] by Smart Match (for ★ Smart badge)
+    this.rehydratingAnalyses = new Set(); // track ids currently rehydrating full 100 Hz bands from IndexedDB / stream
     this.mixPlan = null;    // Auto mix: { loadId, grid, span, choice } for the current song's ending
     this.listening = new Map(); // Auto mix song memory: <audio> → { trackId, listener, after, duration }
     this.waves = new Map();     // track id → structure guessed from SoundCloud's waveform (first plays)
@@ -486,6 +488,8 @@ class Player extends Emitter {
   playList(tracks, index = 0, context = null) {
     this.queueRev++;
     this.queueEpoch++;
+    this.smartOrganize.organizedMode = null;
+    this.smartPromotedId = null;
     this.dropped = new Set();
     // something new entirely: says nothing about the last mix
     if (this.mixOutcome) { clearTimeout(this.mixOutcome.timer); this.mixOutcome = null; }
@@ -586,6 +590,8 @@ class Player extends Emitter {
   clearQueue() {
     this.queueRev++;
     this.queueEpoch++;
+    this.smartOrganize.organizedMode = null;
+    this.smartPromotedId = null;
     this.dropped = new Set();
     const current = this.current;
     this.queue = current ? [current] : [];
@@ -954,6 +960,9 @@ class Player extends Emitter {
     // Warm SoundCloud waveforms lazily once per track so the dual-waveform scope has real peaks
     if (trackOut && this.waveSamples.get(trackOut.id) === undefined) this.waveformOf(trackOut);
     if (trackIn && this.waveSamples.get(trackIn.id) === undefined) this.waveformOf(trackIn);
+    // Guarantee both active/upcoming decks always retain full 100 Hz bands (re-hydrating from IndexedDB if needed)
+    if (trackOut) this.ensureDeckAnalysis(trackOut, { full: true });
+    if (trackIn) this.ensureDeckAnalysis(trackIn, { full: true });
     const waveOf = track => {
       const w = track ? this.waveSamples.get(track.id) : null;
       return Array.isArray(w) ? w : null;
@@ -1039,22 +1048,27 @@ class Player extends Emitter {
     // the idle deck's audio seeked to the exact launch point so transition start is instantaneous.
     const preCue = !f && trackIn && this.autoMix && this.mixAt?.loadId === this.loadId &&
       mixInSec != null && mixInSec > 0 && mixInSec <= PRECUE_LEAD_SEC && (!pre || pre.done || !!gridIn)
-      ? computePreCueState({
-        outTime: audioOut?.currentTime || 0,
-        mixAt: this.mixAt.at,
-        outRate: rateOut,
-        baseRate: this.rate || 1,
-        gridOut,
-        gridIn,
-        baseStartAt: pre?.staged ?? pre?.startAt ?? this.autoStartAt(trackIn, cuesIn?.in || 0),
-        nextDropOutTime: targetDropOut?.time ?? null,
-        dropInTime: cuesIn?.dropIn ?? analysisIn?.firstDrop ?? null,
-        maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
-        dualRamp: settings.beatmatchDualRamp === true,
-        masterBpm: this.effectiveMasterBpm(),
-        leadSec: PRECUE_LEAD_SEC,
-        alignFn: alignedStart
-      })
+      ? (() => {
+        const baseStart = pre?.staged ?? pre?.startAt ?? this.autoStartAt(trackIn, cuesIn?.in || 0);
+        const localGridOut = gridOut && analysisOut?.bands ? refineGridOffsetToKicks(gridOut, analysisOut.bands, { centerSec: this.mixAt.at + 8, spanSec: 32 }) : gridOut;
+        const localGridIn = gridIn && analysisIn?.bands ? refineGridOffsetToKicks(gridIn, analysisIn.bands, { centerSec: baseStart + 12, spanSec: 32 }) : gridIn;
+        return computePreCueState({
+          outTime: audioOut?.currentTime || 0,
+          mixAt: this.mixAt.at,
+          outRate: rateOut,
+          baseRate: this.rate || 1,
+          gridOut: localGridOut,
+          gridIn: localGridIn,
+          baseStartAt: baseStart,
+          nextDropOutTime: targetDropOut?.time ?? null,
+          dropInTime: cuesIn?.dropIn ?? analysisIn?.firstDrop ?? null,
+          maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
+          dualRamp: settings.beatmatchDualRamp === true,
+          masterBpm: this.effectiveMasterBpm(),
+          leadSec: PRECUE_LEAD_SEC,
+          alignFn: alignedStart
+        });
+      })()
       : null;
 
     if (preCue && pre?.done && pre.deck?.track === trackIn && pre.deck.audio?.paused && pre.deck.audio.readyState >= 1) {
@@ -1137,7 +1151,14 @@ class Player extends Emitter {
       autoMix: this.autoMix,
       masterBpmMode: normalizeMasterBpmSetting(settings.beatmatchMasterBpm),
       masterBpmLock,
-      smartOrganize: { active: this.smartOrganize.active, done: this.smartOrganize.done, total: this.smartOrganize.total },
+      smartOrganize: {
+        active: this.smartOrganize.active,
+        done: this.smartOrganize.done,
+        total: this.smartOrganize.total,
+        organizedMode: this.smartOrganize.organizedMode || null
+      },
+      smartPromotedId: this.smartPromotedId,
+      hardSnap: activeLock ? L.lastHardSnap : null,
       style: settings.transitionStyle || 'blend',
       styleLabel: f ? styleName(f.style, f.lab?.recipe?.id, f.genre) :
         (!this.autoMix ? (this.crossfadeSeconds() > 0 ? 'Crossfade' : 'Auto mix: Off') :
@@ -1631,6 +1652,8 @@ class Player extends Emitter {
    */
   warmFeatures(tracks) {
     if (this.shuffleMode !== 'mix') return;
+    // Never let legacy 5 Hz SoundCloud waveform Mix order scramble the queue when Smart Match is active in Seamless DJ
+    if (settings.djSmartMatch === true && this.beatmatchActive()) return;
     const todo = tracks.filter(t => t && this.waveSamples.get(t.id) === undefined && !this.mixFeatures(t).bpm).slice(0, 60);
     if (!todo.length) return;
     this.warmQueue = (this.warmQueue || []).concat(todo);
@@ -2724,24 +2747,98 @@ class Player extends Emitter {
     if (!busy && pre.deck.track === pre.track) this.releaseDeck(pre.deck);
   }
 
+  /** Track IDs currently loaded on either deck or immediately queued next (never evict their 100 Hz bands). */
+  protectedAnalysisIds() {
+    const keep = new Set();
+    if (this.current?.id != null) keep.add(this.current.id);
+    if (this.fading?.from?.id != null) keep.add(this.fading.from.id);
+    if (this.fading?.to?.id != null) keep.add(this.fading.to.id);
+    if (this.prepared?.track?.id != null) keep.add(this.prepared.track.id);
+    if (this.index >= 0) {
+      for (let off = 1; off <= 2; off++) {
+        const t = this.queue[this.index + off];
+        if (t?.id != null) keep.add(t.id);
+      }
+    }
+    return keep;
+  }
+
+  /**
+   * Ensure a track currently displayed on Deck A or Deck B has its full 100 Hz `bands` in memory
+   * (re-hydrating from IndexedDB in < 5 ms if stripped/evicted, or upgrading a 55 s quick-scan to full).
+   */
+  ensureDeckAnalysis(track, { full = true } = {}) {
+    if (!track || !this.autoMix) return;
+    const existing = this.trackAnalyses.get(track.id);
+    if (existing?.bands?.low?.length && (existing.full || !full)) return;
+    if (this.rehydratingAnalyses.has(track.id) || this.analysisJobs.has(track.id)) return;
+    this.rehydratingAnalyses.add(track.id);
+    (async () => {
+      const cached = await getCachedAnalysis(track.id).catch(() => null);
+      if (cached?.bands?.low?.length && (cached.full || !full)) {
+        this.ingestAnalysis(track, cached, { persist: false, replan: false });
+        return;
+      }
+      if (cached?.bands?.low?.length && !existing?.bands?.low?.length) {
+        this.ingestAnalysis(track, cached, { persist: false, replan: false });
+      }
+      if (!full) return;
+      const stream = (this.prepared?.track?.id === track.id && this.prepared.stream)
+        ? this.prepared.stream
+        : await this.streamOf(track).catch(() => null);
+      if (stream && !stream.drm && !stream.snipped) {
+        await this.analyzeTrack(track, stream, { full: true });
+      }
+    })().catch(() => {}).finally(() => {
+      this.rehydratingAnalyses.delete(track.id);
+    });
+  }
+
   /** Store a decoded/cached analysis profile into memory, mixmemory, and active preroll/Master BPM. */
   ingestAnalysis(track, profile, { persist = true, replan = true } = {}) {
     if (!track || !profile) return null;
-    this.trackAnalyses.set(track.id, profile);
-    if (this.trackAnalyses.size > 64) this.trackAnalyses.delete(this.trackAnalyses.keys().next().value);
-    if (persist) putCachedAnalysis(track.id, profile).catch(() => {});
-    if (profile.grid?.bpm > 0 || profile.key) {
-      if (profile.grid?.bpm > 0) this.liveGridCache.set(track.id, profile.grid);
+    const prev = this.trackAnalyses.get(track.id);
+    // Never downgrade a full-track 100 Hz profile with a shorter 55 s quick-scan!
+    const merged = (prev?.full && prev.bands?.low?.length && !profile.full)
+      ? { ...profile, ...prev, key: prev.key || profile.key, essentia: prev.essentia || profile.essentia }
+      : profile;
+    // Refresh insertion order so recently touched / active decks stay at the warm end of the Map
+    this.trackAnalyses.delete(track.id);
+    this.trackAnalyses.set(track.id, merged);
+
+    // Protect active/upcoming decks while keeping metadata for up to 500 tracks and heavy 100 Hz bands for 36 tracks
+    const keep = this.protectedAnalysisIds();
+    if (this.trackAnalyses.size > 500) {
+      for (const id of this.trackAnalyses.keys()) {
+        if (this.trackAnalyses.size <= 500) break;
+        if (!keep.has(id)) this.trackAnalyses.delete(id);
+      }
+    }
+    let withBands = 0;
+    for (const entry of this.trackAnalyses.values()) if (entry?.bands) withBands++;
+    if (withBands > 36) {
+      for (const [id, entry] of this.trackAnalyses) {
+        if (withBands <= 36) break;
+        if (entry?.bands && !keep.has(id)) {
+          this.trackAnalyses.set(id, { ...entry, bands: null });
+          withBands--;
+        }
+      }
+    }
+
+    if (persist) putCachedAnalysis(track.id, merged).catch(() => {});
+    if (merged.grid?.bpm > 0 || merged.key) {
+      if (merged.grid?.bpm > 0) this.liveGridCache.set(track.id, merged.grid);
       mixmemory.learn(track.id, {
-        grid: profile.grid,
-        drumsIn: profile.drumsIn,
-        outroStart: profile.outroStart,
-        beatToEnd: profile.beatToEnd,
-        key: profile.key ? { key: { tonic: profile.key.tonic, mode: profile.key.mode }, confidence: profile.key.confidence } : undefined
+        grid: merged.grid,
+        drumsIn: merged.drumsIn,
+        outroStart: merged.outroStart,
+        beatToEnd: merged.beatToEnd,
+        key: merged.key ? { key: { tonic: merged.key.tonic, mode: merged.key.mode }, confidence: merged.key.confidence } : undefined
       }, tempoOptions(track));
       this.mixFeatureCache.delete(track.id);
-      if (profile.grid?.bpm > 0 && this.prepared?.track?.id === track.id && this.prepared.preroll) {
-        this.prepared.preroll.grid = profile.grid;
+      if (merged.grid?.bpm > 0 && this.prepared?.track?.id === track.id && this.prepared.preroll) {
+        this.prepared.preroll.grid = merged.grid;
       }
       if (track.id === this.current?.id) {
         this.updateSmartMasterBpm({ apply: false });
@@ -2754,7 +2851,7 @@ class Player extends Emitter {
       this.checkCrossfade();
     }
     this.emit('automix');
-    return profile;
+    return merged;
   }
 
   /**
@@ -2764,7 +2861,7 @@ class Player extends Emitter {
   analyzeTrack(track, stream, { full = true } = {}) {
     if (!track || !stream || stream.drm || stream.snipped) return Promise.resolve(null);
     const existing = this.trackAnalyses.get(track.id);
-    if (existing && (existing.full || !full)) return Promise.resolve(existing);
+    if (existing?.bands?.low?.length && (existing.full || !full)) return Promise.resolve(existing);
     const existingJob = this.analysisJobs.get(track.id);
     if (existingJob) {
       if (!full || existingJob._full) return existingJob;
@@ -2871,6 +2968,7 @@ class Player extends Emitter {
     const bestIdx = pick.best.idx;
     const [chosen] = this.queue.splice(bestIdx, 1);
     this.queue.splice(this.index + 1, 0, chosen);
+    this.smartPromotedId = chosen?.id ?? null;
     this.queueRev++;
     if (this.prepared && this.prepared.loadId === this.loadId && this.prepared.track !== chosen) {
       this.dropPreroll(this.prepared);
@@ -2914,7 +3012,7 @@ class Player extends Emitter {
     }
     if (!this.normalizer?.ctx) this.normalizer?.init?.();
     const token = ++this.smartOrganize.token;
-    this.smartOrganize = { active: true, done: 0, total: upcoming.length, token };
+    this.smartOrganize = { active: true, done: 0, total: upcoming.length, token, organizedMode: null };
     this.emit('automix');
 
     const applyOrderNow = (final = false) => {
@@ -3039,6 +3137,8 @@ class Player extends Emitter {
 
       const finalPlan = applyOrderNow(true);
       this.smartOrganize.active = false;
+      this.smartOrganize.organizedMode = this.shuffle ? 'free' : 'loose';
+      this.smartPromotedId = this.queue[this.index + 1]?.id ?? null;
       this.emit('automix');
       const scoreTxt = finalPlan?.avgScore != null ? ` (compatibilité moyenne ${finalPlan.avgScore}%)` : '';
       const modeTxt = this.shuffle ? 'ordre libre' : 'ordre souple';
@@ -3246,6 +3346,14 @@ class Player extends Emitter {
       // known downbeats put the bar lines on these beat grids too, so the songs meet bar 1 to bar 1 (alignedStart)
       gridOut = this.withBars(gridOut, analysisOut?.grid || planned || known);
       gridIn = this.withBars(gridIn, analysisIn?.grid || this.structureOf(prep.track.id).grid);
+      // Locally refine both beatgrid offsets directly onto the actual 100 Hz kick attacks in the transition zone
+      // so kicks start superposed to < 5 ms even if a track drifted slightly over 4-5 minutes!
+      if (gridOut && analysisOut?.bands?.low?.length) {
+        gridOut = refineGridOffsetToKicks(gridOut, analysisOut.bands, { centerSec: audio.currentTime + Math.min(14, seconds * 0.5), spanSec: 36 });
+      }
+      if (gridIn && analysisIn?.bands?.low?.length) {
+        gridIn = refineGridOffsetToKicks(gridIn, analysisIn.bands, { centerSec: startAt + Math.min(16, seconds * 0.5), spanSec: 36 });
+      }
       if (selected.beatmatch) {
         const bridge = planTempoBridge(gridOut, gridIn, {
           maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
@@ -3449,6 +3557,12 @@ class Player extends Emitter {
         snapBars: !!selected.beatmatch,
         prelock: !!selected.beatmatch,
         normalizer: norm,
+        bassCenter: () => fading.bassOpts?.bassCenter ?? fading.bassOpts?.center ?? 0.5,
+        onHardSnap: (info) => {
+          const sign = info.leadMs > 0 ? '+' : '';
+          this.logMix('mix', `Recalage net des kicks (${sign}${info.leadMs} ms sur deck ${info.deck === 'incoming' ? 'entrant' : 'sortant'})`);
+          this.emit('automix');
+        },
         onPrelockReady: () => { if (this.fading === fading) this.beginFade(); }
       });
     };
@@ -3962,6 +4076,8 @@ class Player extends Emitter {
     // the incoming song eases back to its own tempo
     if (this.lock?.incoming === f.incoming.audio) this.releaseLock();
     this.pinnedNextId = null;
+    this.smartPromotedId = null;
+    if (this.current) this.ensureDeckAnalysis(this.current, { full: true });
     if (this.autoMix && this.beatmatchActive()) {
       this.applySmartMatch();
       this.scanUpcomingQueue();

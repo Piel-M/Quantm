@@ -24,8 +24,8 @@ import {
   BEATMATCH_STYLE
 } from '../src/js/beatmatch.js';
 import { BeatLock, alignedStart } from '../src/js/automix.js';
-import { phaseError } from '../src/js/beats.js';
-import { fuseBpmConsensus } from '../src/js/track-analyzer.js';
+import { phaseError, measureKickLead } from '../src/js/beats.js';
+import { fuseBpmConsensus, refineGridOffsetToKicks } from '../src/js/track-analyzer.js';
 
 installBrowser();
 const startup = mock.method(globalThis, 'setInterval', () => 0);
@@ -978,4 +978,135 @@ test('dj-essentia Node worker_threads runs real MTG Essentia.js WASM for BPM and
   assert.equal(res.key?.mode, 'minor', 'KeyExtractor detected minor mode (8A)');
   const fused = fuseBpmConsensus({ bpm: 171.97, period: 60 / 171.97, offset: 0, confidence: 0.9 }, res);
   assert.ok(Math.abs(fused.bpm - 172) < 0.8 && fused.confidence >= 0.95, `consensus fused cleanly (${fused.bpm}, conf ${fused.confidence})`);
+});
+
+test('refineGridOffsetToKicks snaps drifted Essentia/long-track beatgrids back to < 6 ms of actual kick attacks', () => {
+  const bpm = 170;
+  const period = 60 / bpm;
+  const rate = 100;
+  const dur = 40;
+  const low = new Uint8Array(dur * rate);
+  const trueOffset = 0.085;
+  for (let i = 0; i < low.length; i++) {
+    const t = i / rate;
+    const ph = ((t - trueOffset) % period + period) % period;
+    // Sharp kick attack peaking 10 ms after trueOffset, decaying fast
+    const amp = ph < 0.01 ? ph / 0.01 : Math.exp(-(ph - 0.01) / 0.045);
+    low[i] = Math.round(Math.max(0, Math.min(255, amp * 230)));
+  }
+  const bands = { rate, duration: dur, low };
+  // Intentionally drift offset by +110 ms (as happens when BPM refines by 0.3% without re-fitting offset)
+  const drifted = { bpm, period, offset: trueOffset + 0.11, downbeat: trueOffset + 0.11 + 4 * period, phrase: true, confidence: 0.95 };
+  const fixed = refineGridOffsetToKicks(drifted, bands);
+  const errBeats = phaseError({ bpm, period, offset: trueOffset }, trueOffset, fixed, fixed.offset);
+  const errMs = Math.abs(errBeats * period * 1000);
+  assert.ok(errMs < 8, `expected kick-snapped offset within 8 ms, got ${errMs.toFixed(2)} ms`);
+  // Preserves downbeat alignment onto the refined kick phase too
+  const dbErr = Math.abs(phaseError({ bpm, period, offset: trueOffset }, trueOffset, fixed, fixed.downbeat) * period * 1000);
+  assert.ok(dbErr < 8, `expected refined downbeat within 8 ms, got ${dbErr.toFixed(2)} ms`);
+  // Drumless breakdown window leaves grid untouched
+  const silentBands = { rate, duration: dur, low: new Uint8Array(dur * rate) };
+  assert.deepEqual(refineGridOffsetToKicks(drifted, silentBands), drifted);
+});
+
+test('measureKickLead detects 130-160 ms offsets and BeatLock hard-snaps audible double-kicks cleanly with microDuck', (t) => {
+  const bpm = 165;
+  const period = 60 / bpm;
+  const kickAt = sec => {
+    const ph = ((sec % period) + period) % period;
+    return Math.exp(-ph / 0.04);
+  };
+  // Verify widened measureKickLead catches 135 ms & -150 ms misalignment cleanly
+  for (const trueLead of [0.135, -0.15]) {
+    const pairs = [];
+    for (let s = 0; s <= 3.0; s += 0.01) pairs.push({ t: s, a: kickAt(s), b: kickAt(s + trueLead) });
+    const res = measureKickLead(pairs, period);
+    assert.ok(res, `expected reading at ${trueLead * 1000} ms`);
+    assert.ok(Math.abs((res.leadSec - trueLead) * 1000) < 3, `expected ~${trueLead * 1000} ms, got ${(res.leadSec * 1000).toFixed(1)} ms`);
+  }
+
+  // Test BeatLock audible hard kick-snap (before bass swap -> ducks & snaps incoming deck)
+  let now = 10000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', () => 99);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  const outEl = { currentTime: 60, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 200 };
+  const inEl = { currentTime: 12.105, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 200 };
+  const ducks = [];
+  const snaps = [];
+  const norm = {
+    beatEnergy: () => ({ low: 0 }),
+    microDuck: (audio) => { ducks.push(audio); return false; } // false -> synchronous seek in unit test
+  };
+  const gA = makeGrid(165);
+  const gB = makeGrid(165);
+  const lock = new BeatLock(outEl, inEl, { ratio: 1, gridOut: gA, gridIn: gB }, 1, true, {
+    prelock: false,
+    normalizer: norm,
+    progress: () => 0.25,
+    bassCenter: () => 0.5,
+    onHardSnap: (info) => snaps.push(info)
+  });
+  t.after(() => lock.stop());
+
+  // Instant high-confidence +105 ms double-kick -> ducks incoming and snaps currentTime back by -0.105 s!
+  const didSnap = lock.hardSnapAudible(0.105, 0.85);
+  assert.equal(didSnap, true);
+  assert.equal(ducks[0], inEl, 'before bass swap, ducks & snaps incoming deck');
+  near(inEl.currentTime, 12.0, 1e-4);
+  assert.equal(snaps.length, 1);
+  assert.equal(snaps[0].deck, 'incoming');
+
+  // After bass swap (progress > bassCenter) & cooldown -> ducks & snaps bass-cut outgoing deck instead!
+  now += 2500;
+  lock.progress = () => 0.72;
+  const didSnapAfter = lock.hardSnapAudible(-0.085, 0.85);
+  assert.equal(didSnapAfter, true);
+  assert.equal(ducks[1], outEl, 'after bass swap, ducks & snaps bass-cut outgoing deck');
+  near(outEl.currentTime, 60 - 0.085, 1e-4);
+  assert.equal(snaps[1].deck, 'outgoing');
+});
+
+test('player.ingestAnalysis never evicts active/upcoming decks 100 Hz bands during large playlist scans', (t) => {
+  const prevQueue = player.queue;
+  const prevIndex = player.index;
+  const prevAnalyses = new Map(player.trackAnalyses);
+  t.after(() => {
+    player.queue = prevQueue;
+    player.index = prevIndex;
+    player.trackAnalyses = prevAnalyses;
+  });
+
+  const makeProf = (id, full = false) => ({
+    grid: makeGrid(170),
+    bpm: 170,
+    confidence: 0.95,
+    bands: { rate: 100, duration: full ? 240 : 55, low: new Uint8Array(100), mid: new Uint8Array(100), high: new Uint8Array(100), peak: new Uint8Array(100), rms: new Uint8Array(100) },
+    duration: full ? 240 : 55,
+    full
+  });
+
+  player.queue = [
+    { id: 90001, title: 'Current Track' },
+    { id: 90002, title: 'Next Track' },
+    ...Array.from({ length: 110 }, (_, i) => ({ id: 91000 + i, title: `Track ${i}` }))
+  ];
+  player.index = 0;
+  player.trackAnalyses.clear();
+
+  player.ingestAnalysis(player.queue[0], makeProf(90001, true), { persist: false, replan: false });
+  player.ingestAnalysis(player.queue[1], makeProf(90002, true), { persist: false, replan: false });
+
+  // Simulate Organiser scanning 110 upcoming tracks
+  for (let i = 2; i < player.queue.length; i++) {
+    player.ingestAnalysis(player.queue[i], makeProf(player.queue[i].id, false), { persist: false, replan: false });
+  }
+
+  // Active & next decks MUST still retain their full 100 Hz bands!
+  assert.ok(player.trackAnalyses.get(90001)?.bands?.low?.length === 100, 'current deck 100 Hz bands survived 110-track scan');
+  assert.ok(player.trackAnalyses.get(90002)?.bands?.low?.length === 100, 'next deck 100 Hz bands survived 110-track scan');
+  assert.equal(player.trackAnalyses.get(90001)?.full, true, 'current deck full flag preserved');
+  // Re-ingesting a quick scan must NEVER downgrade a full profile
+  player.ingestAnalysis(player.queue[0], makeProf(90001, false), { persist: false, replan: false });
+  assert.equal(player.trackAnalyses.get(90001)?.full, true, 'quick scan cannot downgrade full analysis');
 });

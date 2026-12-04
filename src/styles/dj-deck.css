@@ -1037,6 +1037,25 @@ html[data-dj-booth] .page {
 .dj-crate-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex: 0 0 auto; }
 .dj-crate-head-l { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .dj-crate-head h2 { margin: 0; font-size: 14px; }
+.dj-crate-hint {
+  flex: 0 0 auto;
+  font-size: 10px;
+  line-height: 1.25;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-bottom: 2px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+.dj-crate-smart {
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+}
 .dj-organize-btn {
   flex: 0 0 auto;
   padding: 4px 10px;

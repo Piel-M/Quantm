@@ -28,7 +28,12 @@ const DEAD_ZONE = 0.002;          // soft dead-zone (2 ms): continuous at bounda
 const INTEGRAL_GAIN = 0.65;       // PI integral gain: cancels steady-state BPM estimation mismatch cleanly
 const INTEGRAL_LIMIT = 0.012;     // anti-windup cap (+/-1.2% residual tempo trim — cancels real BPM error without wild swings)
 const AUDIBLE_NUDGE_LIMIT = 0.012;// max +/-1.2% transient phase nudge while audible
-const MASTER_LOCK_NUDGE_LIMIT = 0.004; // ultra-tight +/-0.4% cap when Master BPM Lock is engaged
+const MASTER_LOCK_NUDGE_LIMIT = 0.004; // ultra-tight +/-0.4% cap when Master BPM Lock is engaged & aligned
+const PHASE_PULL_NUDGE_LIMIT = 0.024; // temporary +/-2.4% crisp pull when acoustic kick error is 12-32 ms
+const HARD_SNAP_THRESHOLD = 0.032; // >= 32 ms measured acoustic kick lag triggers a clean micro-cut + hard seek snap
+const HARD_SNAP_INSTANT = 0.045;  // >= 45 ms with strong confidence (>= 0.65) snaps on the first reading
+const HARD_SNAP_COOLDOWN_MS = 1800; // minimum spacing between audible hard snaps
+const HARD_SNAP_MAX = 3;          // safety cap per mix
 const PRELOCK_NUDGE_LIMIT = 0.035;// silent pre-lock catch-up ceiling (big offsets are snapped directly via resnapIfSilent)
 const RATE_EPS = 0.0002;          // minimum playbackRate delta before writing to the audio element
 const RELEASE_SECONDS = 8;        // fallback release length if adaptive duration is unavailable
@@ -488,6 +493,8 @@ export class BeatLock {
     this.prelockTicks = 0;
     this.prelockDone = !this.prelock;
     this.onPrelockReady = typeof opts.onPrelockReady === 'function' ? opts.onPrelockReady : null;
+    this.bassCenter = typeof opts.bassCenter === 'function' ? opts.bassCenter : () => 0.5;
+    this.onHardSnap = typeof opts.onHardSnap === 'function' ? opts.onHardSnap : null;
     this.normalizer = typeof opts.normalizer?.beatEnergy === 'function' ? opts.normalizer : null;
     this.audioSamples = [];
     this.audioBiasHistory = []; // { t, bias } in open-loop unwrapped seconds for linear regression of WSOLA offset + BPM drift
@@ -495,6 +502,12 @@ export class BeatLock {
     this.audioBiasRate = 0;
     this.audioCalibrated = false;
     this.audioResnapped = false;
+    this.audioResnapCount = 0;
+    this.hardSnapCount = 0;
+    this.lastHardSnapAt = 0;
+    this.pendingHardSnapLead = null;
+    this.lastHardSnap = null;
+    this.snapSeekTimer = null;
     this.audioLeadMs = null;
     this.lastAudioCheckAt = 0;
     this.outTarget = baseRate * (this.bridge?.outStart ?? 1);
@@ -555,22 +568,25 @@ export class BeatLock {
     return out.length >= 2 ? out : null;
   }
 
+  /** Check if `target` sits safely inside an already-buffered range of `audio` (never stalls HLS). */
+  isBuffered(audio, target) {
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Infinity;
+    if (!(target >= 0 && target < dur - 0.5)) return false;
+    const buf = audio.buffered;
+    if (!buf) return true;
+    for (let i = 0; i < buf.length; i++) {
+      if (target >= buf.start(i) + 0.05 && target <= buf.end(i) - 0.2) return true;
+    }
+    return false;
+  }
+
   /** Silent exact seek by deltaSec of incoming media time when buffered (used to cancel measured acoustic kick lag). */
   resnapAudioSilent(leadSec) {
     const { incoming } = this;
-    if (!this.timer || this.audioResnapped || incoming.paused || incoming.seeking) return false;
+    if (!this.timer || this.audioResnapCount >= 3 || incoming.paused || incoming.seeking) return false;
     const inRate = incoming.playbackRate || this.target || 1;
     const target = incoming.currentTime - leadSec * inRate;
-    const dur = Number.isFinite(incoming.duration) && incoming.duration > 0 ? incoming.duration : Infinity;
-    if (!(target >= 0 && target < dur - 0.5)) return false;
-    const buf = incoming.buffered;
-    let ok = !buf;
-    if (buf) {
-      for (let i = 0; i < buf.length; i++) {
-        if (target >= buf.start(i) + 0.05 && target <= buf.end(i) - 0.2) { ok = true; break; }
-      }
-    }
-    if (!ok) return false;
+    if (!this.isBuffered(incoming, target)) return false;
     incoming.currentTime = target;
     this.audioSamples.length = 0;
     this.audioBiasHistory.length = 0;
@@ -579,6 +595,74 @@ export class BeatLock {
     this.integral = 0;
     this.prelockTicks = 0;
     this.audioResnapped = true;
+    this.audioResnapCount++;
+    return true;
+  }
+
+  /**
+   * Audible hard kick-snap: when real-time < 180 Hz cross-correlation detects a clearly audible kick
+   * offset (>= 32 ms, e.g. 50-150 ms double-kick), briefly micro-duck the subordinate deck for ~40 ms
+   * (zero click via dedicated snap GainNode), seek it directly onto the opposing deck's kick, and fade back in.
+   */
+  hardSnapAudible(leadSec, confidence = 0) {
+    const { outgoing, incoming } = this;
+    const now = performance.now();
+    if (!this.timer || this.hardSnapCount >= HARD_SNAP_MAX || this.snapSeekTimer) return false;
+    if (now - this.lastHardSnapAt < HARD_SNAP_COOLDOWN_MS) return false;
+    if (Math.abs(leadSec) < HARD_SNAP_THRESHOLD) { this.pendingHardSnapLead = null; return false; }
+    if (incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking || outgoing.seeking) return false;
+
+    const instantOk = Math.abs(leadSec) >= HARD_SNAP_INSTANT && confidence >= 0.65;
+    const confirmedOk = this.pendingHardSnapLead != null &&
+      confidence >= 0.45 &&
+      Math.sign(leadSec) === Math.sign(this.pendingHardSnapLead) &&
+      Math.abs(leadSec - this.pendingHardSnapLead) <= 0.028;
+    if (!instantOk && !confirmedOk) {
+      this.pendingHardSnapLead = leadSec;
+      return false;
+    }
+
+    const prog = this.progress ? this.progress() : 0;
+    const swapped = prog >= this.bassCenter() + 0.03;
+    const inRate = incoming.playbackRate || this.target || 1;
+    const outRate = outgoing.playbackRate || this.outTarget || 1;
+    // Before bass swap: snap incoming B (quieter, bass cut). After bass swap: snap outgoing A (bass already killed).
+    const candidates = swapped
+      ? [
+        { role: 'outgoing', audio: outgoing, delta: +leadSec * outRate },
+        { role: 'incoming', audio: incoming, delta: -leadSec * inRate }
+      ]
+      : [
+        { role: 'incoming', audio: incoming, delta: -leadSec * inRate },
+        { role: 'outgoing', audio: outgoing, delta: +leadSec * outRate }
+      ];
+    const chosen = candidates.find(c => this.isBuffered(c.audio, c.audio.currentTime + c.delta));
+    if (!chosen) return false;
+
+    const ducked = typeof this.normalizer?.microDuck === 'function'
+      ? this.normalizer.microDuck(chosen.audio, { downMs: 14, holdMs: 30, upMs: 24 })
+      : false;
+    const applySeek = () => {
+      this.snapSeekTimer = null;
+      if (!this.timer || chosen.audio.paused || chosen.audio.ended) return;
+      const target = chosen.audio.currentTime + chosen.delta;
+      if (this.isBuffered(chosen.audio, target)) chosen.audio.currentTime = target;
+    };
+    if (ducked) {
+      this.snapSeekTimer = setTimeout(applySeek, 14);
+    } else {
+      applySeek();
+    }
+
+    this.audioSamples.length = 0;
+    this.audioLeadMs = 0;
+    this.error = 0;
+    this.integral = 0;
+    this.pendingHardSnapLead = null;
+    this.hardSnapCount++;
+    this.lastHardSnapAt = now;
+    this.lastHardSnap = { at: now, leadMs: Math.round(leadSec * 1000), deck: chosen.role };
+    this.onHardSnap?.(this.lastHardSnap);
     return true;
   }
 
@@ -740,6 +824,11 @@ export class BeatLock {
             const step = wrapSigned(rawBias - this.audioPhaseBias, beatSec) * 0.35;
             this.audioPhaseBias = wrapSigned(this.audioPhaseBias + step, beatSec);
           }
+          // Audible hard kick-snap runs AFTER bias/drift update (so OLS keeps learning any BPM mismatch
+          // while the instant micro-cut seek eliminates any >= 32 ms double-kick immediately!).
+          if (!inPrelock && Math.abs(res.leadSec) >= HARD_SNAP_THRESHOLD && this.hardSnapAudible(res.leadSec, res.confidence)) {
+            return;
+          }
           raw = wrapSigned(gridRaw + this.audioPhaseBias, beatSec);
         }
       }
@@ -772,8 +861,11 @@ export class BeatLock {
     const seconds = Math.abs(this.error) <= DEAD_ZONE ? 0 : Math.sign(this.error) * (Math.abs(this.error) - DEAD_ZONE);
     const catchingUp = !this.prelockDone || (now - this.startedAt) / 1000 < CATCH_UP_SECONDS;
     const audibleCap = this.bridge?.lockedMaster ? MASTER_LOCK_NUDGE_LIMIT : AUDIBLE_NUDGE_LIMIT;
-    const limit = !this.prelockDone ? PRELOCK_NUDGE_LIMIT : (catchingUp ? Math.max(audibleCap, 0.012) : audibleCap);
-    const kp = !this.prelockDone ? 1.4 : (catchingUp ? 1.15 : 1.0);
+    const needPhasePull = this.prelockDone && this.audioCalibrated && Math.abs(this.error) >= 0.012;
+    const limit = !this.prelockDone ? PRELOCK_NUDGE_LIMIT
+      : needPhasePull ? Math.max(audibleCap, PHASE_PULL_NUDGE_LIMIT)
+        : (catchingUp ? Math.max(audibleCap, 0.012) : audibleCap);
+    const kp = !this.prelockDone ? 1.4 : needPhasePull ? 1.5 : (catchingUp ? 1.15 : 1.0);
 
     // Type-2 PLL integral term: integrates the smoothed error directly (zero-mean jitter averages out,
     // while any real BPM mismatch between grids is learned and driven to ~0 ms steady-state error).
@@ -824,6 +916,8 @@ export class BeatLock {
     clearInterval(this.timer);
     clearInterval(this.audioTimer);
     clearInterval(this.glide);
+    clearTimeout(this.snapSeekTimer);
+    this.snapSeekTimer = null;
     this.glide = null;
     this.glideInfo = null;
     this.timer = null;
@@ -942,6 +1036,8 @@ export class BeatLock {
     clearInterval(this.timer);
     clearInterval(this.audioTimer);
     clearInterval(this.glide);
+    clearTimeout(this.snapSeekTimer);
+    this.snapSeekTimer = null;
     this.glide = null;
     this.glideInfo = null;
     this.onReleased = null;
