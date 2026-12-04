@@ -18,7 +18,7 @@
   left: calc(var(--dj-l, 0px) + 14px);
   right: calc(var(--dj-r, 0px) + 14px);
   bottom: calc(var(--player-h, 76px) + 10px);
-  max-width: 1260px;
+  max-width: 1440px;
   margin: 0 auto;
   opacity: 0;
   transform: translateY(20px);
@@ -271,9 +271,11 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
 .dj-scope {
   display: block;
   width: 100%;
-  height: 138px;
+  height: 142px;
 }
-.dj-mode-booth .dj-scope { height: clamp(195px, 31vh, 290px); }
+.dj-mode-booth .dj-scope { height: clamp(230px, 36vh, 360px); }
+.dj-mode-booth.drops-open .dj-scope { height: clamp(135px, 19vh, 190px); }
+.dj-mode-dock.drops-open .dj-scope { height: 104px; }
 .dj-scope-tags {
   position: absolute;
   inset: 6px auto 6px 8px;
@@ -439,8 +441,22 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   color: #fde047;
 }
 
-/* ---- Hardware Mixer Section ---- */
+/* ---- Hardware Mixer Section (Container-Responsive — Never Overflows) ---- */
+.dj-mixer-shell {
+  container-type: inline-size;
+  container-name: dj-mixer;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
 .dj-mixer {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   display: grid;
   grid-template-columns: auto auto auto minmax(140px, 1fr) auto auto auto;
   align-items: center;
@@ -449,9 +465,9 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   padding: 6px 8px 2px;
 }
 .dj-mode-booth .dj-mixer {
-  grid-template-columns: auto auto auto auto minmax(170px, 1fr) auto auto auto auto;
+  grid-template-columns: auto auto auto auto minmax(180px, 1fr) auto auto auto auto;
   gap: 14px;
-  padding: 10px 8px 4px;
+  padding: 14px 16px;
 }
 
 /* ---- Rotary EQ & Filter Knobs ---- */
@@ -476,7 +492,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   gap: 2px;
 }
 .dj-knob-svg { width: 38px; height: 38px; overflow: visible; }
-.dj-mode-booth .dj-knob-svg { width: 46px; height: 46px; }
+.dj-mode-booth .dj-knob-svg { width: 48px; height: 48px; }
 .dj-knob-track {
   fill: none;
   stroke: color-mix(in srgb, var(--text) 16%, transparent);
@@ -537,7 +553,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   background: var(--dj-well);
   border: 1px solid rgba(255, 255, 255, .12);
 }
-.dj-mode-booth .dj-vfader-rail { height: 92px; }
+.dj-mode-booth .dj-vfader-rail { height: 112px; }
 .dj-vfader-zero {
   position: absolute;
   left: -5px;
@@ -600,7 +616,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   border-radius: 1px;
   background: rgba(255, 255, 255, .08);
 }
-.dj-mode-booth .dj-vu-led { width: 8px; height: 6px; }
+.dj-mode-booth .dj-vu-led { width: 9px; height: 7px; }
 .dj-vu-led.green.on { background: var(--dj-good); box-shadow: 0 0 5px rgba(34, 197, 94, .65); }
 .dj-vu-led.amber.on { background: var(--dj-warn); box-shadow: 0 0 5px rgba(245, 158, 11, .65); }
 .dj-vu-led.red.on { background: var(--dj-bad); box-shadow: 0 0 5px rgba(239, 68, 68, .75); }
@@ -627,10 +643,10 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
 }
 .dj-xfade-wrap {
   width: 100%;
-  max-width: 190px;
+  max-width: 240px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 .dj-xfade-labels {
   display: flex;
@@ -699,9 +715,9 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   gap: 8px;
 }
 .dj-platter-ring {
-  width: 136px;
-  height: 136px;
-  padding: 5px;
+  width: 162px;
+  height: 162px;
+  padding: 6px;
   border-radius: 50%;
   background: var(--dj-well);
   border: 2px solid rgba(255, 255, 255, .12);
@@ -785,12 +801,25 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
 .dj-platter-wrap.deck-a .dj-phrase-leds span.on { background: var(--dj-a); color: #06090f; }
 .dj-platter-wrap.deck-b .dj-phrase-leds span.on { background: var(--dj-b); color: #06090f; }
 
-/* ---- Option B: Full DJ Booth Page (#/dj) — Zero-Scroll Pro Studio Layout ---- */
+/* ---- Option B: Full DJ Booth Page (#/dj) — Full-Width Zero-Scroll Studio Layout ---- */
+html[data-dj-booth] #view {
+  overflow: hidden;
+}
+html[data-dj-booth] .page {
+  max-width: none;
+  width: 100%;
+  height: 100%;
+  padding: 10px 18px 12px;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
 .dj-booth-page {
-  max-width: 1520px;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  max-width: 1920px;
   margin: 0 auto;
-  height: calc(100vh - var(--player-h, 76px) - 36px);
-  min-height: 540px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -829,15 +858,21 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1.65fr) minmax(270px, 1fr);
+  grid-template-columns: minmax(0, 1fr) clamp(320px, 24vw, 430px);
   gap: 12px;
   align-items: stretch;
 }
-.dj-booth-lower .dj-mixer {
-  padding: 8px 6px;
-  border-radius: 9px;
+.dj-booth-lower > * {
+  min-width: 0;
+  min-height: 0;
+}
+.dj-booth-lower .dj-mixer-shell {
+  border-radius: 10px;
   background: color-mix(in srgb, var(--bg) 42%, var(--surface));
   border: 1px solid var(--border);
+}
+.dj-booth-lower .dj-mixer {
+  padding: 12px 14px;
 }
 .dj-xfade-dir {
   font-size: 11px;
@@ -899,10 +934,27 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   background: rgba(250, 204, 21, .2);
   color: #fde047;
 }
-@media (max-width: 1120px) {
+@media (max-height: 860px) {
+  .dj-mode-booth .dj-scope { height: clamp(180px, 31vh, 260px); }
+  .dj-mode-booth.drops-open .dj-scope { height: clamp(104px, 15vh, 140px); }
+  .dj-mode-booth.drops-open .dj-drop-editor { padding: 6px 8px; gap: 4px; }
+  .dj-mode-booth.drops-open .dj-drop-overview { height: 20px; }
+  .dj-mode-booth.drops-open .dj-drop-zoom { height: 60px; }
+  .dj-mode-booth.drops-open .dj-platter-ring { width: 92px; height: 92px; padding: 4px; }
+  .dj-mode-booth.drops-open .dj-platter-center { width: 36px; height: 36px; }
+  .dj-mode-booth.drops-open .dj-platter-wrap { gap: 4px; }
+  .dj-mode-booth.drops-open .dj-knob-svg { width: 34px; height: 34px; }
+  .dj-mode-booth.drops-open .dj-eq-col { gap: 4px; padding: 5px; }
+  .dj-mode-booth.drops-open .dj-vfader-rail { height: 68px; }
+  .dj-mode-booth.drops-open .dj-vu-led { width: 7px; height: 4px; }
+  .dj-mode-booth.drops-open .dj-mixer { padding: 6px 8px; }
+}
+@media (max-width: 1180px), (max-height: 620px) {
+  html[data-dj-booth] #view { overflow-y: auto; }
+  html[data-dj-booth] .page { height: auto; }
   .dj-booth-page { height: auto; overflow: visible; }
   .dj-booth-lower { grid-template-columns: 1fr; }
-  .dj-crate-list { max-height: 240px; }
+  .dj-crate-list { max-height: 280px; }
 }
 .dj-crate-art {
   width: 34px;
@@ -954,15 +1006,42 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   .pb-dj.live .pb-dj-dot { animation: none; }
 }
 
+/* ---- Container-Responsive Mixer Scaling (guarantees zero overlap at any width) ---- */
+@container dj-mixer (max-width: 1120px) {
+  .dj-mode-booth .dj-mixer { gap: 9px; padding: 10px 8px; grid-template-columns: auto auto auto auto minmax(145px, 1fr) auto auto auto auto; }
+  .dj-platter-ring { width: 126px; height: 126px; padding: 5px; }
+  .dj-platter-center { width: 48px; height: 48px; }
+  .dj-mode-booth .dj-knob-svg { width: 40px; height: 40px; }
+  .dj-mode-booth .dj-eq-col { gap: 6px; padding: 6px 7px; }
+  .dj-mode-booth .dj-vfader-rail { height: 92px; }
+  .dj-vfader { width: 34px; }
+  .dj-mode-booth .dj-vu-led { width: 7px; height: 5px; }
+}
+@container dj-mixer (max-width: 900px) {
+  .dj-mode-booth .dj-mixer { gap: 6px; padding: 8px 6px; grid-template-columns: auto auto auto auto minmax(120px, 1fr) auto auto auto auto; }
+  .dj-platter-ring { width: 96px; height: 96px; padding: 4px; }
+  .dj-platter-center { width: 38px; height: 38px; }
+  .dj-platter-foot { gap: 4px; }
+  .dj-phrase-leds span { width: 13px; height: 13px; font-size: 8px; }
+  .dj-mode-booth .dj-knob-svg { width: 34px; height: 34px; }
+  .dj-mode-booth .dj-eq-col { gap: 4px; padding: 5px; }
+  .dj-vfader { width: 30px; }
+  .dj-mode-booth .dj-vfader-rail { height: 76px; }
+}
+@container dj-mixer (max-width: 720px) {
+  .dj-mode-booth .dj-platter-wrap { display: none; }
+  .dj-mode-booth .dj-mixer { grid-template-columns: auto auto auto minmax(115px, 1fr) auto auto auto; gap: 6px; }
+}
+@container dj-mixer (max-width: 540px) {
+  .dj-vfader-pitch { display: none; }
+  .dj-mode-booth .dj-mixer, .dj-mixer { grid-template-columns: auto auto minmax(100px, 1fr) auto auto; gap: 5px; }
+}
+
 /* ---- Responsive adjustments ---- */
 @media (max-width: 960px) {
   .dj-head { grid-template-columns: minmax(0, 1fr) minmax(150px, 190px) auto; }
   .dj-head-deck.deck-b { display: none; }
-  .dj-mode-booth .dj-platter-wrap { display: none; }
-  .dj-mode-booth .dj-mixer { grid-template-columns: auto auto auto minmax(120px, 1fr) auto auto auto; }
 }
 @media (max-width: 720px) {
-  .dj-mixer { gap: 6px; }
   .dj-eq-col { grid-template-columns: repeat(2, 1fr); padding: 4px; }
-  .dj-vfader-pitch { display: none; }
 }

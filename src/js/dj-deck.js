@@ -1304,6 +1304,7 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
   cleanups.push(store.on('settings', syncAutoBtn));
 
   const dropEditor = makeDropEditor(player);
+  let root = null;
   const dropsBtn = h('button.dj-action-btn.dj-drops-btn', {
     type: 'button',
     title: 'Mode manuel : placer précisément le DROP OUT et le DROP IN sur les kicks',
@@ -1311,6 +1312,7 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
       const open = dropEditor.toggle();
       dropsBtn.classList.toggle('active', open);
       dropsBtn.setAttribute('aria-pressed', String(open));
+      root?.classList.toggle('drops-open', open);
       if (open) dropEditor.update(player.djSnapshot());
     }
   }, 'Drops');
@@ -1398,9 +1400,10 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     pitchB.el,
     platterB?.el || null);
 
-  const lower = sidePanel ? h('div.dj-booth-lower', mixer, sidePanel) : mixer;
+  const mixerShell = h('div.dj-mixer-shell', mixer);
+  const lower = sidePanel ? h('div.dj-booth-lower', mixerShell, sidePanel) : mixerShell;
 
-  const root = h(`section.dj-console.dj-mode-${mode}`, { 'aria-label': 'Live DJ mixer console' },
+  root = h(`section.dj-console.dj-mode-${mode}`, { 'aria-label': 'Live DJ mixer console' },
     header, scopeWrap, dropEditor.el, lower);
 
   // --- Frame Render Loop ---

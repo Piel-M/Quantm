@@ -81,7 +81,7 @@ export async function render(page) {
 
     altDecksToggle.classList.toggle('active', altOn);
     altDecksToggle.setAttribute('aria-pressed', String(altOn));
-    altDecksToggle.textContent = altOn ? 'A ↔ B: On' : 'A ↔ B: Fixe';
+    altDecksToggle.textContent = altOn ? 'Deck A/B: Alterné' : 'Deck A/B: Fixe';
 
     holdToggle.hidden = !isBm;
     holdToggle.classList.toggle('active', holdId === 'long' || holdId === 'extended');
