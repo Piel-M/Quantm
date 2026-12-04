@@ -11,6 +11,7 @@ import { settings, store } from './store.js';
 import { effectsAllowed } from './audio-reactivity.js';
 import { styleName } from './transitions.js';
 import { curveValues, curvePath, curveProgress, curveSchedule } from './mix-curves.js';
+import { onDjDockChange } from './dj-deck.js';
 
 export const SLIDE_MS = 260;     // how long the slide / fade out takes before the tab leaves the layout
 export const HOLD_MS = 1500;     // a very short transition stays this long after it finishes
@@ -24,10 +25,11 @@ export function createTransitionTab(player, view, { slides = defaultSlides, fram
   let phase = 'idle'; // idle | running | holding (a very short transition that has finished)
   let run = null;
   let mounted = false, shown = false, watching = false;
-  let raf = 0, lastTs = -Infinity, holdTimer = null, leaveTimer = null, offSettings = null;
+  let raf = 0, lastTs = -Infinity, holdTimer = null, leaveTimer = null, offSettings = null, offDock = null;
 
   const root = () => document.documentElement;
-  const allowed = () => settings.transitionTab !== false && !root().hasAttribute('data-perf') && !root().hasAttribute('data-hidden');
+  const allowed = () => settings.transitionTab !== false && !root().hasAttribute('data-perf') && !root().hasAttribute('data-hidden') &&
+    !root().hasAttribute('data-dj-dock') && !root().hasAttribute('data-dj-booth');
 
   /** { p: progress 0..1, left: seconds left } of the running fade; paused or not started it holds where it is */
   function measure(f) {
@@ -136,6 +138,7 @@ export function createTransitionTab(player, view, { slides = defaultSlides, fram
     watching = true;
     document.addEventListener('appvisibility', sync);
     offSettings = store.on('settings', sync);
+    offDock = onDjDockChange(sync);
   }
   function unwatch() {
     if (!watching) return;
@@ -143,6 +146,8 @@ export function createTransitionTab(player, view, { slides = defaultSlides, fram
     document.removeEventListener('appvisibility', sync);
     offSettings?.();
     offSettings = null;
+    offDock?.();
+    offDock = null;
   }
 
   const onStart = e => {

@@ -13,6 +13,7 @@ import { initThemeRuntime } from './theme-runtime.js';
 import { startAutoMixCss } from './automix-css.js';
 import { initPerformance } from './performance.js';
 import { initTransitionTab } from './transition-tab.js';
+import { initDjDock, getDjDock } from './dj-deck.js';
 import { initUpdates } from './updates.js';
 import * as lab from './lab.js';
 import { initStats } from './stats.js';
@@ -37,6 +38,7 @@ const views = {
   playlist: () => import('./views/playlist.js'),
   notifications: () => import('./views/notifications.js'),
   stats: () => import('./views/stats.js'),
+  dj: () => import('./views/dj.js'),
   settings: () => import('./views/settings.js')
 };
 
@@ -52,6 +54,7 @@ route('/qplaylist/:id', () => import('./views/local-playlist.js'));
 route('/station/:urn', views.playlist);
 route('/notifications', views.notifications);
 route('/stats', views.stats);
+route('/dj', views.dj);
 route('/settings/:tab?', views.settings);
 
 const app = document.getElementById('app');
@@ -199,6 +202,7 @@ function mountShell() {
     { id: 'home', label: 'Home', href: '#/home', icon: 'home' },
     { id: 'feed', label: 'Feed', href: '#/feed', icon: 'feed' },
     { id: 'library', label: 'Library', href: '#/library', icon: 'library' },
+    { id: 'dj', label: 'DJ', href: '#/dj', icon: 'turntable' },
     { id: 'stats', label: 'Stats', href: '#/stats', icon: 'chart' },
     { id: 'trending', label: 'Trending', href: '#/trending', icon: 'trending' }
   ];
@@ -247,6 +251,7 @@ function mountShell() {
   initPerformance();
   player.restoreSession();
   initThemeRuntime();
+  initDjDock(player);      // slide-up Serato-style live DJ deck above the player bar
   initTransitionTab(player); // the small tab that shows the fades during a transition
   startAutoMixCss(player); // Auto mix beat / mix progress for themes (data-automix, --beat, --mix)
   setupDiscord();
@@ -424,6 +429,7 @@ function setupShortcuts(searchInput) {
     else if (e.key.toLowerCase() === 'l' && player.current) store.toggleLike(player.current);
     else if (e.key.toLowerCase() === 's') player.cycleShuffle();
     else if (e.key.toLowerCase() === 'r') player.cycleRepeat();
+    else if (!ctrl && !e.altKey && e.key.toLowerCase() === 'd') { e.preventDefault(); getDjDock()?.toggle(); }
     else if (e.key === '>') player.nudgeSpeed(0.05);
     else if (e.key === '<') player.nudgeSpeed(-0.05);
   });

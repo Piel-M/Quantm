@@ -1,0 +1,194 @@
+import test, { mock } from 'node:test';
+import assert from 'node:assert/strict';
+import { installBrowser } from './helpers/browser.js';
+
+installBrowser();
+const startup = mock.method(globalThis, 'setInterval', () => 0);
+const {
+  knobAngle,
+  lowpassKnobAngle,
+  formatPitch,
+  pitchHandlePos,
+  formatBpm,
+  phaseOffsetFrac,
+  knobArcPath
+} = await import('../src/js/dj-deck.js');
+const { player } = await import('../src/js/player.js');
+const { settings, saveSettings } = await import('../src/js/store.js');
+const { Normalizer } = await import('../src/js/normalizer.js');
+const { createTransitionTab } = await import('../src/js/transition-tab.js');
+const mixmemory = await import('../src/js/mixmemory.js');
+const mixlearn = await import('../src/js/mixlearn.js');
+const cues = await import('../src/js/cues.js');
+startup.mock.restore();
+
+const near = (a, b, eps = 1e-4) => assert.ok(Math.abs(a - b) <= eps, `${a} != ${b}`);
+
+test('DJ Deck pure instrument mappings: knobs, pitch faders, phase meter, and SVG arcs', () => {
+  // EQ rotary knobs: -26 dB -> -135 deg, 0 dB -> 0 deg (12 o'clock)
+  near(knobAngle(0, -26), 0);
+  near(knobAngle(-26, -26), -135);
+  near(knobAngle(-13, -26), -67.5);
+  near(knobAngle(-40, -26), -135);
+
+  // Low-pass filter knob: 20 kHz -> 0 deg, 300 Hz -> -135 deg
+  near(lowpassKnobAngle(20000), 0);
+  near(lowpassKnobAngle(300), -135);
+  assert.ok(lowpassKnobAngle(2500) > -100 && lowpassKnobAngle(2500) < -30);
+
+  // Pitch percentage formatting & Technics/Pioneer handle position
+  assert.equal(formatPitch(1), '0.0%');
+  assert.equal(formatPitch(1.045), '+4.5%');
+  assert.equal(formatPitch(0.92), '-8.0%');
+  near(pitchHandlePos(1, 16), 0.5);
+  near(pitchHandlePos(1.16, 16), 1);
+  near(pitchHandlePos(0.84, 16), 0);
+
+  // BPM & phase offset
+  assert.equal(formatBpm(128.44), '128.4');
+  assert.equal(formatBpm(null), '---.-');
+  near(phaseOffsetFrac(0), 0);
+  near(phaseOffsetFrac(20, 40), 0.5);
+  near(phaseOffsetFrac(-80, 40), -1);
+
+  // SVG arc path
+  assert.equal(knobArcPath(-135), '');
+  assert.match(knobArcPath(0), /^M .+ A 14 14 0 0 1 /);
+});
+
+test('Normalizer.deckTelemetry reads live fade, EQ, lowpass, and VU values', () => {
+  const norm = new Normalizer({});
+  const audio = { paused: false };
+  const buf = new Float32Array(8192).fill(0.25);
+  norm.decks.set(audio, {
+    fade: { gain: { value: 0.75 } },
+    bass: { gain: { value: -26 } },
+    mid: { gain: { value: -4.5 } },
+    high: { gain: { value: -2 } },
+    lowpass: { frequency: { value: 4200 } },
+    full: { getFloatTimeDomainData(out) { out.set(buf); } },
+    fullBuffer: new Float32Array(8192)
+  });
+  const tel = norm.deckTelemetry(audio);
+  near(tel.fade, 0.75);
+  near(tel.bass, -26);
+  near(tel.mid, -4.5);
+  near(tel.high, -2);
+  near(tel.lowpass, 4200);
+  assert.ok(tel.vu > 0.5 && tel.vu <= 1, `expected musical VU reading, got ${tel.vu}`);
+
+  audio.paused = true;
+  assert.equal(norm.deckTelemetry(audio).vu, 0);
+  assert.equal(norm.deckTelemetry({}), null);
+});
+
+test('player.djSnapshot reports live dual-deck telemetry and triggerMixNow launches a transition immediately when prepared', t => {
+  let id = 0;
+  const timers = new Map();
+  t.mock.method(globalThis, 'setInterval', fn => { timers.set(++id, fn); return id; });
+  t.mock.method(globalThis, 'setTimeout', fn => { timers.set(++id, fn); return id; });
+  t.mock.method(globalThis, 'clearInterval', k => timers.delete(k));
+  t.mock.method(globalThis, 'clearTimeout', k => timers.delete(k));
+
+  saveSettings({ autoMix: true, transitionStyle: 'beatmatch', beatmatchMaxStretch: 0.14, beatmatchDualRamp: true, djDockAuto: true });
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    p.fading = null;
+    saveSettings({ autoMix: false, transitionStyle: 'blend', djDockAuto: true });
+  });
+  cues._reset(); mixmemory.reset(); mixlearn.reset();
+
+  const a = { id: 701, title: 'Deck A Track', duration: 220000, genre: 'House' };
+  const b = { id: 702, title: 'Deck B Track', duration: 220000, genre: 'House' };
+  p.queue = [a, b]; p.index = 0; p.active = 0; p.loadId = 3;
+  const [outDeck, inDeck] = p.decks;
+  for (const deck of p.decks) {
+    Object.assign(deck.audio, {
+      readyState: 4, paused: false, seeking: false, duration: 220, playbackRate: 1, currentTime: 40,
+      buffered: { length: 1, start: () => 0, end: () => 220 },
+      pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); },
+      removeAttribute() {}, load() {}
+    });
+  }
+  outDeck.track = a; inDeck.track = b;
+  p.normalizer = {
+    ctx: { currentTime: 20 }, addDeck: () => true,
+    startDropCut: () => true, clearDropCut() {}, clearEchoOut() {},
+    setFade() {}, fadeDeck() {}, holdBass() {}, swapBass() {},
+    setActive() {}, startTrack() {}, holdFade() {}, setEqualizer() {},
+    sweepLowpass() {}, holdLowpass() {}, clearLowpass() {}
+  };
+  t.mock.method(p, 'updateMediaSession', () => {});
+  t.mock.method(p, 'saveSession', () => {});
+  t.mock.method(p, 'startListening', () => {});
+  t.mock.method(p, 'notify', () => {});
+  t.mock.method(p.beats, 'grid', () => null);
+  t.mock.method(p, 'waveformOf', () => Promise.resolve(null));
+
+  const gA = { bpm: 122, period: 60 / 122, offset: 0, downbeat: 0, confidence: 0.9, phrase: true };
+  const gB = { bpm: 132, period: 60 / 132, offset: 0, downbeat: 0, confidence: 0.9, phrase: true };
+  mixmemory.learn(a.id, { grid: gA, beatToEnd: true });
+  mixmemory.learn(b.id, { grid: gB, beatToEnd: true });
+
+  const before = p.djSnapshot();
+  assert.equal(before.state, 'standby');
+  assert.equal(before.canMixNow, true);
+  assert.equal(before.deckA.track.id, 701);
+  assert.equal(before.deckB.track.id, 702);
+  near(before.deckA.liveBpm, 122, 0.1);
+
+  // Pre-stage next track and trigger Mix Now
+  p.prepared = {
+    loadId: p.loadId, from: 0, auto: true, track: b, stream: { track: {} },
+    preroll: { deck: inDeck, track: b, done: true, grid: gB, startAt: 0 }
+  };
+  assert.equal(p.triggerMixNow(), true);
+  assert.ok(p.fading, 'Mix now immediately launched the beatmatched crossfade');
+
+  const during = p.djSnapshot();
+  assert.equal(during.state, 'mixing');
+  assert.equal(during.bridging, true);
+  assert.equal(during.styleLabel, 'Seamless DJ');
+  assert.equal(during.deckA.role, 'outgoing');
+  assert.equal(during.deckB.role, 'incoming');
+
+  // Finish fade -> enters gliding state
+  p.finishFade(p.fading);
+  const after = p.djSnapshot();
+  assert.equal(after.state, 'gliding');
+  assert.ok(after.glide && after.glide.remainingSec > 0);
+});
+
+test('transition-tab stays suppressed when the DJ Dock or DJ Booth is active', () => {
+  let mounted = false;
+  const view = {
+    mount() { mounted = true; },
+    unmount() { mounted = false; },
+    reveal() {}, conceal() {}, setSong() {}, setStyle() {}, setCurves() {}, setProgress() {}
+  };
+  const listeners = {};
+  const fakePlayer = {
+    fading: { style: 'blend', seconds: 16, progress: 0.2, startedAt: null },
+    normalizer: { ctx: { currentTime: 0 } },
+    on(ev, fn) { listeners[ev] = fn; return () => delete listeners[ev]; }
+  };
+  const tab = createTransitionTab(fakePlayer, view, { slides: () => false, frame: () => 0 });
+  document.documentElement.setAttribute('data-dj-dock', '');
+  listeners.transition({ phase: 'start', from: { title: 'A' }, to: { title: 'B' } });
+  assert.equal(mounted, false, 'transition tab does not overlap open DJ Dock');
+  document.documentElement.attributes.delete('data-dj-dock');
+
+  document.documentElement.setAttribute('data-dj-booth', '');
+  listeners.transition({ phase: 'start', from: { title: 'A' }, to: { title: 'B' } });
+  assert.equal(mounted, false, 'transition tab does not overlap DJ Booth');
+  document.documentElement.attributes.delete('data-dj-booth');
+  tab.destroy();
+});
+
+test('djDockAuto setting persists cleanly', () => {
+  saveSettings({ djDockAuto: false });
+  assert.equal(settings.djDockAuto, false);
+  saveSettings({ djDockAuto: true });
+  assert.equal(settings.djDockAuto, true);
+});

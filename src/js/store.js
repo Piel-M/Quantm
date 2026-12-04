@@ -150,6 +150,7 @@ const defaults = {
   beatmatchMaxStretch: DEFAULT_MAX_BRIDGE,   // Seamless DJ: max tempo bridge (+/-8% to +/-16%)
   beatmatchGlide: DEFAULT_GLIDE_PROFILE,     // Seamless DJ: tempo return speed (slow | balanced | brisk)
   beatmatchDualRamp: true,                   // Seamless DJ: dual-deck synchronized tempo ramp during blend
+  djDockAuto: true,                          // Auto-open the live Serato-style DJ Deck during transitions
   transitionTab: true,      // a small tab drops in during a transition and shows the fades (transition-tab.js)
   mixOrder: false,          // shuffle orders songs so each blends into the next (needs autoMix; mixorder.js)
   ...VISUALIZER_DEFAULTS
@@ -163,6 +164,7 @@ settings.transitionStyle = transitionStyles().includes(settings.transitionStyle)
 settings.beatmatchMaxStretch = normalizeBridgeStretch(settings.beatmatchMaxStretch);
 settings.beatmatchGlide = normalizeGlideProfile(settings.beatmatchGlide);
 settings.beatmatchDualRamp = settings.beatmatchDualRamp !== false;
+settings.djDockAuto = settings.djDockAuto !== false;
 // 1.2.2-dev.3 saved 'auto' as the default; smooth blend is the default now unless 'auto' was picked on purpose
 if (savedSettings?.transitionStyle === 'auto' && !savedSettings.transitionStyleChosen) settings.transitionStyle = 'blend';
 
@@ -171,6 +173,7 @@ export function saveSettings(patch) {
   if ('beatmatchMaxStretch' in patch) patch = { ...patch, beatmatchMaxStretch: normalizeBridgeStretch(patch.beatmatchMaxStretch) };
   if ('beatmatchGlide' in patch) patch = { ...patch, beatmatchGlide: normalizeGlideProfile(patch.beatmatchGlide) };
   if ('beatmatchDualRamp' in patch) patch = { ...patch, beatmatchDualRamp: !!patch.beatmatchDualRamp };
+  if ('djDockAuto' in patch) patch = { ...patch, djDockAuto: !!patch.djDockAuto };
   if (patch.eq) patch = { ...patch, eq: normalizeEqualizer(patch.eq) };
   Object.assign(settings, patch);
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));

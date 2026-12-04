@@ -1,0 +1,723 @@
+/* Live Serato-style DJ Deck Dock (Option A) & Full Booth View (Option B).
+   Adapts cleanly to all Quantm themes (dark & light) and layout modes (sidebar, top/bottom/side playerbar). */
+
+:root {
+  --dj-a: #38bdf8;
+  --dj-b: #ff6b2b;
+  --dj-good: #22c55e;
+  --dj-warn: #f59e0b;
+  --dj-bad: #ef4444;
+  --dj-well: #090d14;
+  --dj-knob-cap: #19202c;
+}
+
+/* ---- Option A: Slide-up floating dock above player bar ---- */
+.dj-dock {
+  position: fixed;
+  z-index: 45;
+  left: calc(var(--dj-l, 0px) + 14px);
+  right: calc(var(--dj-r, 0px) + 14px);
+  bottom: calc(var(--player-h, 76px) + 10px);
+  max-width: 1080px;
+  margin: 0 auto;
+  opacity: 0;
+  transform: translateY(20px);
+  pointer-events: none;
+  transition: opacity .22s ease, transform .26s cubic-bezier(.2, .85, .25, 1);
+}
+.dj-dock[hidden] { display: none; }
+.dj-dock.open { opacity: 1; transform: translateY(0); pointer-events: auto; }
+html[data-nav="sidebar"] .dj-dock { --dj-l: var(--nav-w, 210px); }
+html[data-side-player] .dj-dock { --dj-r: var(--side-w, 300px); bottom: 12px; }
+html[data-player="top"] .dj-dock { bottom: 12px; }
+html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .dj-dock { transition: none; transform: none; }
+}
+
+/* ---- Console chassis ---- */
+.dj-console {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px 12px;
+  background: color-mix(in srgb, var(--surface) 96%, #05070b);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius, 10px) + 2px);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .42), inset 0 1px 0 rgba(255, 255, 255, .06);
+  font-family: var(--font);
+  user-select: none;
+}
+.dj-mode-booth {
+  padding: 16px 18px 18px;
+  gap: 12px;
+  box-shadow: 0 10px 32px rgba(0, 0, 0, .25), inset 0 1px 0 rgba(255, 255, 255, .05);
+}
+
+/* ---- Header: Deck A | Serato Phase Meter | Deck B | Actions ---- */
+.dj-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(170px, 230px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+.dj-head-deck {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.dj-head-deck.deck-b { justify-content: flex-end; text-align: right; }
+.dj-head-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dj-track-title {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dj-head-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.dj-head-deck.deck-b .dj-head-sub { justify-content: flex-end; }
+.dj-badge {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 800;
+  color: #06090f;
+}
+.dj-badge.deck-a { background: var(--dj-a); }
+.dj-badge.deck-b { background: var(--dj-b); }
+.dj-bpm {
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .01em;
+}
+.dj-bpm.deck-a { color: var(--dj-a); }
+.dj-bpm.deck-b { color: var(--dj-b); }
+.dj-bpm-unit { font-size: 10px; opacity: .75; }
+.dj-key-pill, .dj-rel-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: var(--hover);
+  color: var(--text);
+}
+.dj-rel-pill[data-tone="good"] { background: rgba(34, 197, 94, .16); color: var(--dj-good); }
+.dj-rel-pill[data-tone="clash"] { background: rgba(239, 68, 68, .18); color: var(--dj-bad); }
+
+/* ---- Serato Phase Meter ---- */
+.dj-phase-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--dj-well);
+  border: 1px solid rgba(255, 255, 255, .08);
+  color: #e5e7eb;
+}
+.dj-phase-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.dj-phase-state { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dj-phase-box[data-tone="good"] .dj-phase-state { color: var(--dj-good); }
+.dj-phase-box[data-tone="warn"] .dj-phase-state { color: var(--dj-warn); }
+.dj-phase-box[data-tone="bad"] .dj-phase-state { color: var(--dj-bad); }
+.dj-phase-ms { flex: none; font-size: 10px; color: #9ca3af; font-variant-numeric: tabular-nums; }
+.dj-phase-track {
+  position: relative;
+  height: 7px;
+  display: grid;
+  grid-template-columns: 1fr 2px 1fr;
+  align-items: center;
+  background: rgba(255, 255, 255, .06);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.dj-phase-half { display: flex; height: 100%; }
+.dj-phase-half.left { justify-content: flex-end; }
+.dj-phase-half.right { justify-content: flex-start; }
+.dj-phase-center { height: 100%; background: rgba(255, 255, 255, .75); }
+.dj-phase-fill {
+  height: 100%;
+  width: 0%;
+  transition: width 60ms linear;
+  background: var(--dj-warn);
+}
+.dj-phase-box[data-tone="good"] .dj-phase-fill { background: var(--dj-good); }
+.dj-phase-box[data-tone="bad"] .dj-phase-fill { background: var(--dj-bad); }
+.dj-glide-bar {
+  height: 3px;
+  background: rgba(255, 255, 255, .1);
+  border-radius: 2px;
+  overflow: hidden;
+}
+.dj-glide-bar > span {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--dj-a), var(--dj-good));
+  transition: width 80ms linear;
+}
+
+/* ---- Header actions ---- */
+.dj-head-actions { display: flex; align-items: center; gap: 6px; }
+.dj-action-btn, .dj-icon-btn {
+  border: 1px solid var(--border);
+  background: var(--hover);
+  color: var(--text);
+  border-radius: 7px;
+  font: 600 11px/1 var(--font);
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+.dj-action-btn { padding: 6px 10px; white-space: nowrap; }
+.dj-mix-now {
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  color: var(--text);
+}
+.dj-mix-now:hover:not(:disabled) { background: var(--accent); color: var(--accent-text, #fff); border-color: var(--accent); }
+.dj-mix-now:disabled { opacity: .42; cursor: default; }
+.dj-icon-btn {
+  height: 26px;
+  min-width: 26px;
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.dj-icon-btn:hover { background: var(--hover-strong, var(--border)); }
+.dj-icon-btn.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+/* ---- Dual Parallel Waveform Scope ---- */
+.dj-scope-wrap {
+  position: relative;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, .09);
+  background: var(--dj-well);
+}
+.dj-scope {
+  display: block;
+  width: 100%;
+  height: 78px;
+}
+.dj-mode-booth .dj-scope { height: 128px; }
+.dj-scope-tags {
+  position: absolute;
+  inset: 4px auto 4px 8px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.dj-scope-tag {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(9, 13, 20, .72);
+}
+.dj-scope-tag.deck-a { color: var(--dj-a); }
+.dj-scope-tag.deck-b { color: var(--dj-b); }
+
+/* ---- Hardware Mixer Section ---- */
+.dj-mixer {
+  display: grid;
+  grid-template-columns: auto auto auto minmax(140px, 1fr) auto auto auto;
+  align-items: center;
+  justify-items: center;
+  gap: 10px;
+  padding: 6px 8px 2px;
+}
+.dj-mode-booth .dj-mixer {
+  grid-template-columns: auto auto auto auto minmax(170px, 1fr) auto auto auto auto;
+  gap: 14px;
+  padding: 10px 8px 4px;
+}
+
+/* ---- Rotary EQ & Filter Knobs ---- */
+.dj-eq-col {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 55%, var(--surface));
+  border: 1px solid var(--border);
+}
+.dj-mode-booth .dj-eq-col {
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px 10px;
+  padding: 8px 10px;
+}
+.dj-knob {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.dj-knob-svg { width: 34px; height: 34px; overflow: visible; }
+.dj-mode-booth .dj-knob-svg { width: 42px; height: 42px; }
+.dj-knob-track {
+  fill: none;
+  stroke: color-mix(in srgb, var(--text) 16%, transparent);
+  stroke-width: 2.6;
+  stroke-linecap: round;
+}
+.dj-knob-arc {
+  fill: none;
+  stroke-width: 2.8;
+  stroke-linecap: round;
+}
+.dj-knob.deck-a .dj-knob-arc { stroke: var(--dj-a); }
+.dj-knob.deck-b .dj-knob-arc { stroke: var(--dj-b); }
+.dj-knob.killed .dj-knob-arc { stroke: var(--dj-bad); opacity: .55; }
+.dj-knob-body {
+  fill: var(--dj-knob-cap);
+  stroke: rgba(255, 255, 255, .18);
+  stroke-width: 1.2;
+}
+.dj-knob.killed .dj-knob-body { stroke: rgba(239, 68, 68, .75); }
+.dj-knob-ptr {
+  stroke: #ffffff;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.dj-knob-label {
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--muted);
+  letter-spacing: .04em;
+}
+.dj-knob.killed .dj-knob-label { color: var(--dj-bad); }
+
+/* ---- Vertical Pitch & Channel Volume Faders + VU Meters ---- */
+.dj-fader-pair {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dj-vfader {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 40px;
+}
+.dj-vfader-label {
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.dj-vfader-rail {
+  position: relative;
+  width: 6px;
+  height: 54px;
+  border-radius: 3px;
+  background: var(--dj-well);
+  border: 1px solid rgba(255, 255, 255, .12);
+}
+.dj-mode-booth .dj-vfader-rail { height: 92px; }
+.dj-vfader-zero {
+  position: absolute;
+  left: -5px;
+  right: -5px;
+  top: 50%;
+  height: 1px;
+  background: rgba(255, 255, 255, .35);
+}
+.dj-vfader-fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  border-radius: 3px;
+}
+.dj-vfader.deck-a .dj-vfader-fill { background: var(--dj-a); }
+.dj-vfader.deck-b .dj-vfader-fill { background: var(--dj-b); }
+.dj-vfader-cap {
+  position: absolute;
+  left: 50%;
+  width: 20px;
+  height: 9px;
+  transform: translate(-50%, 50%);
+  border-radius: 2px;
+  background: linear-gradient(180deg, #3a4354, #1c222e);
+  border: 1px solid rgba(255, 255, 255, .28);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, .45);
+}
+.dj-vfader-pitch .dj-vfader-cap { transform: translate(-50%, -50%); }
+.dj-vfader-cap::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  right: 3px;
+  top: 50%;
+  height: 1.5px;
+  transform: translateY(-50%);
+  background: #ffffff;
+}
+.dj-vfader-val {
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+/* Segmented LED VU Meter */
+.dj-vu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 4px;
+  background: var(--dj-well);
+  border: 1px solid rgba(255, 255, 255, .08);
+}
+.dj-vu-led {
+  width: 6px;
+  height: 4px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, .08);
+}
+.dj-mode-booth .dj-vu-led { width: 8px; height: 6px; }
+.dj-vu-led.green.on { background: var(--dj-good); box-shadow: 0 0 5px rgba(34, 197, 94, .65); }
+.dj-vu-led.amber.on { background: var(--dj-warn); box-shadow: 0 0 5px rgba(245, 158, 11, .65); }
+.dj-vu-led.red.on { background: var(--dj-bad); box-shadow: 0 0 5px rgba(239, 68, 68, .75); }
+
+/* ---- Center Column: Style Badge, Countdown, Crossfader, Rating ---- */
+.dj-center-col {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+}
+.dj-style-badge {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.dj-countdown {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.dj-xfade-wrap {
+  width: 100%;
+  max-width: 190px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dj-xfade-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.dj-xfade-labels .deck-a { color: var(--dj-a); }
+.dj-xfade-labels .deck-b { color: var(--dj-b); }
+.dj-xfade-track {
+  position: relative;
+  height: 20px;
+  display: flex;
+  align-items: center;
+}
+.dj-xfade-ticks {
+  width: 100%;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--dj-well);
+  border: 1px solid rgba(255, 255, 255, .12);
+}
+.dj-xfade-handle {
+  position: absolute;
+  top: 50%;
+  left: 0%;
+  width: 14px;
+  height: 22px;
+  transform: translate(-50%, -50%);
+  border-radius: 3px;
+  background: linear-gradient(90deg, #2d3544, #404b5f, #2d3544);
+  border: 1px solid rgba(255, 255, 255, .32);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .5);
+}
+.dj-xfade-handle::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 50%;
+  width: 1.5px;
+  transform: translateX(-50%);
+  background: #ffffff;
+}
+.dj-rate-group { display: flex; gap: 6px; margin-top: 2px; }
+.dj-rate-group[hidden] { display: none; }
+.dj-rate-btn {
+  width: 26px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--hover);
+  color: var(--text);
+  cursor: pointer;
+}
+.dj-rate-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+/* ---- Full Booth Spinning Jog Platters ---- */
+.dj-platter-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.dj-platter-ring {
+  width: 136px;
+  height: 136px;
+  padding: 5px;
+  border-radius: 50%;
+  background: var(--dj-well);
+  border: 2px solid rgba(255, 255, 255, .12);
+  box-shadow: inset 0 0 14px rgba(0, 0, 0, .75);
+  transition: border-color .2s ease, box-shadow .2s ease;
+}
+.dj-platter-wrap.deck-a.active .dj-platter-ring {
+  border-color: var(--dj-a);
+  box-shadow: 0 0 18px rgba(56, 189, 248, .28), inset 0 0 12px rgba(0, 0, 0, .75);
+}
+.dj-platter-wrap.deck-b.active .dj-platter-ring {
+  border-color: var(--dj-b);
+  box-shadow: 0 0 18px rgba(255, 107, 43, .28), inset 0 0 12px rgba(0, 0, 0, .75);
+}
+.dj-platter-disc {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: radial-gradient(circle at center, #111621 0%, #111621 44%, #1a2130 45%, #0c1018 55%, #161d2b 72%, #0c1018 100%);
+  display: grid;
+  place-items: center;
+  will-change: transform;
+}
+.dj-platter-grooves {
+  position: absolute;
+  inset: 7px;
+  border-radius: 50%;
+  border: 1px dashed rgba(255, 255, 255, .14);
+}
+.dj-platter-marker {
+  position: absolute;
+  top: 7px;
+  left: 50%;
+  width: 4px;
+  height: 14px;
+  transform: translateX(-50%);
+  border-radius: 2px;
+  background: #ffffff;
+  box-shadow: 0 0 6px rgba(255, 255, 255, .75);
+}
+.dj-platter-center {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: #1f2736;
+  border: 2px solid rgba(255, 255, 255, .18);
+}
+.dj-platter-img { width: 100%; height: 100%; object-fit: cover; }
+.dj-platter-letter { font-size: 18px; font-weight: 800; color: rgba(255, 255, 255, .5); }
+.dj-platter-spindle {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e5e7eb;
+  border: 2px solid #090d14;
+}
+.dj-platter-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.dj-platter-role { font-size: 11px; font-weight: 600; color: var(--muted); }
+.dj-phrase-leds { display: flex; gap: 3px; }
+.dj-phrase-leds span {
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 700;
+  background: var(--hover);
+  color: var(--muted);
+}
+.dj-platter-wrap.deck-a .dj-phrase-leds span.on { background: var(--dj-a); color: #06090f; }
+.dj-platter-wrap.deck-b .dj-phrase-leds span.on { background: var(--dj-b); color: #06090f; }
+
+/* ---- Option B: Full DJ Booth Page (#/dj) ---- */
+.dj-booth-page {
+  max-width: 1180px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.dj-booth-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.dj-booth-title { display: flex; flex-direction: column; gap: 2px; }
+.dj-booth-title h1 { margin: 0; font-size: 22px; }
+.dj-booth-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.dj-chip-group { display: flex; flex-wrap: wrap; gap: 4px; }
+.dj-chip {
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: 600 12px/1 var(--font);
+  cursor: pointer;
+}
+.dj-chip:hover { border-color: var(--accent); }
+.dj-chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text, #fff);
+}
+
+/* Live Crate / Queue below booth */
+.dj-crate {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: var(--radius, 10px);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.dj-crate-head { display: flex; justify-content: space-between; align-items: baseline; }
+.dj-crate-head h2 { margin: 0; font-size: 15px; }
+.dj-crate-list { display: flex; flex-direction: column; gap: 4px; max-height: 360px; overflow-y: auto; }
+.dj-crate-row {
+  display: grid;
+  grid-template-columns: 28px 34px minmax(0, 1fr) auto 68px 48px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  font-family: var(--font);
+}
+.dj-crate-row:hover { background: var(--hover); }
+.dj-crate-row.current { background: rgba(56, 189, 248, .1); border-color: rgba(56, 189, 248, .35); }
+.dj-crate-row.next { background: rgba(255, 107, 43, .08); border-color: rgba(255, 107, 43, .3); }
+.dj-crate-idx { font-size: 11px; font-weight: 800; text-align: center; color: var(--muted); }
+.dj-crate-row.current .dj-crate-idx { color: var(--dj-a); }
+.dj-crate-row.next .dj-crate-idx { color: var(--dj-b); }
+.dj-crate-art {
+  width: 34px;
+  height: 34px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--hover);
+}
+.dj-crate-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.dj-crate-info { display: flex; flex-direction: column; min-width: 0; }
+.dj-crate-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dj-crate-artist { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dj-crate-note { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.dj-crate-note.good { color: var(--dj-good); }
+.dj-crate-note.warn { color: var(--dj-warn); }
+.dj-crate-bpm, .dj-crate-dur {
+  font-size: 11px;
+  color: var(--muted);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.dj-crate-empty { margin: 8px 0; }
+
+/* ---- Player bar DJ button ---- */
+.pb-dj {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.pb-dj-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: .35;
+}
+.pb-dj.live .pb-dj-dot {
+  background: var(--dj-good);
+  opacity: 1;
+  box-shadow: 0 0 8px var(--dj-good);
+  animation: djPulse 1.2s ease-in-out infinite;
+}
+@keyframes djPulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.35); opacity: .65; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pb-dj.live .pb-dj-dot { animation: none; }
+}
+
+/* ---- Responsive adjustments ---- */
+@media (max-width: 960px) {
+  .dj-head { grid-template-columns: minmax(0, 1fr) minmax(150px, 190px) auto; }
+  .dj-head-deck.deck-b { display: none; }
+  .dj-mode-booth .dj-platter-wrap { display: none; }
+  .dj-mode-booth .dj-mixer { grid-template-columns: auto auto auto minmax(120px, 1fr) auto auto auto; }
+}
+@media (max-width: 720px) {
+  .dj-mixer { gap: 6px; }
+  .dj-eq-col { grid-template-columns: repeat(2, 1fr); padding: 4px; }
+  .dj-vfader-pitch { display: none; }
+}

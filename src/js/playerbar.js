@@ -10,6 +10,7 @@ import { isExternal, isExternalId } from './sources.js';
 import { getCues, cueEvents } from './cues.js';
 import { createMixRate } from './mixrate.js';
 import { createQueuePanel } from './queue-panel.js';
+import { getDjDock, onDjDockChange } from './dj-deck.js';
 
 export function mountPlayerBar(root, { offline = false } = {}) {
   // the placeholder icon only shows in the side panel, when the track has no cover
@@ -68,6 +69,23 @@ export function mountPlayerBar(root, { offline = false } = {}) {
   const syncEq = () => { eqBtn.classList.toggle('active', settings.eq.enabled); eqBtn.setAttribute('aria-pressed', String(settings.eq.enabled)); };
   store.on('settings', syncEq);
   syncEq();
+  const djBtn = h('button.pb-speed.pb-dj', { title: 'DJ Deck (D)', 'aria-label': 'DJ Deck', onclick: (e) => {
+    e.stopPropagation();
+    if (document.documentElement.hasAttribute('data-dj-booth')) location.hash = '#/home';
+    else getDjDock()?.toggle();
+  } }, h('span.pb-dj-dot', { 'aria-hidden': 'true' }), 'DJ');
+  const syncDj = () => {
+    const dock = getDjDock();
+    const open = !!(dock?.isOpen?.() || document.documentElement.hasAttribute('data-dj-booth'));
+    const live = !!(player.fading || player.tempoRelease || player.mixNowPending === player.loadId);
+    djBtn.classList.toggle('active', open);
+    djBtn.classList.toggle('live', live);
+    djBtn.setAttribute('aria-pressed', String(open));
+  };
+  onDjDockChange(syncDj);
+  player.on('transition', syncDj);
+  player.on('automix', syncDj);
+  syncDj();
   const sleep = getSleepTimer(player, toast);
   const sleepLabel = h('span.pb-sleep-label');
   const sleepBtn = h('button.icon-btn.pb-sleep', { title: 'Sleep timer', 'aria-label': 'Sleep timer', onclick: (e) => {
@@ -118,7 +136,7 @@ export function mountPlayerBar(root, { offline = false } = {}) {
     repeatBtn
   );
   const pbCenter = h('div.pb-center', controls, progressRow);
-  const pbRight = h('div.pb-right', moreBtn, speedBtn, eqBtn, sleepBtn, queueBtn, volIcon, volume);
+  const pbRight = h('div.pb-right', moreBtn, speedBtn, eqBtn, djBtn, sleepBtn, queueBtn, volIcon, volume);
   const bar = h('footer.playerbar.idle', pbLeft, pbCenter, pbRight);
 
   // --- side layout ------------------------------------------------------------
@@ -159,13 +177,13 @@ export function mountPlayerBar(root, { offline = false } = {}) {
     slots.progress.append(progressRow);
     slots.controls.append(controls);
     slots.volume.append(volIcon, volume);
-    slots.buttons.append(speedBtn, eqBtn, sleepBtn, queueBtn);
+    slots.buttons.append(speedBtn, eqBtn, djBtn, sleepBtn, queueBtn);
     mixRow.append(mixRateEl); // in the Auto mix strip, after the tempo and countdown
   };
   const dockBar = () => {
     pbLeft.append(art, pbText, likeSlot, addBtn, mixRateEl);
     pbCenter.prepend(controls, progressRow);
-    pbRight.prepend(moreBtn, speedBtn, eqBtn, sleepBtn, queueBtn, volIcon, volume);
+    pbRight.prepend(moreBtn, speedBtn, eqBtn, djBtn, sleepBtn, queueBtn, volIcon, volume);
   };
   // the panel starts right under the top bar, wherever the theme puts its bottom edge
   // (Liquid floats the bar with margins, Tiling adds a gap and borders)
@@ -178,7 +196,7 @@ export function mountPlayerBar(root, { offline = false } = {}) {
     if (want === docked) { measureTop(); return; }
     // moving or hiding a focused control would drop keyboard focus: put it back afterwards
     const focused = document.activeElement;
-    const keepFocus = focused && focused !== document.body && [art, pbText, likeSlot, repostSlot, addBtn, moreBtn, controls, progressRow, volIcon, volume, speedBtn, eqBtn, sleepBtn, queueBtn, mixRateEl].some(el => el.contains(focused));
+    const keepFocus = focused && focused !== document.body && [art, pbText, likeSlot, repostSlot, addBtn, moreBtn, controls, progressRow, volIcon, volume, speedBtn, eqBtn, djBtn, sleepBtn, queueBtn, mixRateEl].some(el => el.contains(focused));
     docked = want;
     side.hidden = !docked;
     document.documentElement.toggleAttribute('data-side-player', docked);

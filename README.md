@@ -22,6 +22,8 @@ A sleek, themeable SoundCloud desktop client for Windows, macOS and Linux.
 **Listening**
 
 - **Auto mix.** DJ-style transitions, off by default (Settings → Auto mix). Quantm finds each song's tempo and beat, starts the next song on the beat, matches tempos (half and double time too), and hands over the bass, mids and highs like a DJ with a mixer. Once a song has been heard, mixes start and end on whole phrases (8, 16 or 32 bars). Songs without a clear beat get a normal blend.
+- **Seamless DJ (Beatmatch & Tempo Glide).** Select **Seamless DJ** under Settings → Auto mix → Transition style for true DJ beatmatching: a 33 Hz PI phase-locked loop (PLL) with silent pre-fade startup-latency re-snap keeps kicks locked within milliseconds, a **dual-deck tempo bridge** stretches both decks smoothly in lockstep across wider BPM gaps (up to ±16%, configurable 8–16%, plus half/double-time) over full 16-bar blends (up to 36 s), and after the outgoing song leaves, the incoming song glides imperceptibly back to its native BPM along a C¹/C² Hermite/smootherstep curve that pauses cleanly if you pause playback.
+- **Live Serato-style DJ Deck & Booth.** Watch every transition happen live with real Web Audio telemetry — dual parallel scrolling waveforms with beatgrids and bar-1 downbeat markers, animated 3-band EQ (`HI`/`MID`/`LOW`) and low-pass filter rotary knobs, motorized channel & pitch faders, crossfader, segmented LED VU meters, a Serato phase-alignment meter, and a **Mix now** trigger. Works with every theme as a slide-up **DJ Dock** (click **DJ** in the player bar, press `D`, or let it auto-open during transitions and tempo glides) and expands into a full-screen **DJ Booth** (`#/dj`) with spinning jog platters, 4-beat phrase LEDs, and your live queue crate.
 - **Smarter endings.** Quantm also reads each song's key (clashing keys get a shorter blend), keeps two singers from overlapping, and when a song ends abruptly it loops the last clean bars or adds an echo so the next song can come in. These work best once Quantm has heard a song before.
 - **Genre-aware transitions.** Set Settings → Auto mix → Transition style to Auto and Quantm picks one to fit the pair: a quick cut for hip-hop, a double drop for drum and bass or dubstep, a slow filter fade for deep house and ambient, or a drop cut for energetic electronic songs. Smooth blend stays the default.
 - **Auto mix learns.** It remembers every song it plays (tempo, beat, where the drums come in, where the outro starts) so later mixes go over the real outro. It also learns your taste: keeping a song nudges future mixes toward that style, and the thumbs up or down that appears after a mix teaches it what you liked, separately for each genre family and tempo range. Reset it any time in Settings → Auto mix.
@@ -64,7 +66,7 @@ A sleek, themeable SoundCloud desktop client for Windows, macOS and Linux.
 - **Resume where you left off.** Reopen the app to your last song, queue and position, paused.
 - **Automatic updates.** The installer version downloads new releases in the background and installs them when you restart or close Quantm. The portable and Linux .deb versions tell you when a new version is out. Turn automatic downloads off in Settings → About.
 - **Media keys and system controls.** Use your keyboard's media keys and the Windows and macOS media controls. Desktop notifications show when a new track starts.
-- **Keyboard shortcuts.** Space to play or pause, arrows to seek, Ctrl+arrows to skip or change volume, M to mute, L to like, S to shuffle, R to repeat, Ctrl+F or Ctrl+K to search, Alt+arrows, Ctrl/Cmd+[ and ], your mouse's side buttons or a Mac trackpad swipe to go back and forward, and `Shift+<` / `Shift+>` for speed.
+- **Keyboard shortcuts.** Space to play or pause, arrows to seek, Ctrl+arrows to skip or change volume, M to mute, L to like, S to shuffle, R to repeat, D to toggle the live DJ Deck, Ctrl+F or Ctrl+K to search, Alt+arrows, Ctrl/Cmd+[ and ], your mouse's side buttons or a Mac trackpad swipe to go back and forward, and `Shift+<` / `Shift+>` for speed.
 
 **Make it yours**
 
@@ -164,6 +166,9 @@ src/
     app.js              Startup, login screen, app shell, keyboard shortcuts
     api.js              SoundCloud api-v2 client
     player.js           Audio playback, queue and HLS streams
+    automix.js          Beat watcher, phrase planning and PI phase-locked BeatLock
+    beatmatch.js        Seamless DJ dual-deck tempo bridge, C2/Hermite glide and phase re-snap
+    dj-deck.js          Serato-style live DJ console (slide-up dock & full booth renderer)
     playerbar.js        The player bar at the bottom of the window
     store.js            App state: likes, playlists, following and more
     theme.js            Theme engine: presets, custom colors, import and export
@@ -171,9 +176,10 @@ src/
     ui.js               Shared UI components
     dom.js              Small DOM helpers
     icons.js            Icon set
-    views/              One module per page (home, feed, library, search, ...)
+    views/              One module per page (home, feed, library, dj, search, ...)
   styles/
     app.css             Base styles, layout and theme variables
+    dj-deck.css         Live DJ Dock and full DJ Booth hardware styles
     views/              Styles for each page
 ```
 

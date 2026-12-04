@@ -66,6 +66,8 @@ const paths = {
   compass: '<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/>',
   image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="1.6"/><path d="m21 15-5-5L5 21"/>',
   copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
+  turntable: '<rect x="2" y="4" width="20" height="16" rx="2.5"/><circle cx="10" cy="12" r="5"/><circle cx="10" cy="12" r="1.5" fill="currentColor"/><path d="M18.5 8v5.5l-2 2.5"/>',
+  expand: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
   logo: '<path d="M12.9 16.9A6.4 6.4 0 1 1 17.1 12.5" stroke-width="2.2"/><path d="M14 15.8h1.7l1-2.4 1.2 5.5 1-3.4.8 1h1.6" stroke-width="1.8"/>'
 };
 

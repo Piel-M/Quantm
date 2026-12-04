@@ -474,6 +474,31 @@ export class Normalizer {
   }
 
   /**
+   * Live mixer telemetry for one deck (used by the Serato-style DJ Deck):
+   * { fade: 0..1, bass: -26..0 dB, mid: -12..0 dB, high: -14..0 dB, lowpass: Hz, vu: 0..1 }.
+   * Reads the real automated Web Audio AudioParam values directly; returns null if the deck has no graph.
+   */
+  deckTelemetry(audio) {
+    const deck = this.decks.get(audio);
+    if (!deck) return null;
+    const fade = Number.isFinite(deck.fade?.gain?.value) ? Math.max(0, Math.min(1, deck.fade.gain.value)) : 1;
+    const bass = Number.isFinite(deck.bass?.gain?.value) ? deck.bass.gain.value : 0;
+    const mid = Number.isFinite(deck.mid?.gain?.value) ? deck.mid.gain.value : 0;
+    const high = Number.isFinite(deck.high?.gain?.value) ? deck.high.gain.value : 0;
+    const lowpass = Number.isFinite(deck.lowpass?.frequency?.value) ? deck.lowpass.frequency.value : FILTER_OPEN;
+    let vu = 0;
+    if (audio && !audio.paused && fade > 0.005) {
+      deck.full.getFloatTimeDomainData(deck.fullBuffer);
+      let sum = 0;
+      for (let i = FULL_FFT - LEVEL_SAMPLES; i < FULL_FFT; i++) sum += deck.fullBuffer[i] * deck.fullBuffer[i];
+      const rms = Math.sqrt(sum / LEVEL_SAMPLES) * fade;
+      const db = 20 * Math.log10(Math.max(rms, 1e-5));
+      vu = Math.max(0, Math.min(1, (db + 48) / 44));
+    }
+    return { fade, bass, mid, high, lowpass, vu };
+  }
+
+  /**
    * The deck's current spectrum for key detection (keys.js): { db, sampleRate, fftSize }, db in decibels
    * per FFT bin. The same object and array are refilled on every call; null when the deck has no graph.
    */

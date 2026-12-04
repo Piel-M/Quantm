@@ -5,7 +5,7 @@ import { offline } from './offline.js';
 import { Emitter, artwork } from './dom.js';
 import { store, settings, saveSettings } from './store.js';
 import { toast } from './ui.js';
-import { Normalizer } from './normalizer.js';
+import { Normalizer, fadeLevel, bassLevel, eqLevels } from './normalizer.js';
 import { applyCurve } from './transition-model.js';
 import { BeatWatcher, BeatLock, KeyListener, ANALYZE_SECONDS, ANALYZE_MAX_SECONDS, MAX_MIX_SECONDS, matchTempo, alignedStart, mixSeconds, memoryGrid, phraseMix, labBlendStart, shortenForClash, PHRASE_LEAD, LONG_MIX_SECONDS, LONG_MIX_STRETCH, longBlendFits, longPhraseMix } from './automix.js';
 import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, normalizeGlideProfile } from './beatmatch.js';
@@ -20,7 +20,7 @@ import * as mixpairs from './mixpairs.js';
 import { phaseError, inspectDrop, tempoOptions, orientGrid } from './beats.js';
 import { planStyle, futureWindow, rollSchedule, dropPhase, confident } from './dropcut.js';
 import * as lab from './lab.js';
-import { genreTransition, mellowHint, doubleDropPlan, quickCutOptions, QUICK_CUT_BEATS, FILTER_MAX_SECONDS } from './transitions.js';
+import { genreTransition, mellowHint, doubleDropPlan, quickCutOptions, QUICK_CUT_BEATS, FILTER_MAX_SECONDS, FILTER_OPEN, lowpassHz, styleName } from './transitions.js';
 import { licenseXhrSetup } from './drm.js';
 import { isExternal, isAudius, isBandcamp, sourceLabel, audiusStreamUrl } from './sources.js';
 
@@ -79,6 +79,7 @@ class Player extends Emitter {
     this._ratingShown = null;   // the outcome the thumbs control is showing for
     this.mixLog = [];           // Auto mix activity, newest first (Settings → Auto mix shows it live)
     this.mixAt = null;          // Auto mix: { loadId, at } media time the planned mix starts
+    this.mixNowPending = null;  // loadId when the user clicked "Mix now" in the DJ Deck
     this.labPick = null;        // Lab DJ: { loadId, recipe, tier, family, tempo } for the current song's ending, or { loadId, none }
     setInterval(() => this.feedMemory(), 1000);
 
@@ -417,6 +418,7 @@ class Player extends Emitter {
     if (!track) return;
     if (autoplay && this.restoredContext) this.finishRestore(); // Next / jump / a new song count as the first play
     const loadId = ++this.loadId;
+    this.mixNowPending = null;
     this.cutFade();
     this.stopLock();
     if (this.mixOutcome && this.mixOutcome.trackId !== track.id) { clearTimeout(this.mixOutcome.timer); this.mixOutcome = null; }
@@ -701,6 +703,184 @@ class Player extends Emitter {
   }
 
   get autoMix() { return settings.autoMix === true && !!this.normalizer.ctx; }
+
+  /**
+   * Rich real-time snapshot for the Serato-style DJ Deck & Booth (dj-deck.js).
+   * Always maps Deck A = outgoing / currently playing track, Deck B = incoming / up-next track,
+   * pulling live Web Audio EQ/fade/filter/VU values directly from normalizer.deckTelemetry().
+   */
+  djSnapshot() {
+    const f = this.fading;
+    const L = this.lock || this.tempoRelease;
+    const activeLock = !!(L && L.timer);
+    const gliding = !!(L && !L.timer && L.glide);
+    const pre = this.prepared?.loadId === this.loadId ? this.prepared.preroll : null;
+    const upcoming = (this.prepared?.loadId === this.loadId && this.prepared.track) ||
+      this.queue[this.index + 1] || (this.repeat === 'all' && this.queue.length > 1 ? this.queue[0] : null);
+
+    const trackA = f ? f.from : this.current;
+    const trackB = f ? f.to : upcoming;
+    const audioA = f ? f.outgoing.audio : this.audio;
+    const audioB = f ? f.incoming.audio : (pre?.deck?.track === trackB ? pre.deck.audio : null);
+
+    // Warm SoundCloud waveforms lazily once per track so the dual-waveform scope has real peaks
+    if (trackA && this.waveSamples.get(trackA.id) === undefined) this.waveformOf(trackA);
+    if (trackB && this.waveSamples.get(trackB.id) === undefined) this.waveformOf(trackB);
+    const waveOf = track => {
+      const w = track ? this.waveSamples.get(track.id) : null;
+      return Array.isArray(w) ? w : null;
+    };
+
+    const progress = f ? this.fadeProgress(f) : 0;
+    const telFor = (audio, isIncoming) => {
+      const live = audio && typeof this.normalizer?.deckTelemetry === 'function' ? this.normalizer.deckTelemetry(audio) : null;
+      if (live) return live;
+      if (f) {
+        const shape = isIncoming ? f.shapeIn : f.shapeOut;
+        const fade = fadeLevel(isIncoming, progress, shape);
+        const bass = f.bass ? bassLevel(isIncoming, progress, f.bassWidth, f.bassOpts?.bassCenter ?? f.bassOpts?.center ?? 0.5, !!f.bassOpts?.keepBoth) : 0;
+        const eq = f.bass ? eqLevels(isIncoming, progress, f.bassOpts?.eq ?? 0, f.bassOpts?.center ?? 0.5, f.bassOpts?.midHold) : { mid: 0, high: 0 };
+        const lowpass = !isIncoming && f.filter ? lowpassHz(progress) : FILTER_OPEN;
+        return { fade, bass, mid: eq.mid, high: eq.high, lowpass, vu: !audio?.paused ? fade * 0.55 : 0 };
+      }
+      return { fade: isIncoming ? 0 : 1, bass: 0, mid: 0, high: 0, lowpass: FILTER_OPEN, vu: !isIncoming && !audio?.paused ? 0.55 : 0 };
+    };
+
+    const telA = telFor(audioA, false);
+    const telB = telFor(audioB, true);
+    const rateA = audioA?.playbackRate || this.rate || 1;
+    const rateB = audioB?.playbackRate || this.rate || 1;
+
+    const structA = trackA ? this.structureOf(trackA.id) : null;
+    const structB = trackB ? this.structureOf(trackB.id) : null;
+    const gridA = f ? (L?.match?.gridOut || this.mixPlan?.grid || structA?.grid) :
+      (this.mixPlan?.loadId === this.loadId && this.mixPlan.grid) || structA?.grid ||
+      (trackA && this.beats.isWatching(audioA) ? orientGrid(this.beats.grid(audioA, 20, structA?.grid?.bpm), tempoOptions(trackA, structA?.grid?.bpm)) : null);
+    const gridB = f ? (L?.match?.gridIn || structB?.grid) : (pre?.grid || structB?.grid);
+
+    const nativeBpmA = gridA?.bpm || (trackA ? this.mixFeatures(trackA)?.bpm : null) || null;
+    const nativeBpmB = (f && L?.bridge?.nativeBpmIn) || gridB?.bpm || (trackB ? this.mixFeatures(trackB)?.bpm : null) || null;
+    const keyA = trackA ? this.keyOf(trackA) : null;
+    const keyB = trackB ? this.keyOf(trackB) : null;
+    const keyRel = trackA && trackB ? this.keyRelationTo(trackB, trackA) : null;
+
+    const ahead = activeLock ? phaseError(L.match.gridOut, L.outgoing.currentTime, L.match.gridIn, L.incoming.currentTime) : 0;
+    const phaseMs = activeLock && Number.isFinite(ahead) ? ahead * L.match.gridOut.period / (L.outgoing.playbackRate || 1) * 1000 : null;
+    const durA = isFinite(audioA?.duration) && audioA.duration > 0 ? audioA.duration : ((trackA?.duration || 0) / 1000);
+    const durB = isFinite(audioB?.duration) && audioB.duration > 0 ? audioB.duration : ((trackB?.duration || 0) / 1000);
+    const mixInSec = !f && this.mixAt?.loadId === this.loadId && audioA ? Math.max(0, (this.mixAt.at - audioA.currentTime) / rateA) : null;
+
+    const state = f ? 'mixing' : gliding ? 'gliding' : (pre && !pre.done) || this.mixNowPending === this.loadId ? 'preroll' : this.autoMix ? 'standby' : 'off';
+    const crossfader = f ? (telA.fade + telB.fade > 1e-4 ? telB.fade / (telA.fade + telB.fade) : progress) : 0;
+    const swapCenter = f?.bass ? (f.bassOpts?.bassCenter ?? f.bassOpts?.center ?? 0.5) : 0.5;
+
+    return {
+      state,
+      autoMix: this.autoMix,
+      style: settings.transitionStyle || 'blend',
+      styleLabel: f ? styleName(f.style, f.lab?.recipe?.id, f.genre) :
+        (isBeatmatchStyle(settings.transitionStyle) ? 'Seamless DJ' : styleName(settings.transitionStyle === 'dropcut' ? 'dropcut' : 'blend')),
+      reason: f?.reason || null,
+      playing: this.playing,
+      progress,
+      seconds: f?.seconds || 0,
+      remainingSec: f ? Math.max(0, f.seconds * (1 - progress)) : 0,
+      crossfader,
+      bassSwapCenter: swapCenter,
+      bassSwapped: !!(f?.bass && progress >= swapCenter),
+      phaseMs,
+      locked: activeLock && phaseMs != null && Math.abs(phaseMs) < 10,
+      bridging: !!(activeLock && L.bridge?.dualRamp),
+      bridge: f?.bridge || L?.bridge || null,
+      glide: L?.glideInfo ? { ...L.glideInfo } : null,
+      keyRelation: keyRel,
+      mixInSec,
+      mixNowPending: this.mixNowPending === this.loadId,
+      canMixNow: !f && !!this.current && !!upcoming && this.mixNowPending !== this.loadId,
+      rateable: !!this.mixRating,
+      deckA: {
+        track: trackA,
+        time: audioA?.currentTime || 0,
+        duration: durA,
+        rate: rateA,
+        nativeBpm: nativeBpmA,
+        liveBpm: nativeBpmA ? nativeBpmA * rateA : null,
+        grid: gridA,
+        key: keyA ? { camelot: camelot(keyA), name: keyName(keyA) } : null,
+        telemetry: telA,
+        waveform: waveOf(trackA),
+        playing: !!audioA && !audioA.paused,
+        role: f ? 'outgoing' : 'on-air'
+      },
+      deckB: {
+        track: trackB,
+        time: audioB?.currentTime || pre?.staged || 0,
+        duration: durB,
+        rate: rateB,
+        nativeBpm: nativeBpmB,
+        liveBpm: nativeBpmB ? nativeBpmB * rateB : null,
+        grid: gridB,
+        key: keyB ? { camelot: camelot(keyB), name: keyName(keyB) } : null,
+        telemetry: telB,
+        waveform: waveOf(trackB),
+        playing: !!audioB && !audioB.paused,
+        role: f ? 'incoming' : pre && !pre.done ? 'preroll' : trackB ? 'queued' : 'empty'
+      }
+    };
+  }
+
+  /**
+   * Trigger a live Auto mix transition into the next queued track right now (used by the DJ Deck "Mix now" button).
+   * Prepares & pre-rolls the next song if needed, then launches the beat-matched blend immediately.
+   */
+  triggerMixNow() {
+    if (this.fading || this.loading || !this.current) return false;
+    const upcoming = this.queue[this.index + 1] || (this.repeat === 'all' && this.queue.length > 1 ? this.queue[0] : null);
+    if (!upcoming) {
+      toast('Add a next track to the queue to mix now');
+      return false;
+    }
+    if (settings.autoMix !== true) saveSettings({ autoMix: true });
+    if (!this.normalizer.ctx) this.normalizer.init();
+    const audio = this.audio;
+    const dur = this.duration;
+    const rate = audio.playbackRate || 1;
+    const left = Math.max(0, dur - audio.currentTime);
+    if (left < 3 * rate) {
+      this.next();
+      return true;
+    }
+    if (audio.paused) this.play();
+    this.beats.watch(audio);
+    const grid = this.outgoingGrid(audio, dur);
+    const bmOn = this.beatmatchActive();
+    const choice = mixlearn.choose(mixlearn.bucketFor(grid?.bpm, this.mixFamily(this.current)));
+    if (bmOn) choice.params = { ...choice.params, dj: 1, stretch: normalizeBridgeStretch(settings.beatmatchMaxStretch) };
+    const maxMix = Math.min(bmOn ? BEATMATCH_MAX_SECONDS : MAX_MIX_SECONDS, Math.max(4, (left - 1) / rate));
+    const span = Math.min(left - 0.5 * rate, mixSeconds(grid, rate, 1, maxMix));
+    this.mixPlan = {
+      loadId: this.loadId, setting: settings.transitionStyle, nextId: upcoming.id, clashKey: this.clashKey(upcoming),
+      grid, span: Math.max(4 * rate, span), at: audio.currentTime, bars: grid ? Math.round(span / (4 * grid.period)) : 0,
+      choice, checkedAt: audio.currentTime, clash: null, long: null,
+      base: { span: Math.max(4 * rate, span), at: audio.currentTime, bars: 0, phrase: false },
+      ending: { kind: 'blend' }, vocalSig: this.vocalSig(upcoming), vocals: null, lab: null
+    };
+    this.mixNowPending = this.loadId;
+    this.emit('automix');
+    const prep = this.prepared?.loadId === this.loadId ? this.prepared : null;
+    if (prep?.stream && prep.preroll?.done) {
+      this.mixNowPending = null;
+      this.startCrossfade();
+      return true;
+    }
+    if (prep?.stream && !prep.preroll) {
+      this.preroll(prep);
+    } else if (!prep) {
+      this.prepareNext();
+    }
+    this.logMix('plan', `Mix now: preparing ${quote(upcoming)}…`);
+    return true;
+  }
 
   /** Add a line to the Auto mix activity log (kind: plan, listen, mix, memory, good, bad) */
   logMix(kind, text) {
@@ -1961,6 +2141,11 @@ class Player extends Emitter {
       (window.cut - window.build + window.lead) * match.ratio : MAX_MIX_SECONDS * this.rate + 2)) : pre.startAt;
     pre.staged = staged;
     pre.deck.audio.currentTime = this.clampStart(pre.deck.audio, staged);
+    // If the user triggered "Mix now", launch the transition immediately once pre-roll finishes
+    if (this.mixNowPending === this.loadId && !this.fading && this.prepared?.preroll === pre && this.prepared.stream) {
+      this.mixNowPending = null;
+      setTimeout(() => { if (!this.fading && this.prepared?.preroll === pre) this.startCrossfade(); }, 0);
+    }
   }
 
   /** A start point inside the song (a saved mix-in point can be past the end of a 30 s preview) */
@@ -2027,6 +2212,7 @@ class Player extends Emitter {
   startCrossfade() {
     const prep = this.prepared;
     if (this.fading || !prep?.stream) return;
+    this.mixNowPending = null;
     this.prepared = null;
     // the queue may have been edited since we looked ahead; if so, look again
     const valid = prep.wrap
@@ -2698,7 +2884,7 @@ class Player extends Emitter {
     this.tempoRelease?.stop(this.rate);
     this.tempoRelease = lock;
     lock.release(() => {
-      if (this.tempoRelease === lock) this.tempoRelease = null;
+      if (this.tempoRelease === lock) { this.tempoRelease = null; this.emit('automix'); }
     }, { glideProfile: normalizeGlideProfile(settings.beatmatchGlide) });
     if (lock.glideInfo && lock.bridge) {
       const g = lock.glideInfo;
