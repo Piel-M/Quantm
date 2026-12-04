@@ -352,50 +352,84 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   const preB = kickSamplesInfo(snap.deckB?.kickSamples);
 
   // Beatgrid helper styled authentically for Serato / Rekordbox CDJ-3000 / MiniMeters
+  // Supports negative count-in measures (-4, -3, -2, -1 -> 0:00) during 15 s synchronized Pre-Cue!
   const drawBeatgrid = (deck, isDeckB, topY, laneH, shiftRealSec = 0) => {
     if (!deck.track || !(deck.grid?.period > 0)) return;
     const rate = deck.rate || 1;
     const nowTime = timeOf(deck, isDeckB);
     const period = deck.grid.period;
     const origin = finite(deck.grid.downbeat) ? deck.grid.downbeat : (deck.grid.offset || 0);
+    const allowNegative = !!deck.preCue || nowTime < 0;
+    const xZero = allowNegative ? playheadX + (((0 - nowTime) / rate) - shiftRealSec) * pxPerSec : -1;
+    if (allowNegative && xZero > 0) {
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.045)';
+      ctx.fillRect(0, topY, Math.min(cssW, xZero), laneH);
+    }
     const halfMedia = (halfWin + Math.abs(shiftRealSec)) * rate;
     const firstBeat = Math.floor((nowTime - halfMedia - origin) / period);
     const lastBeat = Math.ceil((nowTime + halfMedia - origin) / period);
     const hasBars = !!deck.grid.phrase && finite(deck.grid.downbeat);
+    const firstNonNegBar = Math.ceil((0 - origin) / (4 * period)) * 4;
     for (let b = firstBeat; b <= lastBeat; b++) {
       const beatMedia = origin + b * period;
-      if (beatMedia < 0 || (deck.duration > 0 && beatMedia > deck.duration)) continue;
+      if (beatMedia < 0 && !allowNegative) continue;
+      if (deck.duration > 0 && beatMedia > deck.duration) continue;
       const x = playheadX + (((beatMedia - nowTime) / rate) - shiftRealSec) * pxPerSec;
       if (x < -2 || x > cssW + 2) continue;
-      const isBar = hasBars && ((b % 4) + 4) % 4 === 0;
-      ctx.strokeStyle = isBar ? (mode === 'rekordbox' ? '#ef4444' : 'rgba(239, 68, 68, 0.92)') :
-        mode === 'rekordbox' ? 'rgba(255, 255, 255, 0.28)' : 'rgba(255, 255, 255, 0.16)';
+      const isNeg = beatMedia < -1e-4;
+      const isBar = isNeg
+        ? (((b - firstNonNegBar) % 4) + 4) % 4 === 0
+        : hasBars && ((b % 4) + 4) % 4 === 0;
+      ctx.strokeStyle = isNeg
+        ? (isBar ? 'rgba(250, 204, 21, 0.72)' : 'rgba(250, 204, 21, 0.20)')
+        : isBar ? (mode === 'rekordbox' ? '#ef4444' : 'rgba(239, 68, 68, 0.92)')
+          : mode === 'rekordbox' ? 'rgba(255, 255, 255, 0.28)' : 'rgba(255, 255, 255, 0.16)';
       ctx.lineWidth = isBar ? (mode === 'rekordbox' ? 1.8 : 1.5) : 1;
       ctx.beginPath();
       ctx.moveTo(x, topY + 2);
       ctx.lineTo(x, topY + laneH - 2);
       ctx.stroke();
       if (isBar) {
-        ctx.fillStyle = '#ef4444';
-        if (mode === 'rekordbox') {
-          ctx.beginPath();
-          ctx.moveTo(x - 3.5, topY + 1);
-          ctx.lineTo(x + 3.5, topY + 1);
-          ctx.lineTo(x, topY + 6.5);
-          ctx.closePath();
-          ctx.fill();
+        if (isNeg) {
+          const barNum = Math.round((b - firstNonNegBar) / 4);
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.88)';
+          ctx.font = '700 8px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillText(String(barNum), x + 3, topY + 10);
         } else {
-          ctx.fillRect(x, topY + 1, 7, 3.5);
+          ctx.fillStyle = '#ef4444';
+          if (mode === 'rekordbox') {
+            ctx.beginPath();
+            ctx.moveTo(x - 3.5, topY + 1);
+            ctx.lineTo(x + 3.5, topY + 1);
+            ctx.lineTo(x, topY + 6.5);
+            ctx.closePath();
+            ctx.fill();
+          } else {
+            ctx.fillRect(x, topY + 1, 7, 3.5);
+          }
         }
       }
+    }
+    if (allowNegative && xZero >= -2 && xZero <= cssW + 2) {
+      ctx.save();
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(xZero, topY + 1);
+      ctx.lineTo(xZero, topY + laneH - 1);
+      ctx.stroke();
+      ctx.fillStyle = '#fde047';
+      ctx.font = '700 8px ui-monospace, SFMono-Regular, monospace';
+      ctx.fillText('0:00', xZero + 3, topY + 10);
+      ctx.restore();
     }
   };
 
   // --- Style 1: Serato DJ Pro RGB | Style 2: Pioneer Rekordbox 3Band | Style 3: MiniMeters Peak+RMS ---
   // Media-time-anchored bin rendering:
-  //  - Smooth mode (default, `settings.djWaveSmooth !== false`): organic quadratic Bezier envelopes + continuous RGB gradients (0% flicker, 0% blocky steps!)
-  //  - Bars mode (`djWaveSmooth === false`): crisp media-anchored bars
-  const waveSmooth = settings.djWaveSmooth !== false && typeof ctx.clip === 'function' && typeof ctx.quadraticCurveTo === 'function';
+  //  - Default (`djWaveSmooth === false`): crisp 100 Hz media-anchored bars (0% flicker)
+  //  - Optional Smooth mode (`djWaveSmooth === true`): organic Bezier envelopes with media-anchored gradient stops
+  const waveSmooth = settings.djWaveSmooth === true && typeof ctx.clip === 'function' && typeof ctx.quadraticCurveTo === 'function';
 
   const traceSmoothEnvelope = (pts, centerY, getH) => {
     ctx.beginPath();
@@ -417,14 +451,17 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     ctx.closePath();
   };
 
-  const makeSpectrumGradient = (pts, colorOf) => {
+  const makeSpectrumGradient = (pts, colorOf, fixedStep = 1) => {
     const x0 = pts[0].x;
     const x1 = pts[pts.length - 1].x;
     const span = Math.max(1, x1 - x0);
     const grad = ctx.createLinearGradient(x0, 0, x1, 0);
-    // Up to ~120 evenly-spaced color stops across the visible span for velvety horizontal RGB flow
-    const step = Math.max(1, Math.floor(pts.length / 120));
-    for (let i = 0; i < pts.length; i += step) {
+    // Anchor color stops to absolute media bin multiples so gradient colors never shimmer while scrolling!
+    const step = Math.max(1, fixedStep);
+    grad.addColorStop(0, colorOf(pts[0]));
+    for (let i = 1; i < pts.length - 1; i++) {
+      const bin = pts[i].bin != null ? pts[i].bin : i;
+      if (bin % step !== 0) continue;
       grad.addColorStop(clamp((pts[i].x - x0) / span, 0, 1), colorOf(pts[i]));
     }
     grad.addColorStop(1, colorOf(pts[pts.length - 1]));
@@ -464,7 +501,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     }
   };
 
-  const drawSmoothLane = (pts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain) => {
+  const drawSmoothLane = (pts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain, gradStep = 1) => {
     if (pts.length < 3) return;
     ctx.save();
     ctx.beginPath();
@@ -489,7 +526,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
       ctx.fill();
     } else if (mode === 'minimeters') {
       const grad = makeSpectrumGradient(pts, p =>
-        miniMetersSpectral(p.low * (0.15 + 0.85 * bassGain), p.mid * (0.3 + 0.7 * midGain), p.high * (0.35 + 0.65 * highGain)));
+        miniMetersSpectral(p.low * (0.15 + 0.85 * bassGain), p.mid * (0.3 + 0.7 * midGain), p.high * (0.35 + 0.65 * highGain)), gradStep);
       ctx.fillStyle = grad;
       ctx.globalAlpha = alpha * 0.36;
       traceSmoothEnvelope(pts, centerY, p => Math.max(1.5, p.peak * maxAmp));
@@ -498,9 +535,9 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
       traceSmoothEnvelope(pts, centerY, p => Math.max(1, Math.min(p.peak * maxAmp, p.rms * maxAmp * 1.15)));
       ctx.fill();
     } else {
-      // Smooth Serato DJ Pro RGB: clipped Bezier envelope filled with continuous spectral RGB gradient
+      // Smooth Serato DJ Pro RGB: clipped Bezier envelope filled with continuous media-anchored RGB gradient
       const grad = makeSpectrumGradient(pts, p =>
-        seratoRgbColor(p.low * (0.12 + 0.88 * bassGain), p.mid * (0.28 + 0.72 * midGain), p.high * (0.35 + 0.65 * highGain)));
+        seratoRgbColor(p.low * (0.12 + 0.88 * bassGain), p.mid * (0.28 + 0.72 * midGain), p.high * (0.35 + 0.65 * highGain)), gradStep);
       ctx.globalAlpha = alpha;
       traceSmoothEnvelope(pts, centerY, p => Math.max(2, p.peak * maxAmp));
       ctx.fillStyle = grad;
@@ -518,7 +555,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     const centerY = topY + laneH / 2;
     const maxAmp = laneH * 0.44;
     const active = !!deck.track;
-    const alpha = !active ? 0.15 : deck.isIncoming && snap.state === 'standby' ? 0.62 : 0.52 + 0.48 * clamp(deck.telemetry?.fade ?? 1, 0, 1);
+    const alpha = !active ? 0.15 : deck.preCue ? 0.86 : deck.isIncoming && snap.state === 'standby' ? 0.62 : 0.52 + 0.48 * clamp(deck.telemetry?.fade ?? 1, 0, 1);
     const shift = isDeckB ? biasB : biasA;
     const rate = deck.rate || 1;
     const nowTime = timeOf(deck, isDeckB);
@@ -545,6 +582,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
             const x = playheadX + ((i / bands.rate - nowTime) / rate - shift) * pxPerSec;
             pts.push({
               x,
+              bin: i,
               low: bands.low[i] / 255,
               mid: bands.mid[i] / 255,
               high: bands.high[i] / 255,
@@ -558,6 +596,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
             const c = pts[Math.min(pts.length - 1, idx + 1)];
             return {
               x: p.x,
+              bin: p.bin,
               low: a.low * 0.25 + p.low * 0.5 + c.low * 0.25,
               mid: a.mid * 0.25 + p.mid * 0.5 + c.mid * 0.25,
               high: a.high * 0.25 + p.high * 0.5 + c.high * 0.25,
@@ -565,7 +604,8 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
               rms: a.rms * 0.25 + p.rms * 0.5 + c.rms * 0.25
             };
           }) : pts;
-          drawSmoothLane(smoothPts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain);
+          const gradStep = Math.max(stride, Math.round(((halfWin * 2) / 110) * bands.rate / stride) * stride);
+          drawSmoothLane(smoothPts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain, gradStep);
         } else {
           const barW = Math.max(1.4, binPx * stride + 0.35);
           for (let i = firstIdx; i <= i1; i += stride) {
@@ -607,6 +647,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
             }
             pts.push({
               x,
+              bin: i,
               low: clamp(raw * kickBoost, 0, 1),
               mid: clamp(raw * 0.72, 0, 1),
               high: clamp(raw * (0.35 + (1 - kickBoost) * 0.45), 0, 1),
@@ -614,7 +655,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
               rms: raw * 0.62
             });
           }
-          drawSmoothLane(pts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain);
+          drawSmoothLane(pts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain, 1);
         } else {
           const barW = Math.max(1.6, (secPerIdx / rate) * pxPerSec + 0.35);
           for (let i = i0; i <= i1; i++) {
@@ -651,9 +692,9 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
             if (mediaT < 0 || (deck.duration > 0 && mediaT > deck.duration)) continue;
             const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
             const raw = fallbackWaveAt(deck.grid, mediaT, deck.telemetry?.vu || 0.45);
-            pts.push({ x, low: raw * 0.6, mid: raw * 0.72, high: raw * 0.5, peak: raw, rms: raw * 0.62 });
+            pts.push({ x, bin: k, low: raw * 0.6, mid: raw * 0.72, high: raw * 0.5, peak: raw, rms: raw * 0.62 });
           }
-          drawSmoothLane(pts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain);
+          drawSmoothLane(pts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain, 3);
         } else {
           const barW = Math.max(1.6, (stepSec / rate) * pxPerSec + 0.35);
           for (let k = k0; k <= k1; k++) {
@@ -1156,7 +1197,8 @@ function makePlatter(letter, deckClass) {
         }
       }
       role.textContent = deck.role === 'on-air' ? 'On air' : deck.role === 'outgoing' ? 'Outgoing' :
-        deck.role === 'incoming' ? 'Incoming' : deck.role === 'preroll' ? 'Pre-roll' : deck.role === 'queued' ? 'Up next' : 'Empty';
+        deck.role === 'incoming' ? 'Incoming' : deck.role === 'precue' ? `Cue -${Math.max(1, Math.ceil(deck.preCueSec || 0))}s` :
+          deck.role === 'preroll' ? 'Pre-roll' : deck.role === 'queued' ? 'Up next' : 'Empty';
       el.classList.toggle('active', deck.playing);
       if (deck.playing && canAnimate) {
         // 33 1/3 RPM = 200 deg/sec, scaled by real playbackRate
@@ -1666,8 +1708,8 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
   }, st.label));
   const waveSmoothBtn = h('button.dj-wave-pill.dj-wave-smooth', {
     type: 'button',
-    title: 'Lisser les courbes des ondes (courbes organiques vs barres nettes)',
-    onclick: () => saveSettings({ djWaveSmooth: settings.djWaveSmooth === false })
+    title: 'Lisser les courbes des ondes (optionnel — barres 100 Hz par défaut)',
+    onclick: () => saveSettings({ djWaveSmooth: settings.djWaveSmooth !== true, djWaveSmoothChosen: true })
   }, 'Lisse');
   const syncWaveStyle = () => {
     const activeStyle = settings.djWaveStyle || 'serato';
@@ -1676,7 +1718,7 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
       btn.classList.toggle('active', on);
       btn.setAttribute('aria-pressed', String(on));
     });
-    const smoothOn = settings.djWaveSmooth !== false;
+    const smoothOn = settings.djWaveSmooth === true;
     waveSmoothBtn.classList.toggle('active', smoothOn);
     waveSmoothBtn.setAttribute('aria-pressed', String(smoothOn));
   };
@@ -1771,18 +1813,20 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     root.dataset.state = snap.state;
     const canAnimate = !reducedMotion();
 
-    // Deck headers + ultra-clear active side indicators (ON AIR / OUTGOING / INCOMING / NEXT)
-    const roleLabel = r => r === 'on-air' ? '● ON AIR' : r === 'outgoing' ? 'OUT' : r === 'incoming' ? 'IN' : r === 'preroll' ? 'SCAN' : r === 'queued' ? 'NEXT' : 'EMPTY';
+    // Deck headers + ultra-clear active side indicators (ON AIR / OUTGOING / INCOMING / CUE / NEXT)
+    const roleLabel = d => d.role === 'on-air' ? '● ON AIR' : d.role === 'outgoing' ? 'OUT' :
+      d.role === 'incoming' ? 'IN' : d.role === 'precue' ? `CUE -${Math.max(1, Math.ceil(d.preCueSec || 0))}s` :
+        d.role === 'preroll' ? 'SCAN' : d.role === 'queued' ? 'NEXT' : 'EMPTY';
     const isActiveA = snap.activeSide !== 'B';
     root.dataset.activeSide = snap.activeSide || 'A';
     deckAHead.classList.toggle('on-air', isActiveA || snap.deckA.role === 'incoming');
     deckBHead.classList.toggle('on-air', !isActiveA || snap.deckB.role === 'incoming');
-    rolePillA.textContent = roleLabel(snap.deckA.role);
+    rolePillA.textContent = roleLabel(snap.deckA);
     rolePillA.dataset.role = snap.deckA.role || 'empty';
-    rolePillB.textContent = roleLabel(snap.deckB.role);
+    rolePillB.textContent = roleLabel(snap.deckB);
     rolePillB.dataset.role = snap.deckB.role || 'empty';
-    scopeTagA.textContent = `DECK A · ${roleLabel(snap.deckA.role)}`;
-    scopeTagB.textContent = `DECK B · ${roleLabel(snap.deckB.role)}`;
+    scopeTagA.textContent = `DECK A · ${roleLabel(snap.deckA)}`;
+    scopeTagB.textContent = `DECK B · ${roleLabel(snap.deckB)}`;
     scopeTagA.classList.toggle('on-air', isActiveA);
     scopeTagB.classList.toggle('on-air', !isActiveA);
 
@@ -1832,6 +1876,13 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
       const target = snap.glide.targetBpm ? `${snap.glide.targetBpm.toFixed(1)} BPM` : 'native tempo';
       phaseState.textContent = `Gliding → ${target}`;
       phaseMsEl.textContent = `${snap.glide.remainingSec.toFixed(1)}s`;
+      tone = 'good';
+    } else if (snap.preCue?.active) {
+      const sec = Math.max(1, Math.ceil(snap.preCue.remSec || 0));
+      phaseState.textContent = snap.preCue.negativeBars > 0
+        ? `Pre-cue · -${snap.preCue.negativeBars} mes.`
+        : `Pre-cue sync · -${sec}s`;
+      phaseMsEl.textContent = `-${sec}s`;
       tone = 'good';
     } else if (snap.state === 'preroll') {
       phaseState.textContent = 'Pre-rolling next';

@@ -21,6 +21,7 @@ const { settings, saveSettings } = await import('../src/js/store.js');
 const { Normalizer } = await import('../src/js/normalizer.js');
 const { createTransitionTab } = await import('../src/js/transition-tab.js');
 const { render: renderDjBooth } = await import('../src/js/views/dj.js');
+const { scoreSmartMatch, pickBestSmartCandidate, computePreCueState } = await import('../src/js/beatmatch.js');
 const mixmemory = await import('../src/js/mixmemory.js');
 const mixlearn = await import('../src/js/mixlearn.js');
 const cues = await import('../src/js/cues.js');
@@ -225,11 +226,25 @@ test('player.jumpToTransition seeks right before the planned transition in Seaml
   t.mock.method(p, 'checkCrossfade', () => {});
   t.mock.method(p.beats, 'grid', () => null);
 
-  // When already planned & pre-rolled, seeks 3 s before mixAt
+  // When already planned & pre-rolled while PAUSED: seeks FIRST, resumes playback (never stays paused!), and re-checks on 'seeked'
+  p.audio.paused = true;
+  const events = {};
+  p.audio.addEventListener = (ev, fn) => { events[ev] = fn; };
+  const order = [];
+  const origSeek = p.seek.bind(p);
+  const origPlay = p.play.bind(p);
+  t.mock.method(p, 'seek', sec => { order.push('seek'); return origSeek(sec); });
+  t.mock.method(p, 'play', () => { order.push('play'); return origPlay(); });
   p.mixAt = { loadId: p.loadId, at: 208 };
   p.prepared = { loadId: p.loadId, track: b, stream: { track: {} }, preroll: { deck: p.decks[1], track: b, done: true } };
   assert.equal(p.jumpToTransition(), true);
   near(p.audio.currentTime, 205, 0.01);
+  assert.deepEqual(order.slice(0, 2), ['seek', 'play'], 'seeks before resuming playback so HLS seek does not abort play()');
+  assert.equal(p.audio.paused, false, 'playback is active after jumping to transition');
+  // Simulate an async HLS seeked event where audio momentarily paused during buffering
+  p.audio.paused = true;
+  events.seeked?.();
+  assert.equal(p.audio.paused, false, 'seeked handler re-asserts playback unless user explicitly paused');
 
   // Outside Seamless DJ mode, returns false without seeking
   p.audio.currentTime = 15;
@@ -376,7 +391,7 @@ test('djWaveStyle and djWaveSmooth persist and drawDualWaveforms renders all 4 s
   }
   assert.ok(clips >= 6, 'smooth mode clips lanes cleanly');
 
-  // Bars mode
+  // Bars mode (default)
   saveSettings({ djWaveSmooth: false });
   const curvesBeforeBars = curves;
   for (const st of WAVE_STYLES) {
@@ -385,7 +400,6 @@ test('djWaveStyle and djWaveSmooth persist and drawDualWaveforms renders all 4 s
     assert.ok(draws > before + 20, `bars ${st.id} rendered waveform and kicks (${draws - before} draw calls)`);
   }
   assert.equal(curves, curvesBeforeBars, 'bars mode renders crisp rectangles/polylines without Bezier curves');
-  saveSettings({ djWaveSmooth: true });
 });
 
 test('snapToNearestKick snaps onto <200 Hz kick attacks at 40 Hz and 100 Hz and falls back to beatgrid lines', () => {
@@ -465,4 +479,183 @@ test('player.djSnapshot alternates Left A <-> Right B by default and pins to Lef
   assert.equal(fixedSnap.deckA.track.id, 8201);
   assert.equal(fixedSnap.deckB.track.id, 8202);
   near(fixedSnap.crossfader, 0, 1e-6);
+});
+
+test('Smart Match scores BPM+Camelot compatibility and promotes best-matching queued track well in advance', t => {
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  t.mock.method(globalThis, 'setTimeout', () => 0);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+
+  const cur = { id: 1, bpm: 170, bpmConfidence: 0.9, key: { tonic: 0, mode: 'minor', confidence: 0.8 }, genre: 'tekno' };
+  const bad = { id: 2, bpm: 122, bpmConfidence: 0.9, key: { tonic: 1, mode: 'minor', confidence: 0.8 }, genre: 'house' };
+  const exact = { id: 3, bpm: 170.5, bpmConfidence: 0.9, key: { tonic: 0, mode: 'minor', confidence: 0.8 }, genre: 'tekno' };
+  const sBad = scoreSmartMatch(cur, bad, { maxStretch: 0.12 });
+  const sExact = scoreSmartMatch(cur, exact, { maxStretch: 0.12, hasDrop: true, analyzed: true });
+  assert.ok(sExact.score >= 95 && sExact.ok, `expected top exact match score, got ${sExact.score}`);
+  assert.ok(sExact.score > sBad.score + 40, `exact match (${sExact.score}) beats tempo/key mismatch (${sBad.score})`);
+
+  const pick = pickBestSmartCandidate(cur, [
+    { idx: 1, feat: bad, hasDrop: false, analyzed: true },
+    { idx: 2, feat: exact, hasDrop: true, analyzed: true }
+  ]);
+  assert.equal(pick.shouldPromote, true);
+  assert.equal(pick.best.idx, 2);
+
+  // Live player.applySmartMatch promotes best track to queue[index + 1] and respects pinnedNextId + 15s lock window
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    p.fading = null;
+    saveSettings({ djSmartMatch: false, autoMix: false, transitionStyle: 'blend' });
+  });
+  cues._reset(); mixmemory.reset(); mixlearn.reset();
+  const t0 = { id: 9101, title: 'Current 170', duration: 240000 };
+  const t1 = { id: 9102, title: 'Mismatch 120', duration: 240000 };
+  const t2 = { id: 9103, title: 'Perfect Match 170', duration: 240000 };
+  p.queue = [t0, t1, t2]; p.index = 0; p.active = 0; p.loadId = 11;
+  p.decks[0].track = t0;
+  Object.assign(p.decks[0].audio, { currentTime: 30, duration: 240, playbackRate: 1, paused: false });
+  p.normalizer = { ctx: { currentTime: 10 }, addDeck: () => true, setEqualizer() {} };
+  t.mock.method(p, 'prepareNext', () => {});
+  mixmemory.learn(t0.id, { grid: { bpm: 170, period: 60 / 170, offset: 0, confidence: 0.9 } });
+  mixmemory.learn(t1.id, { grid: { bpm: 120, period: 60 / 120, offset: 0, confidence: 0.9 } });
+  mixmemory.learn(t2.id, { grid: { bpm: 170, period: 60 / 170, offset: 0, confidence: 0.9 } });
+
+  saveSettings({ djSmartMatch: true, autoMix: true, transitionStyle: 'beatmatch' });
+  // Inside final 15 s pre-cue window: refuses to swap under user's feet
+  p.mixAt = { loadId: p.loadId, at: 40 }; // 10 s remaining
+  assert.equal(p.applySmartMatch(), false, 'does not swap next track inside the final 18 s pre-cue window');
+  assert.equal(p.queue[1].id, t1.id);
+
+  // Far from transition (150 s remaining): promotes t2 to queue[1] immediately
+  p.mixAt = { loadId: p.loadId, at: 180 };
+  assert.equal(p.applySmartMatch(), true, 'promotes exact BPM match well ahead of transition');
+  assert.equal(p.queue[1].id, t2.id);
+});
+
+test('15 s Pre-Cue lead-in rolls incoming deck synchronously with negative count-in measures and renders cleanly', t => {
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  t.mock.method(globalThis, 'setTimeout', () => 0);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+
+  const gOut = { bpm: 150, period: 0.4, offset: 0, downbeat: 0, confidence: 0.9, phrase: true };
+  const gIn = { bpm: 150, period: 0.4, offset: 0, downbeat: 0, confidence: 0.9, phrase: true };
+  // Outside 15 s window -> inactive
+  assert.equal(computePreCueState({ outTime: 100, mixAt: 120, gridOut: gOut, gridIn: gIn, baseStartAt: 0 }), null);
+  // 10 s before mixAt with startAt = 2 s -> virtualTime = -8 s (5 negative bars at 150 BPM = 1.6 s/bar)
+  const pc = computePreCueState({ outTime: 110, mixAt: 120, outRate: 1, gridOut: gOut, gridIn: gIn, baseStartAt: 2 });
+  assert.ok(pc && pc.active);
+  near(pc.remSec, 10, 1e-4);
+  near(pc.virtualTime, -8, 0.45);
+  assert.ok(pc.negativeBars >= 4, `expected negative count-in bars, got ${pc.negativeBars}`);
+
+  // Verify player.djSnapshot activates preCue inside 15 s and draws negative bars on canvas without error
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    p.fading = null;
+    saveSettings({ autoMix: false, transitionStyle: 'blend', djAlternateDecks: true });
+  });
+  cues._reset(); mixmemory.reset(); mixlearn.reset();
+  const a = { id: 9201, title: 'Out Track', duration: 200000 };
+  const b = { id: 9202, title: 'In Track', duration: 200000 };
+  p.queue = [a, b]; p.index = 0; p.active = 0; p.loadId = 4;
+  Object.assign(p.decks[0].audio, { currentTime: 112, duration: 200, playbackRate: 1, paused: false, readyState: 4, pause() { this.paused = true; }, removeAttribute() {}, load() {} });
+  Object.assign(p.decks[1].audio, { currentTime: 0, duration: 200, playbackRate: 1, paused: true, readyState: 4, pause() { this.paused = true; }, removeAttribute() {}, load() {} });
+  p.decks[0].track = a; p.decks[1].track = b;
+  p.normalizer = { ctx: { currentTime: 10 }, addDeck: () => true, setEqualizer() {}, clearDropCut() {}, clearEchoOut() {}, clearLowpass() {} };
+  t.mock.method(p.beats, 'grid', () => null);
+  t.mock.method(p, 'waveformOf', () => Promise.resolve(null));
+  mixmemory.learn(a.id, { grid: gOut, beatToEnd: true });
+  mixmemory.learn(b.id, { grid: gIn, beatToEnd: true });
+  saveSettings({ autoMix: true, transitionStyle: 'beatmatch', djAlternateDecks: true });
+  p.mixAt = { loadId: p.loadId, at: 120 }; // 8 s before transition
+  p.prepared = { loadId: p.loadId, track: b, stream: { track: {} }, preroll: { deck: p.decks[1], track: b, done: true, grid: gIn, startAt: 0, staged: 0 } };
+
+  const snap = p.djSnapshot();
+  assert.ok(snap.preCue?.active, 'snapshot exposes active 15 s pre-cue state');
+  assert.equal(snap.deckB.role, 'precue');
+  assert.equal(snap.deckB.preCue, true);
+  assert.equal(snap.deckB.playing, true, 'incoming deck visually rolls while outgoing is playing');
+  assert.ok(snap.deckB.time < 0, `expected negative virtual time for 0:00 start 8 s ahead, got ${snap.deckB.time}`);
+
+  // Render waveform canvas with negative measures and check labels ('-1', '0:00') are drawn
+  const texts = [];
+  const fakeCtx = {
+    save() {}, restore() {}, scale() {}, fillRect() {}, rect() {}, clip() {},
+    beginPath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {}, closePath() {},
+    stroke() {}, fill() {}, arc() {}, fillText(txt) { texts.push(String(txt)); },
+    createLinearGradient() { return { addColorStop() {} }; }
+  };
+  const canvas = { width: 0, height: 0, getBoundingClientRect: () => ({ width: 800, height: 220 }), getContext: () => fakeCtx };
+  // Set remSec = 4 s so both negative bars (-2, -1) and 0:00 start line are inside the [-6s..+6s] scope!
+  p.decks[0].audio.currentTime = 116;
+  drawDualWaveforms(canvas, p.djSnapshot(), 'serato');
+  assert.ok(texts.includes('-1'), `expected negative bar label '-1', got ${JSON.stringify(texts)}`);
+  assert.ok(texts.includes('0:00'), `expected track start label '0:00', got ${JSON.stringify(texts)}`);
+});
+
+test('Seamless DJ keeps Deck A and Deck B live BPMs strictly matched during mix (even without preroll or after loadedmetadata/noisy breakdown)', t => {
+  const timers = new Map();
+  let id = 0;
+  t.mock.method(globalThis, 'setInterval', fn => { timers.set(++id, fn); return id; });
+  t.mock.method(globalThis, 'setTimeout', fn => { timers.set(++id, fn); return id; });
+  t.mock.method(globalThis, 'clearInterval', k => timers.delete(k));
+  t.mock.method(globalThis, 'clearTimeout', k => timers.delete(k));
+
+  saveSettings({ autoMix: true, transitionStyle: 'beatmatch', beatmatchMaxStretch: 'any', beatmatchDualRamp: true });
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    p.fading = null;
+    saveSettings({ autoMix: false, transitionStyle: 'blend' });
+  });
+  cues._reset(); mixmemory.reset(); mixlearn.reset();
+
+  const a = { id: 9301, title: 'Track 170', duration: 240000 };
+  const b = { id: 9302, title: 'Track 154', duration: 240000 };
+  p.queue = [a, b]; p.index = 0; p.active = 0; p.loadId = 9;
+  for (const deck of p.decks) {
+    Object.assign(deck.audio, {
+      readyState: 4, paused: false, seeking: false, duration: 240, playbackRate: 1, currentTime: 180,
+      buffered: { length: 1, start: () => 0, end: () => 240 },
+      pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); },
+      removeAttribute() {}, load() {}
+    });
+  }
+  p.decks[0].track = a;
+  p.normalizer = {
+    ctx: { currentTime: 20 }, addDeck: () => true,
+    startDropCut: () => true, clearDropCut() {}, clearEchoOut() {},
+    setFade() {}, fadeDeck() {}, holdBass() {}, swapBass() {},
+    setActive() {}, startTrack() {}, holdFade() {}, setEqualizer() {},
+    sweepLowpass() {}, holdLowpass() {}, clearLowpass() {}
+  };
+  t.mock.method(p, 'updateMediaSession', () => {});
+  t.mock.method(p, 'saveSession', () => {});
+  t.mock.method(p, 'startListening', () => {});
+  t.mock.method(p, 'notify', () => {});
+  t.mock.method(p, 'waveformOf', () => Promise.resolve(null));
+  // Even if live outro beats.grid returns a noisy 166.8 BPM reading (3.2 BPM off!), full-track analysis (170.0 BPM) MUST win!
+  t.mock.method(p.beats, 'grid', () => ({ bpm: 166.8, period: 60 / 166.8, offset: 0, confidence: 0.6 }));
+
+  const gA = { bpm: 170.0, period: 60 / 170, offset: 0, downbeat: 0, confidence: 0.92, phrase: true };
+  const gB = { bpm: 154.0, period: 60 / 154, offset: 0, downbeat: 0, confidence: 0.92, phrase: true };
+  p.trackAnalyses.set(a.id, { grid: gA, confidence: 0.92, full: true });
+  p.trackAnalyses.set(b.id, { grid: gB, confidence: 0.92, full: true });
+
+  // Launch WITHOUT preroll (pre === null -> attach() path!) to prove BeatLock STILL locks A & B BPMs identically!
+  p.prepared = { loadId: p.loadId, from: 0, auto: true, track: b, stream: { url: 'blob:test', protocol: 'progressive', track: {} }, preroll: null };
+  p.startCrossfade();
+  assert.ok(p.lock, 'BeatLock created even when starting transition without preroll');
+
+  // Simulate late loadedmetadata event on incoming deck (previously slammed playbackRate back to 1.0!)
+  const inAudio = p.fading.incoming.audio;
+  inAudio.dispatchEvent?.(new Event('loadedmetadata'));
+  // Even if custom browser stub stores listeners in a Map, invoke bindDeck listener via applySpeed check:
+  const snap = p.djSnapshot();
+  assert.ok(snap.deckA.liveBpm > 169 && snap.deckB.liveBpm > 169, `both decks locked near 170 BPM: A=${snap.deckA.liveBpm}, B=${snap.deckB.liveBpm}`);
+  near(snap.deckA.liveBpm, snap.deckB.liveBpm, 0.05);
 });

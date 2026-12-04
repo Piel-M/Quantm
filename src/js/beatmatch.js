@@ -6,6 +6,7 @@
 //  - Silent pre-fade phase re-snap to cancel HTMLAudioElement.play() startup latency
 
 import { tempoRatio, phaseError } from './beats.js';
+import { tempoFit, keyRelation } from './mixorder.js';
 
 export const BEATMATCH_STYLE = 'beatmatch';
 export const BEATMATCH_MAX_SECONDS = 36;      // allows full 16-bar blends even at 110-128 BPM (32 s at 120 BPM)
@@ -508,4 +509,187 @@ export function describeBridge(bridge) {
   const kind = bridge.halfOrDouble ? ' (half/double-time)' : '';
   if (bridge.dualRamp) return `${a} → ${b} BPM dual-deck bridge${kind}`;
   return `${a} → ${b} BPM beatmatch${kind}`;
+}
+
+export const PRECUE_LEAD_SEC = 15; // Start synchronized virtual pre-cue & negative count-in 15 s before transition
+
+/**
+ * Score how cleanly `candFeat` matches `currentFeat` for an easy, accurate Auto-DJ mix (0..100).
+ * Prioritizes tight BPM match (including half/double-time), Camelot harmonic compatibility,
+ * real analyzed beat/drop presence, and user transition history.
+ */
+export function scoreSmartMatch(currentFeat, candFeat, {
+  maxStretch = 0.12,
+  hasDrop = false,
+  analyzed = false,
+  history = null
+} = {}) {
+  const limit = maxStretch === 'any' || maxStretch === Infinity ? 0.14 : clamp(Number(maxStretch) || 0.12, 0.04, 0.25);
+  const bpmA = currentFeat?.bpm;
+  const bpmB = candFeat?.bpm;
+  const fit = bpmA > 0 && bpmB > 0 ? tempoFit(bpmA, bpmB, limit) : null;
+  const halfOrDouble = !!(fit && Math.abs(fit.ratio - bpmA / bpmB) > 1e-6);
+
+  let score = 0;
+  let stretchPct = null;
+  let ok = false;
+  if (fit) {
+    stretchPct = Math.round(fit.stretch * 1000) / 10;
+    ok = fit.ok;
+    if (fit.stretch <= 0.015) score += 65;
+    else if (fit.stretch <= 0.04) score += 65 - (fit.stretch - 0.015) * 400;
+    else if (fit.stretch <= limit) score += 55 - ((fit.stretch - 0.04) / Math.max(0.01, limit - 0.04)) * 25;
+    else score += Math.max(0, 20 - (fit.stretch - limit) * 140);
+    if (halfOrDouble) score -= 6;
+  } else {
+    score += 12;
+  }
+
+  // Camelot harmonic compatibility (-12 .. +25 pts)
+  const keyRel = currentFeat && candFeat ? keyRelation(currentFeat, candFeat) : { relation: 'unknown', confidence: 0 };
+  if (keyRel.relation !== 'unknown') {
+    const w = clamp((keyRel.confidence || 0) / 0.35, 0.25, 1);
+    if (keyRel.relation === 'same') score += 25 * w;
+    else if (keyRel.relation === 'relative') score += 22 * w;
+    else if (keyRel.relation === 'neighbor') score += 18 * w;
+    else if (keyRel.relation === 'energy-boost') score += 10 * w;
+    else if (keyRel.relation === 'clash') score -= 12 * w;
+  } else {
+    score += 8;
+  }
+
+  // Reliability & structure bonuses (real analyzed beatgrid + detected drop/drums)
+  if (analyzed || (candFeat?.bpmConfidence >= 0.55)) score += 6;
+  if (hasDrop || candFeat?.structure?.drop || (finite(candFeat?.structure?.drumsIn) && candFeat.structure.drumsIn <= 12)) score += 4;
+
+  // Same genre subtle bonus
+  if (currentFeat?.genre && candFeat?.genre && currentFeat.genre === candFeat.genre) score += 3;
+
+  // Respect learned user ratings
+  if (history && currentFeat?.id != null && candFeat?.id != null) {
+    const pair = history.pair?.(currentFeat.id, candFeat.id);
+    if (pair && pair.good + pair.bad > 0) {
+      const lean = (pair.good - pair.bad) / (pair.good + pair.bad + 1);
+      score += lean >= 0 ? lean * 8 : lean * 22;
+    }
+  }
+
+  const finalScore = Math.round(clamp(score, 0, 100));
+  return {
+    score: finalScore,
+    ok,
+    fit,
+    stretchPct,
+    halfOrDouble,
+    keyRel,
+    label: `${finalScore}%`
+  };
+}
+
+/**
+ * Choose the best-matching upcoming track among `candidates` (`[{ idx, feat, hasDrop, analyzed }]`).
+ * Candidate 0 is assumed to be the track currently lined up next (`queue[index + 1]`).
+ * Promotes another candidate only when it is strictly better by `minGain` points (or replaces a non-matching track).
+ */
+export function pickBestSmartCandidate(currentFeat, candidates, {
+  maxStretch = 0.12,
+  history = null,
+  minGain = 6
+} = {}) {
+  if (!currentFeat || !Array.isArray(candidates) || !candidates.length) {
+    return { best: null, currentNext: null, shouldPromote: false, scored: [] };
+  }
+  const scored = candidates.map((c, order) => ({
+    ...c,
+    order,
+    match: scoreSmartMatch(currentFeat, c.feat, {
+      maxStretch,
+      hasDrop: !!c.hasDrop,
+      analyzed: !!c.analyzed,
+      history
+    })
+  }));
+  const currentNext = scored[0];
+  let best = currentNext;
+  for (let i = 1; i < scored.length; i++) {
+    const s = scored[i];
+    if (s.match.score > best.match.score || (s.match.score === best.match.score && s.match.ok && !best.match.ok)) {
+      best = s;
+    }
+  }
+  const shouldPromote = best !== currentNext && best.match.ok && (
+    !currentNext.match.ok || best.match.score >= currentNext.match.score + minGain
+  );
+  return { best, currentNext, shouldPromote, scored };
+}
+
+/**
+ * Compute synchronized pre-cue virtual playhead state for the incoming deck inside the final `leadSec` (default 15 s)
+ * before the planned transition starts at `mixAt`.
+ * Produces negative `virtualTime` (count-in negative bars `-4, -3, -2, -1`) when the track's mix start point is
+ * closer than `remSec * inRate` to 0:00, and aligns beats/drops seamlessly with `startCrossfade()`.
+ */
+export function computePreCueState({
+  outTime,
+  mixAt,
+  outRate = 1,
+  baseRate = 1,
+  gridOut = null,
+  gridIn = null,
+  baseStartAt = 0,
+  nextDropOutTime = null,
+  dropInTime = null,
+  maxStretch = DEFAULT_MAX_BRIDGE,
+  dualRamp = true,
+  leadSec = PRECUE_LEAD_SEC,
+  alignFn = null
+} = {}) {
+  if (!finite(outTime) || !finite(mixAt)) return null;
+  const rOut = finite(outRate) && outRate > 0 ? outRate : 1;
+  const rBase = finite(baseRate) && baseRate > 0 ? baseRate : 1;
+  const remSec = (mixAt - outTime) / rOut;
+  if (!(remSec > 0) || remSec > leadSec) return null;
+
+  const bridge = gridOut?.bpm > 0 && gridIn?.bpm > 0
+    ? planTempoBridge(gridOut, gridIn, { maxStretch, dualRamp })
+    : null;
+  const ratio = bridge ? bridge.ratio : 1;
+  const inRate = bridge ? rOut * ratio : rBase;
+
+  let startAt = Math.max(0, finite(baseStartAt) ? baseStartAt : 0);
+  if (finite(nextDropOutTime) && finite(dropInTime) && dropInTime >= 1 && nextDropOutTime > mixAt + 1 * rOut) {
+    const dropOffsetSec = (nextDropOutTime - mixAt) / rOut;
+    const rawStartB = dropInTime - dropOffsetSec * rOut * ratio;
+    const candidateStart = Math.max(0, rawStartB);
+    if (dropInTime - candidateStart >= 1.5) startAt = candidateStart;
+  }
+
+  // Phase-lock `startAt` onto the outgoing beatgrid at `mixAt` so approaching kicks & barlines line up!
+  if (bridge?.gridOut && bridge?.gridIn) {
+    if (typeof alignFn === 'function') {
+      const aligned = alignFn(bridge, mixAt, startAt);
+      if (finite(aligned) && aligned >= 0) startAt = aligned;
+    } else {
+      const errBeats = phaseError(bridge.gridOut, mixAt, bridge.gridIn, startAt);
+      if (finite(errBeats)) {
+        const shifted = startAt - errBeats * bridge.gridIn.period;
+        if (shifted >= 0) startAt = shifted;
+      }
+    }
+  }
+
+  const virtualTime = startAt - remSec * inRate;
+  const periodIn = bridge?.gridIn?.period || gridIn?.period || 0;
+  const negativeBars = virtualTime < 0 && periodIn > 0 ? Math.ceil(-virtualTime / (4 * periodIn)) : 0;
+
+  return {
+    active: true,
+    remSec,
+    startAt,
+    virtualTime,
+    inRate,
+    ratio,
+    bridge,
+    negativeBars
+  };
 }

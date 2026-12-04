@@ -8,7 +8,7 @@ import { toast } from './ui.js';
 import { Normalizer, fadeLevel, bassLevel, eqLevels } from './normalizer.js';
 import { applyCurve } from './transition-model.js';
 import { BeatWatcher, BeatLock, KeyListener, ANALYZE_SECONDS, ANALYZE_MAX_SECONDS, MAX_MIX_SECONDS, matchTempo, alignedStart, mixSeconds, memoryGrid, phraseMix, labBlendStart, shortenForClash, PHRASE_LEAD, LONG_MIX_SECONDS, LONG_MIX_STRETCH, longBlendFits, longPhraseMix } from './automix.js';
-import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, bridgeStretchLimit, normalizeGlideProfile, outHoldProfile, pickTargetDropOut, normalizeDropMode, planBassRecalls } from './beatmatch.js';
+import { isBeatmatchStyle, planTempoBridge, describeBridge, BEATMATCH_MAX_SECONDS, normalizeBridgeStretch, bridgeStretchLimit, normalizeGlideProfile, outHoldProfile, pickTargetDropOut, normalizeDropMode, planBassRecalls, PRECUE_LEAD_SEC, scoreSmartMatch, pickBestSmartCandidate, computePreCueState } from './beatmatch.js';
 import { mergeKey, camelot, keyName } from './keys.js';
 import { VocalRecorder, VocalMap, VOCAL_LEVEL, mergeVocals, planVocalClash } from './vocals.js';
 import { usableBlend, findCleanBar, loopPlanFor, echoPlan, chooseEnding } from './endings.js';
@@ -80,6 +80,8 @@ class Player extends Emitter {
     this.liveGridCache = new Map(); // track id → last confident live grid (never lose outgoing BPM on breaks)
     this.queueScanToken = 0;        // cancels stale background queue scans when queue/index changes
     this.consecutiveSkips = 0;      // safety cap for Skip unanalyzable tracks
+    this.pinnedNextId = null;       // manual Play next / drag-to-next override respected by Smart Match
+    this._pausedByUser = false;     // tracks explicit user pause vs transient seek buffering
     // Auto mix learning: the last transition, until it is rated or we know it was kept (the setter keeps the rating control in sync)
     this._mixOutcome = null;
     this._ratingShown = null;   // the outcome the thumbs control is showing for
@@ -222,8 +224,20 @@ class Player extends Emitter {
       // a delay tail cannot be rewound: a seek ends an echo-out on the spot
       if (this.fading?.echoScheduled && (this.fading.incoming === deck || this.fading.outgoing === deck)) this.cutFade();
     });
-    // a new source can reset the rate, so put it back once the media is known
-    a.addEventListener('loadedmetadata', () => this.applySpeed(a));
+    // a new source can reset the rate, so put it back once the media is known (never clobber an active BeatLock!)
+    a.addEventListener('loadedmetadata', () => {
+      if (this.lock?.incoming === a) {
+        a.preservesPitch = this.speedInfo.keepPitch;
+        a.playbackRate = this.lock.target;
+      } else if (this.lock?.outgoing === a) {
+        a.preservesPitch = this.speedInfo.keepPitch;
+        a.playbackRate = this.lock.outTarget;
+      } else if (this.tempoRelease?.incoming === a) {
+        a.preservesPitch = this.speedInfo.keepPitch;
+      } else {
+        this.applySpeed(a);
+      }
+    });
   }
 
   // ---- speed: Normal / Nightcore / Slowed / Custom ----------------------------
@@ -341,6 +355,7 @@ class Player extends Emitter {
   playNext(track) {
     this.queueRev++;
     this.queue.splice(this.index + 1, 0, track);
+    if (track?.id != null) this.pinnedNextId = track.id;
     if (this.original) this.original.push(track);
     this.emit('queue');
     if (this.index === -1) { this.index = 0; this.load(); }
@@ -378,6 +393,7 @@ class Player extends Emitter {
     if (from === this.index) this.index = to;
     else if (from < this.index && to >= this.index) this.index--;
     else if (from > this.index && to <= this.index) this.index++;
+    if (to === this.index + 1 && track?.id != null) this.pinnedNextId = track.id;
     this.emit('queue');
   }
 
@@ -463,8 +479,10 @@ class Player extends Emitter {
     this.attach(stream, autoplay, startAt, this.deck, track, used > 0 ? track.alternates[used - 1] : track);
     this.loading = false;
     this.consecutiveSkips = 0;
+    this.pinnedNextId = null;
     if (this.autoMix && stream && !stream.snipped) {
       this.analyzeTrack(track, stream, { full: true });
+      this.applySmartMatch();
       this.scanUpcomingQueue();
     }
     if (!autoplay) this.emit('buffering', false);
@@ -660,7 +678,7 @@ class Player extends Emitter {
     // Seamless DJ: eagerly preload and beat-analyze the next track as soon as the current song settles,
     // so BPM/kicks are known well ahead of the transition (and Mix now / Go to transition are instant).
     const rateNow = audio.playbackRate || 1;
-    const eagerBm = auto && this.beatmatchActive() && !t.custom && audio.currentTime >= 3 * rateNow && dur - audio.currentTime > 15 * rateNow;
+    const eagerBm = auto && this.beatmatchActive() && !t.custom && audio.currentTime >= 3 * rateNow && dur - audio.currentTime > 3 * rateNow;
     if (eagerBm && (!this.prepared || this.prepared.loadId !== this.loadId)) this.prepareNext();
     if (eagerBm && this.prepared?.loadId === this.loadId && this.prepared.stream && !this.prepared.preroll) this.preroll(this.prepared);
     // a double drop is planned long before the usual last-minute plan, and replaces it
@@ -794,8 +812,8 @@ class Player extends Emitter {
     const gridIn = f ? (L?.match?.gridIn || analysisIn?.grid || structIn?.grid || cachedGridIn) :
       (pre?.grid || analysisIn?.grid || structIn?.grid || cachedGridIn);
 
-    const nativeBpmOut = gridOut?.bpm || (trackOut ? this.mixFeatures(trackOut)?.bpm : null) || null;
-    const nativeBpmIn = (f && L?.bridge?.nativeBpmIn) || gridIn?.bpm || (trackIn ? this.mixFeatures(trackIn)?.bpm : null) || null;
+    const nativeBpmOut = (f && L?.match?.gridOut?.bpm) || gridOut?.bpm || (trackOut ? this.mixFeatures(trackOut)?.bpm : null) || null;
+    const nativeBpmIn = (f && (L?.bridge?.bpmIn || L?.match?.gridIn?.bpm)) || gridIn?.bpm || (trackIn ? this.mixFeatures(trackIn)?.bpm : null) || null;
     const keyOut = trackOut ? this.keyOf(trackOut) : null;
     const keyIn = trackIn ? this.keyOf(trackIn) : null;
     const keyRel = trackOut && trackIn ? this.keyRelationTo(trackIn, trackOut) : null;
@@ -825,6 +843,35 @@ class Player extends Emitter {
       ? this.targetDropOutOf(trackOut, { dur: durOut, now: audioOut?.currentTime || 0, rate: rateOut, known: structOut, grid: gridOut })
       : null;
 
+    // 15 s synchronized Pre-Cue lead-in: once within 15 s of the planned transition, visually roll the incoming
+    // deck in exact beat/drop sync ahead of launch (supporting negative count-in measures before 0:00), and keep
+    // the idle deck's audio seeked to the exact launch point so transition start is instantaneous.
+    const preCue = !f && trackIn && this.autoMix && this.mixAt?.loadId === this.loadId &&
+      mixInSec != null && mixInSec > 0 && mixInSec <= PRECUE_LEAD_SEC && (!pre || pre.done || !!gridIn)
+      ? computePreCueState({
+        outTime: audioOut?.currentTime || 0,
+        mixAt: this.mixAt.at,
+        outRate: rateOut,
+        baseRate: this.rate || 1,
+        gridOut,
+        gridIn,
+        baseStartAt: pre?.staged ?? pre?.startAt ?? this.autoStartAt(trackIn, cuesIn?.in || 0),
+        nextDropOutTime: targetDropOut?.time ?? null,
+        dropInTime: cuesIn?.dropIn ?? analysisIn?.firstDrop ?? null,
+        maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
+        dualRamp: settings.beatmatchDualRamp !== false,
+        leadSec: PRECUE_LEAD_SEC,
+        alignFn: alignedStart
+      })
+      : null;
+
+    if (preCue && pre?.done && pre.deck?.track === trackIn && pre.deck.audio?.paused && pre.deck.audio.readyState >= 1) {
+      if (Math.abs((pre.staged ?? -1) - preCue.startAt) > 0.25) {
+        pre.staged = preCue.startAt;
+        pre.deck.audio.currentTime = this.clampStart(pre.deck.audio, preCue.startAt);
+      }
+    }
+
     const outDeckObj = {
       track: trackOut,
       time: audioOut?.currentTime || 0,
@@ -847,14 +894,16 @@ class Player extends Emitter {
       role: f ? 'outgoing' : 'on-air',
       isIncoming: false
     };
+    const inRateEff = preCue ? preCue.inRate : rateIn;
+    const inBpmBase = preCue?.bridge?.bpmIn || nativeBpmIn;
     const inDeckObj = {
       track: trackIn,
-      time: audioIn?.currentTime || pre?.staged || 0,
+      time: preCue ? preCue.virtualTime : (audioIn?.currentTime || pre?.staged || 0),
       duration: durIn,
-      rate: rateIn,
+      rate: inRateEff,
       nativeBpm: nativeBpmIn,
-      liveBpm: nativeBpmIn ? nativeBpmIn * rateIn : null,
-      grid: gridIn,
+      liveBpm: inBpmBase ? inBpmBase * inRateEff : null,
+      grid: preCue?.bridge?.gridIn || gridIn,
       key: keyIn ? { camelot: camelot(keyIn), name: keyName(keyIn) } : null,
       telemetry: telIn,
       waveform: waveOf(trackIn),
@@ -864,8 +913,12 @@ class Player extends Emitter {
       firstDrop: cuesIn?.dropIn ?? analysisIn?.firstDrop ?? null,
       autoDropOut: analysisIn?.bassReturns?.at(-1)?.time ?? structIn?.outroStart ?? null,
       kickSamples: (f ? f.inKickSamples : pre?.kickSamples) || null,
-      playing: !!audioIn && !audioIn.paused,
-      role: f ? 'incoming' : pre && !pre.done ? 'preroll' : trackIn ? 'queued' : 'empty',
+      preCue: !!preCue,
+      preCueSec: preCue ? preCue.remSec : null,
+      preCueStartAt: preCue ? preCue.startAt : null,
+      negativeBars: preCue ? preCue.negativeBars : 0,
+      playing: preCue ? (!!audioOut && !audioOut.paused) : (!!audioIn && !audioIn.paused),
+      role: f ? 'incoming' : preCue ? 'precue' : pre && !pre.done ? 'preroll' : trackIn ? 'queued' : 'empty',
       isIncoming: true
     };
 
@@ -896,6 +949,7 @@ class Player extends Emitter {
       audioPhaseBiasSec: activeLock ? (L.audioPhaseBias || 0) : 0,
       audioLocked: !!(activeLock && L.audioCalibrated),
       kickTrace,
+      preCue: preCue ? { active: true, remSec: preCue.remSec, negativeBars: preCue.negativeBars, virtualTime: preCue.virtualTime } : null,
       prelocking: !!(f && activeLock && !L.isPrelocked()),
       locked: activeLock && L.isPrelocked() && phaseMs != null && Math.abs(phaseMs) < 10,
       bridging: !!(activeLock && L.bridge?.dualRamp),
@@ -1015,7 +1069,9 @@ class Player extends Emitter {
    * for pre-roll beat analysis if the next track isn't analyzed yet, or 3 s ahead when it already is.
    */
   jumpToTransition() {
-    if (this.fading || this.loading || !this.current || !this.autoMix || !this.beatmatchActive()) return false;
+    if (this.fading || this.loading || !this.current || settings.autoMix !== true || !this.beatmatchActive()) return false;
+    if (!this.normalizer.ctx) this.normalizer.init();
+    if (!this.autoMix) return false;
     const upcoming = this.queue[this.index + 1] || (this.repeat === 'all' && this.queue.length > 1 ? this.queue[0] : null);
     if (!upcoming) {
       toast('Add a next track to the queue to jump to the transition');
@@ -1038,13 +1094,29 @@ class Player extends Emitter {
       const estSpan = mixSeconds(grid, rate, 1, bmMaxSec);
       const phrase = phraseMix({ grid, dur: bmEnd, now: 0, rate, factor: 1, maxSeconds: bmMaxSec, outroStart: null });
       mixStart = phrase ? phrase.at : Math.max(0, bmEnd - Math.min(estSpan, bmEnd * 0.45));
+      this.mixAt = { loadId: this.loadId, at: mixStart };
     }
 
     const target = Math.max(0, Math.min(dur - 4 * rate, mixStart - leadSec));
     this.beats.watch(audio);
-    if (audio.paused) this.play();
+    if (this.restoredContext) this.finishRestore();
+    this.normalizer.ctx?.resume?.().catch?.(() => {});
+    this._pausedByUser = false;
+    // Seek FIRST, then resume playback (seeking after play() can abort Chromium/HLS play() and leave the deck paused!)
     this.seek(target);
+    this.play();
+    // Re-assert playback & crossfade check once an async HLS seek settles
+    if (typeof audio.addEventListener === 'function') {
+      const expectedLoad = this.loadId;
+      const onSeeked = () => {
+        if (this.loadId !== expectedLoad || this.audio !== audio || this._pausedByUser) return;
+        if (audio.paused) this.play();
+        this.checkCrossfade();
+      };
+      audio.addEventListener('seeked', onSeeked, { once: true });
+    }
     if (!prep) this.prepareNext();
+    else if (prep.stream && !prep.preroll) this.preroll(prep);
     this.checkCrossfade();
     this.logMix('plan', `Jumped to ${mmss(target)} (approaching transition into ${quote(upcoming)})`);
     return true;
@@ -2189,7 +2261,8 @@ class Player extends Emitter {
     if (this.beatmatchActive(transition)) {
       const pre = prep.preroll;
       const entry = mixmemory.get(prep.track.id, tempoOptions(prep.track));
-      const gridIn = this.withBars(pre?.grid || memoryGrid(entry), memoryGrid(entry));
+      const analysisIn = this.trackAnalyses.get(prep.track.id);
+      const gridIn = this.withBars(analysisIn?.grid || pre?.grid || memoryGrid(entry), analysisIn?.grid || memoryGrid(entry));
       const bridge = gridOut && gridIn ? planTempoBridge(gridOut, gridIn, {
         maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
         dualRamp: settings.beatmatchDualRamp !== false
@@ -2469,6 +2542,7 @@ class Player extends Emitter {
       // Re-plan immediately once full analysis reveals the current or next track's drops!
       if (!this.fading && this.autoMix && (track.id === this.current?.id || track.id === this.prepared?.track?.id)) {
         this.mixPlan = null;
+        if (track.id === this.current?.id) this.applySmartMatch();
         this.checkCrossfade();
       }
       this.emit('automix');
@@ -2480,16 +2554,118 @@ class Player extends Emitter {
     return job;
   }
 
-  /** Background-scan the next 3 queued tracks (index + 2..4) so Up next BPMs fill in automatically. */
+  /** Rich BPM + key + structure feature vector for Smart Match scoring (combines live/analyzed/memory data). */
+  smartFeatures(track) {
+    if (!track) return null;
+    const base = this.mixFeatures(track) || { id: track.id };
+    const analysis = this.trackAnalyses.get(track.id);
+    const liveGrid = this.liveGridCache.get(track.id);
+    const bpm = analysis?.grid?.bpm || liveGrid?.bpm || base.bpm || null;
+    const key = this.keyOf(track) || base.key || null;
+    const bpmConfidence = analysis?.grid?.bpm ? Math.max(0.85, analysis.confidence || 0.85) :
+      liveGrid?.bpm ? Math.max(0.75, liveGrid.confidence || 0.75) : (base.bpmConfidence || 0);
+    return { ...base, id: track.id, bpm, bpmConfidence, key };
+  }
+
+  /** Score how cleanly `track` mixes after `against` (default current track): returns { score, ok, stretchPct, keyRel, label }. */
+  smartMatchScore(track, against = this.current) {
+    if (!track || !against) return null;
+    const a = this.smartFeatures(against);
+    const b = this.smartFeatures(track);
+    if (!a?.bpm || !b?.bpm) return null;
+    const analysisB = this.trackAnalyses.get(track.id);
+    const c = cues.getCues(track.id);
+    return scoreSmartMatch(a, b, {
+      maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
+      hasDrop: !!(c?.dropIn != null || analysisB?.firstDrop != null),
+      analyzed: !!(analysisB?.grid?.bpm || this.liveGridCache.has(track.id)),
+      history: mixpairs.history()
+    });
+  }
+
+  /**
+   * Smart Match (easy Auto-DJ mode): looks ahead across up to 20 queued tracks and automatically promotes
+   * the best BPM + Camelot-key match into `queue[index + 1]` well before the transition (while leaving the
+   * final 18 s pre-cue window and any manual `playNext` override untouched).
+   */
+  applySmartMatch({ force = false } = {}) {
+    if (settings.djSmartMatch !== true || !this.current || this.fading) return false;
+    if (this.index < 0 || this.queue.length <= this.index + 2) return false;
+    const curNext = this.queue[this.index + 1];
+    if (!force && this.pinnedNextId != null && curNext?.id === this.pinnedNextId) return false;
+    // Lock the lined-up track once we approach the 15 s pre-cue countdown so the deck never swaps last-second
+    const rate = this.audio?.playbackRate || 1;
+    const mixIn = this.mixAt?.loadId === this.loadId && this.audio ? (this.mixAt.at - this.audio.currentTime) / rate : null;
+    if (!force && mixIn != null && mixIn <= PRECUE_LEAD_SEC + 3) return false;
+
+    const currentFeat = this.smartFeatures(this.current);
+    if (!currentFeat?.bpm) return false;
+    const lookEnd = Math.min(this.queue.length, this.index + 21);
+    const candidates = [];
+    for (let idx = this.index + 1; idx < lookEnd; idx++) {
+      const t = this.queue[idx];
+      if (!t || t.id === this.current.id) continue;
+      const analysis = this.trackAnalyses.get(t.id);
+      const c = cues.getCues(t.id);
+      candidates.push({
+        idx,
+        track: t,
+        feat: this.smartFeatures(t),
+        hasDrop: !!(c?.dropIn != null || analysis?.firstDrop != null),
+        analyzed: !!(analysis?.grid?.bpm || this.liveGridCache.has(t.id))
+      });
+    }
+    if (candidates.length < 2) return false;
+
+    const pick = pickBestSmartCandidate(currentFeat, candidates, {
+      maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
+      history: mixpairs.history(),
+      minGain: force ? 4 : 6
+    });
+    if (!pick.shouldPromote || !pick.best) return false;
+
+    const bestIdx = pick.best.idx;
+    const [chosen] = this.queue.splice(bestIdx, 1);
+    this.queue.splice(this.index + 1, 0, chosen);
+    this.queueRev++;
+    if (this.prepared && this.prepared.loadId === this.loadId && this.prepared.track !== chosen) {
+      this.dropPreroll(this.prepared);
+      this.prepared = null;
+    }
+    this.mixPlan = null;
+    const bpmTxt = pick.best.feat?.bpm ? ` · ${Math.round(pick.best.feat.bpm)} BPM` : '';
+    const keyTxt = pick.best.match.keyRel?.to ? ` · ${pick.best.match.keyRel.to}` : '';
+    this.logMix('plan', `Smart Match : ${quote(chosen)} placé en suivant (${pick.best.match.score}%${bpmTxt}${keyTxt})`);
+    this.emit('queue');
+    this.emit('automix');
+    if (this.autoMix && !this.fading) this.prepareNext();
+    return true;
+  }
+
+  /** Background-scan upcoming queued tracks so BPMs fill in early (expanded to 14 tracks when Smart Match is On). */
   scanUpcomingQueue() {
     if (!this.autoMix || !this.normalizer?.ctx || typeof this.normalizer.ctx.decodeAudioData !== 'function') return;
     const token = ++this.queueScanToken;
-    const startIdx = this.index + 2;
-    const targets = this.queue.slice(startIdx, startIdx + 3);
+    const smart = settings.djSmartMatch === true;
+    const startIdx = smart ? this.index + 1 : this.index + 2;
+    const count = smart ? 14 : 3;
+    const targets = this.queue.slice(startIdx, startIdx + count);
     if (!targets.length) return;
     (async () => {
+      // In Smart Match mode, first warm fast SoundCloud waveforms in parallel batches so rough BPMs appear right away
+      if (smart) {
+        const waveTodo = targets.filter(t => t && this.waveSamples.get(t.id) === undefined && !this.smartFeatures(t)?.bpm);
+        for (let i = 0; i < waveTodo.length; i += 4) {
+          if (token !== this.queueScanToken || !this.autoMix) return;
+          await Promise.all(waveTodo.slice(i, i + 4).map(t => this.waveformOf(t).catch(() => null)));
+        }
+        if (token === this.queueScanToken && this.autoMix) this.applySmartMatch();
+      }
+      // Then run real PCM analysis sequentially (up to 10 tracks in Smart Match, 3 in normal mode) for exact BPM + drops
+      const maxAnalyze = smart ? 10 : 3;
+      let analyzedCount = 0;
       for (const t of targets) {
-        if (token !== this.queueScanToken || !this.autoMix) return;
+        if (analyzedCount >= maxAnalyze || token !== this.queueScanToken || !this.autoMix) return;
         if (!t || this.trackAnalyses.has(t.id) || this.analysisJobs.has(t.id)) continue;
         const mem = mixmemory.get(t.id, tempoOptions(t));
         if (mem?.bpm > 0 && mem.confidence >= 0.4) continue;
@@ -2498,6 +2674,8 @@ class Player extends Emitter {
           if (token !== this.queueScanToken) return;
           if (stream && !stream.drm && !stream.snipped) {
             await this.analyzeTrack(t, stream, { full: false });
+            analyzedCount++;
+            if (smart && token === this.queueScanToken) this.applySmartMatch();
           }
         } catch { /* ignore unplayable tracks during background scan */ }
       }
@@ -2620,21 +2798,24 @@ class Player extends Emitter {
       pre ? pre.startAt : plan ? this.autoStartAt(prep.track, transition.in || 0) : Math.max(0, transition.in || 0);
     let choice = plan ? plan.choice : dropcut ? mixlearn.choose(mixlearn.bucketFor(selected.match.gridOut.bpm, this.mixFamily(this.current))) : null;
     let match = null;
-    if (pre) {
-      this.endPreroll(pre);
-      // the latest beat is the most exact, but outros often lose the kick and read at the wrong
-      // tempo: when it disagrees with the tempo heard earlier (or remembered), trust that one
+    if (pre) this.endPreroll(pre);
+    if (prep.auto && !dropcut && (pre || selected.beatmatch)) {
+      // Prefer full-track multi-window PCM consensus (`trackAnalyses`) over short intro/outro guesses so
+      // both decks lock to the exact same true BPM (never off by 2-4 BPM from an outro breakdown reading!).
+      const analysisOut = this.trackAnalyses.get(this.current.id);
+      const analysisIn = this.trackAnalyses.get(prep.track.id);
       const planned = this.mixPlan && this.mixPlan.loadId === this.loadId ? this.mixPlan.grid : null;
       const known = this.structureOf(this.current.id).grid;
-      const fresh = this.beats.grid(audio, 20, (planned || known || {}).bpm || null);
-      // nothing heard earlier or remembered: the stretch before the outro, rather than the outro itself
-      const steady = planned || known || this.beats.grid(audio, 20, null, 12);
-      let gridOut = fresh && (!steady || Math.abs(fresh.bpm / steady.bpm - 1) < 0.02) ? fresh : steady;
-      // the next song's beat: heard while pre-playing, else from its memory
-      let gridIn = pre.grid || this.structureOf(prep.track.id).grid;
+      const fresh = this.beats.grid(audio, 20, (analysisOut?.grid || planned || known || {}).bpm || null);
+      const steady = analysisOut?.grid || planned || known || this.beats.grid(audio, 20, null, 12);
+      // Only let `fresh` refine phase/offset when its BPM agrees tightly (< 0.5%) with the full-track consensus!
+      let gridOut = analysisOut?.grid
+        ? (fresh && Math.abs(fresh.bpm / analysisOut.grid.bpm - 1) < 0.005 ? { ...fresh, bpm: analysisOut.grid.bpm, period: analysisOut.grid.period } : analysisOut.grid)
+        : (fresh && (!steady || Math.abs(fresh.bpm / steady.bpm - 1) < 0.015) ? fresh : steady);
+      let gridIn = analysisIn?.grid || pre?.grid || this.structureOf(prep.track.id).grid;
       // known downbeats put the bar lines on these beat grids too, so the songs meet bar 1 to bar 1 (alignedStart)
-      gridOut = this.withBars(gridOut, planned || known);
-      gridIn = this.withBars(gridIn, this.structureOf(prep.track.id).grid);
+      gridOut = this.withBars(gridOut, analysisOut?.grid || planned || known);
+      gridIn = this.withBars(gridIn, analysisIn?.grid || this.structureOf(prep.track.id).grid);
       if (selected.beatmatch) {
         const bridge = planTempoBridge(gridOut, gridIn, {
           maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
@@ -2643,7 +2824,7 @@ class Player extends Emitter {
         match = bridge;
         selected.bridge = bridge;
         selected.reason = bridge ? describeBridge(bridge) : 'phrase-aligned DJ blend';
-      } else {
+      } else if (pre) {
         match = matchTempo(gridOut, gridIn, dd ? 0.06 : choice ? choice.params.stretch : 0.08);
       }
       // the tempo only became clear now: file what this mix teaches under its real tempo range
@@ -2822,27 +3003,33 @@ class Player extends Emitter {
     // Keep the outgoing rate fixed through the build, including a previous mix's tempo glide.
     this.stopLock();
     if (dropcut) audio.playbackRate = rate;
+    else if (match) audio.playbackRate = this.rate;
+    const alignedLaunch = !dropcut && match && !manualDropPair
+      ? alignedStart(match, audio.currentTime, dd ? startAt - 0.5 * (match.bars ? 4 : 1) * match.gridIn.period : startAt)
+      : startAt;
+    const attachLock = () => {
+      if (!match || dropcut) return;
+      this.lock = new BeatLock(audio, incoming.audio, match, this.rate, true, {
+        bridge: fading.bridge,
+        progress: () => this.fadeProgress(fading),
+        blendSeconds: seconds,
+        glideProfile: normalizeGlideProfile(settings.beatmatchGlide),
+        snapBars: !!selected.beatmatch,
+        prelock: !!selected.beatmatch,
+        normalizer: norm,
+        onPrelockReady: () => { if (this.fading === fading) this.beginFade(); }
+      });
+    };
     if (pre) {
       // start on the beat; BeatLock then keeps it there and matches the tempo.
       // When the listener placed both manual DROP OUT and manual DROP IN, honor the exact ms-aligned startAt directly!
-      const from = dd && match ? startAt - 0.5 * (match.bars ? 4 : 1) * match.gridIn.period : startAt;
-      incoming.audio.currentTime = this.clampStart(incoming.audio, !dropcut && match && !manualDropPair ? alignedStart(match, audio.currentTime, from) : startAt);
-      if (match && !dropcut) {
-        this.lock = new BeatLock(audio, incoming.audio, match, this.rate, true, {
-          bridge: fading.bridge,
-          progress: () => this.fadeProgress(fading),
-          blendSeconds: seconds,
-          glideProfile: normalizeGlideProfile(settings.beatmatchGlide),
-          snapBars: !!selected.beatmatch,
-          prelock: !!selected.beatmatch,
-          normalizer: norm,
-          onPrelockReady: () => { if (this.fading === fading) this.beginFade(); }
-        });
-      }
+      incoming.audio.currentTime = this.clampStart(incoming.audio, alignedLaunch);
+      attachLock();
       if (dropcut) incoming.audio.playbackRate = rate * match.ratio;
       incoming.audio.play().catch(() => {});
     } else {
-      this.attach(prep.stream, true, startAt, incoming, track);
+      this.attach(prep.stream, true, alignedLaunch, incoming, track);
+      attachLock();
     }
     this.startListening(incoming.audio, track);
     if (ending?.kind === 'loop') {
@@ -3342,6 +3529,11 @@ class Player extends Emitter {
     this.normalizer.holdBass(f.incoming.audio, true, null);
     // the incoming song eases back to its own tempo
     if (this.lock?.incoming === f.incoming.audio) this.releaseLock();
+    this.pinnedNextId = null;
+    if (this.autoMix && this.beatmatchActive()) {
+      this.applySmartMatch();
+      this.scanUpcomingQueue();
+    }
   }
 
   /** Phase locking ends with the blend; its independent tempo glide can finish later. */
@@ -3478,6 +3670,7 @@ class Player extends Emitter {
   /** Both decks play / pause together while a crossfade is running */
   play() {
     if (!this.current) return;
+    this._pausedByUser = false;
     if (this.restoredContext) this.finishRestore();
     this.audio.play().catch(() => {});
     const pre = this.prepared && this.prepared.preroll;
@@ -3490,6 +3683,7 @@ class Player extends Emitter {
   }
 
   pause() {
+    this._pausedByUser = true;
     this.holdFade();
     this.audio.pause();
     if (this.fading) { this.fading.userPaused = true; this.fading.outgoing.audio.pause(); }

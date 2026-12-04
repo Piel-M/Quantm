@@ -154,10 +154,11 @@ const defaults = {
   beatmatchRecalls: true,                    // Seamless DJ: rhythmic DJ bass tease & post-swap recalls
   beatmatchDualRamp: true,                   // Seamless DJ: dual-deck synchronized tempo ramp during blend
   beatmatchSkipNoBeat: false,                // Seamless DJ: optionally skip queued tracks with no analyzable BPM
+  djSmartMatch: false,                       // Seamless DJ: auto-pick & pre-analyze the best BPM+key matching track in the queue
   djDockAuto: true,                          // Auto-open the live Serato-style DJ Deck during transitions
   djAlternateDecks: true,                    // Alternate Left (A) <-> Right (B) decks after every transition
   djWaveStyle: 'serato',                     // DJ Deck waveform style: serato | rekordbox | minimeters | overlay
-  djWaveSmooth: true,                        // Smooth organic bezier waveform envelopes (vs crisp stepped bars)
+  djWaveSmooth: false,                       // Optional smooth Bezier waveform envelopes (default off: crisp 100 Hz bars)
   transitionTab: true,      // a small tab drops in during a transition and shows the fades (transition-tab.js)
   mixOrder: false,          // shuffle orders songs so each blends into the next (needs autoMix; mixorder.js)
   ...VISUALIZER_DEFAULTS
@@ -178,14 +179,17 @@ settings.beatmatchDropMode = normalizeDropMode(settings.beatmatchDropMode);
 settings.beatmatchRecalls = settings.beatmatchRecalls !== false;
 settings.beatmatchDualRamp = settings.beatmatchDualRamp !== false;
 settings.beatmatchSkipNoBeat = settings.beatmatchSkipNoBeat === true;
+settings.djSmartMatch = settings.djSmartMatch === true;
 settings.djDockAuto = settings.djDockAuto !== false;
 settings.djAlternateDecks = settings.djAlternateDecks !== false;
 settings.djWaveStyle = normalizeDjWaveStyle(settings.djWaveStyle);
-settings.djWaveSmooth = settings.djWaveSmooth !== false;
+settings.djWaveSmooth = settings.djWaveSmooth === true;
 // 1.2.2-dev.3 saved 'auto' as the default; smooth blend is the default now unless 'auto' was picked on purpose
 if (savedSettings?.transitionStyle === 'auto' && !savedSettings.transitionStyleChosen) settings.transitionStyle = 'blend';
 // Seamless DJ upgraded its default bridge cap from 0.14 to 'any' so no track is left un-beatmatched
 if (savedSettings?.beatmatchMaxStretch === 0.14 && !savedSettings.beatmatchMaxStretchChosen) settings.beatmatchMaxStretch = 'any';
+// Crisp 100 Hz bars are now the default unless the user explicitly enabled Smooth mode
+if (savedSettings?.djWaveSmooth === true && !savedSettings.djWaveSmoothChosen) settings.djWaveSmooth = false;
 
 export function saveSettings(patch) {
   if ('transitionStyle' in patch && !transitionStyles().includes(patch.transitionStyle)) patch = { ...patch, transitionStyle: defaults.transitionStyle };
@@ -196,6 +200,7 @@ export function saveSettings(patch) {
   if ('beatmatchRecalls' in patch) patch = { ...patch, beatmatchRecalls: !!patch.beatmatchRecalls };
   if ('beatmatchDualRamp' in patch) patch = { ...patch, beatmatchDualRamp: !!patch.beatmatchDualRamp };
   if ('beatmatchSkipNoBeat' in patch) patch = { ...patch, beatmatchSkipNoBeat: !!patch.beatmatchSkipNoBeat };
+  if ('djSmartMatch' in patch) patch = { ...patch, djSmartMatch: !!patch.djSmartMatch };
   if ('djDockAuto' in patch) patch = { ...patch, djDockAuto: !!patch.djDockAuto };
   if ('djAlternateDecks' in patch) patch = { ...patch, djAlternateDecks: !!patch.djAlternateDecks };
   if ('djWaveStyle' in patch) patch = { ...patch, djWaveStyle: normalizeDjWaveStyle(patch.djWaveStyle) };

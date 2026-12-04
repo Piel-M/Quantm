@@ -130,7 +130,7 @@ export function mountPlayerBar(root, { offline = false } = {}) {
   const pbLeft = h('div.pb-left', art, pbText, likeSlot, addBtn, mixRateEl);
   const nextBtn = iconButton('next', 'Next (Ctrl+→)', () => player.next(), 'pb-skip');
   nextBtn.addEventListener('contextmenu', (e) => {
-    if (!player.autoMix || !player.beatmatchActive() || !player.current) return;
+    if (settings.autoMix !== true || !player.beatmatchActive() || !player.current) return;
     e.preventDefault();
     e.stopPropagation();
     menu([

@@ -23,10 +23,12 @@ export const ANALYZE_SECONDS = 7; // how much of the next song is pre-played to 
 export const ANALYZE_MAX_SECONDS = 12; // ...or longer, up to this, when its intro has no drums
 const LOCK_MS = 30;               // 33 Hz PI phase-locked loop tick
 const GLIDE_MS = 40;              // 25 Hz post-mix tempo glide tick
-const CATCH_UP_SECONDS = 2;       // the first seconds of a mix may correct harder (incoming is still quiet)
+const CATCH_UP_SECONDS = 2;       // the first seconds of a mix may correct slightly faster while silent/quiet
 const DEAD_ZONE = 0.002;          // soft dead-zone (2 ms): continuous at boundary so proportional term never limit-cycles
 const INTEGRAL_GAIN = 0.65;       // PI integral gain: cancels steady-state BPM estimation mismatch cleanly
-const INTEGRAL_LIMIT = 0.025;     // anti-windup cap (+/-2.5% residual tempo drift)
+const INTEGRAL_LIMIT = 0.015;     // anti-windup cap (+/-1.5% residual tempo trim — prevents wild multi-BPM swings)
+const AUDIBLE_NUDGE_LIMIT = 0.015;// max +/-1.5% transient phase nudge while audible (keeps A & B live BPM virtually identical)
+const PRELOCK_NUDGE_LIMIT = 0.035;// silent pre-lock catch-up ceiling (big offsets are snapped directly via resnapIfSilent)
 const RATE_EPS = 0.0004;          // minimum playbackRate delta before writing to the audio element
 const RELEASE_SECONDS = 8;        // fallback release length if adaptive duration is unavailable
 const PRELOCK_TOLERANCE = 0.012;  // 12 ms: kicks must sit within this window before opening the incoming fader
@@ -636,6 +638,13 @@ export class BeatLock {
       this.masterBpm = br.masterBpm;
       this.rampProgress = br.rampProgress;
       if (Math.abs(this.outTarget - outgoing.playbackRate) > RATE_EPS) outgoing.playbackRate = this.outTarget;
+    } else if (this.bridge?.dualRamp) {
+      if (Math.abs(this.outTarget - outgoing.playbackRate) > RATE_EPS) outgoing.playbackRate = this.outTarget;
+    } else {
+      // Keep incoming locked to the ACTUAL outgoing playbackRate so A and B live BPM never diverge
+      const liveOutRate = outgoing.playbackRate || this.baseRate;
+      this.outTarget = liveOutRate;
+      this.target = liveOutRate * match.ratio;
     }
 
     const ahead = beats.phaseError(match.gridOut, outgoing.currentTime, match.gridIn, incoming.currentTime);
@@ -653,7 +662,8 @@ export class BeatLock {
 
     // Open-loop audio-to-audio kick observer:
     // trueAudioLead(t_mid) - gridRaw(t_mid) = WSOLA_offset + gridDriftRate * t_mid (independent of PLL control!).
-    // Fitting this line cancels BOTH constant WSOLA/decoder latency AND any mis-estimated incoming BPM unconditionally!
+    // Fitting this line cancels BOTH constant WSOLA/decoder latency AND a genuinely mis-estimated BPM,
+    // while Pearson R^2 >= 0.85 + confidence >= 0.40 guarantees breakdowns/fills NEVER poison tempo!
     if (this.normalizer && this.audioSamples.length >= 40) {
       const span = this.audioSamples.at(-1).t - this.audioSamples[0].t;
       const inPrelock = this.prelock && !this.prelockDone;
@@ -665,7 +675,7 @@ export class BeatLock {
         const winStart = this.audioSamples.at(-1).t - winSec;
         const slice = this.audioSamples[0].t >= winStart ? this.audioSamples : this.audioSamples.filter(s => s.t >= winStart);
         const res = beats.measureKickLead(slice, beatSec);
-        if (res && res.confidence >= 0.22) {
+        if (res && res.confidence >= 0.40) {
           this.audioLeadMs = res.leadSec * 1000;
           const midSample = slice[Math.floor(slice.length / 2)];
           const tMid = midSample.t;
@@ -683,25 +693,35 @@ export class BeatLock {
             if (inPrelock && Math.abs(res.leadSec) > PRELOCK_TOLERANCE && this.resnapAudioSilent(res.leadSec)) {
               return;
             }
-          } else if (hist.length >= 3 && hist.at(-1).t - hist[0].t >= 1.2) {
-            // Ordinary least-squares fit on (t, unwrappedBias) -> exact offset + grid BPM drift rate!
+          } else if (hist.length >= 4 && hist.at(-1).t - hist[0].t >= 1.5) {
+            // Ordinary least-squares fit on (t, unwrappedBias) with strict R^2 linearity gate!
             let meanT = 0, meanB = 0;
             for (const p of hist) { meanT += p.t; meanB += p.bias; }
             meanT /= hist.length; meanB /= hist.length;
-            let num = 0, den = 0;
-            for (const p of hist) { const d = p.t - meanT; num += d * (p.bias - meanB); den += d * d; }
-            const slope = den > 1e-6 ? Math.max(-0.05, Math.min(0.05, num / den)) : 0;
-            // Only adopt slope when it clearly exceeds noise floor (> 0.35% BPM mismatch)
-            const targetRate = Math.abs(slope) > 0.0035 ? slope : 0;
-            const prevRate = this.audioBiasRate;
-            this.audioBiasRate += (targetRate - this.audioBiasRate) * 0.45;
-            // Hand off learned tempo drift cleanly from the PLL integrator to audioBiasRate so they never double-count
-            const dRate = this.audioBiasRate - prevRate;
-            this.integral = Math.max(-INTEGRAL_LIMIT, Math.min(INTEGRAL_LIMIT, this.integral - dRate));
-            const nowSec = now / 1000;
-            const predictedNow = meanB + this.audioBiasRate * (nowSec - meanT);
-            const step = wrapSigned(predictedNow - this.audioPhaseBias, beatSec) * 0.45;
-            this.audioPhaseBias = wrapSigned(this.audioPhaseBias + step, beatSec);
+            let num = 0, den = 0, ssB = 0;
+            for (const p of hist) {
+              const dtP = p.t - meanT;
+              const dbP = p.bias - meanB;
+              num += dtP * dbP;
+              den += dtP * dtP;
+              ssB += dbP * dbP;
+            }
+            const r2 = den > 1e-6 && ssB > 1e-8 ? (num * num) / (den * ssB) : 0;
+            const slope = den > 1e-6 ? Math.max(-0.035, Math.min(0.035, num / den)) : 0;
+            // Only adopt tempo drift slope when readings follow a clean linear drift (R^2 >= 0.85)
+            // and clearly exceed noise (> 0.35% BPM mismatch); noisy fills/breakdowns are ignored!
+            if (r2 >= 0.85 || Math.abs(slope) <= 0.0035) {
+              const targetRate = r2 >= 0.85 && Math.abs(slope) > 0.0035 ? slope : 0;
+              const prevRate = this.audioBiasRate;
+              this.audioBiasRate += (targetRate - this.audioBiasRate) * 0.45;
+              // Hand off learned tempo drift cleanly from the PLL integrator to audioBiasRate so they never double-count
+              const dRate = this.audioBiasRate - prevRate;
+              this.integral = Math.max(-INTEGRAL_LIMIT, Math.min(INTEGRAL_LIMIT, this.integral - dRate));
+              const nowSec = now / 1000;
+              const predictedNow = meanB + this.audioBiasRate * (nowSec - meanT);
+              const step = wrapSigned(predictedNow - this.audioPhaseBias, beatSec) * 0.45;
+              this.audioPhaseBias = wrapSigned(this.audioPhaseBias + step, beatSec);
+            }
           } else {
             const step = wrapSigned(rawBias - this.audioPhaseBias, beatSec) * 0.35;
             this.audioPhaseBias = wrapSigned(this.audioPhaseBias + step, beatSec);
@@ -736,9 +756,9 @@ export class BeatLock {
     this.error = this.error == null ? raw : this.error * 0.65 + raw * 0.35;
     // Continuous soft dead-zone: avoids step-discontinuity limit cycles at the boundary
     const seconds = Math.abs(this.error) <= DEAD_ZONE ? 0 : Math.sign(this.error) * (Math.abs(this.error) - DEAD_ZONE);
-    const catchingUp = (now - this.startedAt) / 1000 < CATCH_UP_SECONDS;
-    const limit = catchingUp ? 0.09 : 0.025;
-    const kp = catchingUp ? 1.5 : 1.1;
+    const catchingUp = !this.prelockDone || (now - this.startedAt) / 1000 < CATCH_UP_SECONDS;
+    const limit = !this.prelockDone ? PRELOCK_NUDGE_LIMIT : (catchingUp ? 0.018 : AUDIBLE_NUDGE_LIMIT);
+    const kp = !this.prelockDone ? 1.4 : (catchingUp ? 1.15 : 1.0);
 
     // Type-2 PLL integral term: integrates the smoothed error directly (zero-mean jitter averages out,
     // while any real BPM mismatch between grids is learned and driven to ~0 ms steady-state error).
