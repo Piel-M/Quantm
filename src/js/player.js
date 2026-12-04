@@ -78,6 +78,7 @@ class Player extends Emitter {
     this.smartOrganize = { active: false, done: 0, total: 0, token: 0, organizedMode: null }; // playlist Smart Match organizer state
     this.smartPromotedId = null;  // track id promoted to queue[index+1] by Smart Match (for ★ Smart badge)
     this.rehydratingAnalyses = new Set(); // track ids currently rehydrating full 100 Hz bands from IndexedDB / stream
+    this.apiRateLimitedUntil = 0; // timestamp (ms) until which background SoundCloud scans pause after a 429/human_check
     this.mixPlan = null;    // Auto mix: { loadId, grid, span, choice } for the current song's ending
     this.listening = new Map(); // Auto mix song memory: <audio> → { trackId, listener, after, duration }
     this.waves = new Map();     // track id → structure guessed from SoundCloud's waveform (first plays)
@@ -618,13 +619,26 @@ class Player extends Emitter {
     return this.load();
   }
 
+  /** True when SoundCloud returned HTTP 429 Too Many Requests or a DataDome human check block. */
+  isRateLimitError(error) {
+    return !!(error && (error.status === 429 || error.data === 'human_check' || error.data === 'human_check_failed'));
+  }
+
+  /** Pause all background SoundCloud scans after a 429 / DataDome block so playback quota recovers cleanly. */
+  noteRateLimit(cooldownMs = 180000) {
+    this.apiRateLimitedUntil = Math.max(this.apiRateLimitedUntil || 0, Date.now() + cooldownMs);
+    this.queueScanToken++;
+  }
+
   /** A downloaded file when there is one (works offline, artist's original quality), else the stream */
-  async streamOf(track) {
+  async streamOf(track, { forScan = false } = {}) {
     // Bandcamp has no streaming Quantm can use: those entries only open on the site
     if (isBandcamp(track)) throw Object.assign(new Error('Bandcamp songs only play on Bandcamp'), { data: 'bandcamp' });
     if (isAudius(track)) return { url: audiusStreamUrl(track.sourceId), protocol: 'progressive', snipped: false, track };
     await offline.init();
-    return offline.has(track.id) ? offline.streamFor(track.id) : api.streamFor(track);
+    if (offline.has(track.id)) return offline.streamFor(track.id);
+    if (forScan && Date.now() < (this.apiRateLimitedUntil || 0)) return null;
+    return api.streamFor(track, forScan ? { reuseMetadata: true } : undefined);
   }
 
   /** The next backup copy of a song after copy `after` (0 = the song itself) that Quantm can try, or -1 */
@@ -695,10 +709,16 @@ class Player extends Emitter {
     this.queueSave();
   }
 
-  /** Nothing of this song will play (no stream, or every copy failed): say why, then skip on unless it is the last song */
+  /** Nothing of this song will play (no stream, or every copy failed): say why, then skip on unless rate-limited or last song */
   failLoad(track, loadId, error) {
     this.loading = false;
     this.emit('buffering', false);
+    if (this.isRateLimitError(error)) {
+      this.noteRateLimit(180000);
+      this.cancelSmartOrganize();
+      toast('Limite temporaire SoundCloud (429) — patiente quelques minutes avant de relancer la lecture', 'error');
+      return; // NEVER auto-skip every 800 ms during a 429: that only extends the block!
+    }
     toast(error && error.data === 'protected'
       ? `"${track.title}" is copy-protected and only plays in SoundCloud's own app. Use Open in SoundCloud on the track.`
       : error && error.data === 'bandcamp'
@@ -2813,10 +2833,13 @@ class Player extends Emitter {
       if (cached?.bands?.low?.length && !existing?.bands?.low?.length) {
         this.ingestAnalysis(track, cached, { persist: false, replan: false });
       }
-      if (!full) return;
+      if (!full || Date.now() < (this.apiRateLimitedUntil || 0)) return;
       const stream = (this.prepared?.track?.id === track.id && this.prepared.stream)
         ? this.prepared.stream
-        : await this.streamOf(track).catch(() => null);
+        : await this.streamOf(track, { forScan: true }).catch(err => {
+          if (this.isRateLimitError(err)) this.noteRateLimit();
+          return null;
+        });
       if (stream && !stream.drm && !stream.snipped) {
         await this.analyzeTrack(track, stream, { full: true });
       }
@@ -3089,7 +3112,7 @@ class Player extends Emitter {
    *     - When Shuffle is OFF: maximizes transition quality while loosely respecting original playlist progression.
    *  4. Updates `queue[index + 1 ..]` atomically, adapts Smart Master BPM (calm-time only), and prepares the new next track.
    */
-  async organizePlaylistSmartMatch({ maxTracks = Infinity } = {}) {
+  async organizePlaylistSmartMatch({ maxTracks = Infinity, maxNewScans = 80, paceMs = 750 } = {}) {
     if (!this.current || this.index < 0) return false;
     if (!this.normalizer?.ctx) this.normalizer?.init?.();
     const token = ++this.smartOrganize.token;
@@ -3194,33 +3217,51 @@ class Player extends Emitter {
       this.emit('automix');
 
       // Ensure current track itself has real analysis if missing
-      if (this.current && !this.trackAnalyses.has(this.current.id) && !this.analysisJobs.has(this.current.id)) {
+      if (this.current && !this.trackAnalyses.has(this.current.id) && !this.analysisJobs.has(this.current.id) &&
+          Date.now() >= (this.apiRateLimitedUntil || 0)) {
         try {
-          const curStream = await this.streamOf(this.current);
+          const curStream = await this.streamOf(this.current, { forScan: true });
           if (token === this.smartOrganize.token && curStream && !curStream.drm && !curStream.snipped) {
             await this.analyzeTrack(this.current, curStream, { full: true });
           }
-        } catch { /* ignore */ }
+        } catch (err) {
+          if (this.isRateLimitError(err)) this.noteRateLimit();
+        }
       }
 
-      // 3) Parallel scan of uncached tracks (3 concurrent workers)
+      // 3) Gentle paced scan of uncached tracks (capped at maxNewScans per click, 2 workers, polite delay)
+      //    so SoundCloud api-v2 NEVER triggers HTTP 429 Too Many Requests! Already-cached tracks cost 0 API calls.
+      const scanCap = Number.isFinite(maxNewScans) ? Math.max(0, maxNewScans) : needScan.length;
+      const toScan = Date.now() < (this.apiRateLimitedUntil || 0) ? [] : needScan.slice(0, scanCap);
+      const remainingUncached = Math.max(0, needScan.length - toScan.length);
+      this.smartOrganize.total = this.smartOrganize.done + toScan.length;
+      this.emit('automix');
+
       let cursor = 0;
       let sinceReorder = 0;
-      const concurrency = Math.min(3, needScan.length);
+      let rateLimited = Date.now() < (this.apiRateLimitedUntil || 0) && needScan.length > 0;
+      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+      const concurrency = Math.min(2, toScan.length);
       const workers = Array.from({ length: concurrency }, async () => {
-        while (cursor < needScan.length) {
+        while (cursor < toScan.length && !rateLimited) {
           if (token !== this.smartOrganize.token) return;
-          const t = needScan[cursor++];
+          const t = toScan[cursor++];
           try {
             if (!this.trackAnalyses.has(t.id)) {
-              const stream = await this.streamOf(t);
+              const stream = await this.streamOf(t, { forScan: true });
               if (token !== this.smartOrganize.token) return;
               if (stream && !stream.drm && !stream.snipped) {
                 await this.analyzeTrack(t, stream, { full: false });
               }
             }
-          } catch { /* skip unplayable track */ }
-          if (token !== this.smartOrganize.token) return;
+          } catch (err) {
+            if (this.isRateLimitError(err)) {
+              rateLimited = true;
+              this.noteRateLimit(180000);
+              return;
+            }
+          }
+          if (token !== this.smartOrganize.token || rateLimited) return;
           this.smartOrganize.done = Math.min(this.smartOrganize.total, this.smartOrganize.done + 1);
           sinceReorder++;
           if (sinceReorder >= 4) {
@@ -3229,6 +3270,7 @@ class Player extends Emitter {
           } else {
             this.emit('automix');
           }
+          if (paceMs > 0 && cursor < toScan.length && !rateLimited) await sleep(paceMs);
         }
       });
       await Promise.all(workers);
@@ -3241,8 +3283,18 @@ class Player extends Emitter {
       this.emit('automix');
       const scoreTxt = finalPlan?.avgScore != null ? ` (compatibilité moyenne ${finalPlan.avgScore}%)` : '';
       const modeTxt = this.shuffle ? 'ordre libre' : 'ordre souple';
-      this.logMix('plan', `Playlist organisée par Smart Match (${modeTxt})${scoreTxt}`);
-      toast(`Playlist organisée Smart Match${scoreTxt}`);
+      if (rateLimited) {
+        const msg = `Limite SoundCloud (429) — pause du scan (${this.smartOrganize.done}/${upcoming.length} en cache, reprise possible dans qqs min)`;
+        this.logMix('plan', msg);
+        toast(msg, 'error');
+      } else if (remainingUncached > 0) {
+        const msg = `Playlist organisée (${this.smartOrganize.done}/${upcoming.length} en cache${scoreTxt} — reclique Organiser plus tard pour scanner la suite)`;
+        this.logMix('plan', msg);
+        toast(msg);
+      } else {
+        this.logMix('plan', `Playlist organisée par Smart Match (${modeTxt})${scoreTxt}`);
+        toast(`Playlist organisée Smart Match${scoreTxt}`);
+      }
       return true;
     } catch {
       if (token === this.smartOrganize.token) {
@@ -3278,7 +3330,12 @@ class Player extends Emitter {
         this.applySmartMatch();
         this.updateSmartMasterBpm({ apply: true });
       }
-      const maxAnalyze = smart ? 24 : 3;
+      // Pause background network scanning while rate-limited or while Organiser is already running
+      if (Date.now() < (this.apiRateLimitedUntil || 0) || this.smartOrganize?.active) {
+        if (smart) this.applySmartMatch();
+        return;
+      }
+      const maxAnalyze = smart ? 6 : 2;
       const pending = scanTargets.filter(t => {
         if (this.trackAnalyses.has(t.id) || this.analysisJobs.has(t.id)) return false;
         const mem = mixmemory.get(t.id, tempoOptions(t));
@@ -3288,26 +3345,30 @@ class Player extends Emitter {
         if (smart) this.applySmartMatch();
         return;
       }
-      let cursor = 0;
-      const workers = Array.from({ length: Math.min(2, pending.length) }, async () => {
-        while (cursor < pending.length) {
+      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+      for (let i = 0; i < pending.length; i++) {
+        if (token !== this.queueScanToken || !this.autoMix || this.smartOrganize?.active) return;
+        if (Date.now() < (this.apiRateLimitedUntil || 0)) return;
+        const t = pending[i];
+        if (!t || this.trackAnalyses.has(t.id) || this.analysisJobs.has(t.id)) continue;
+        try {
+          const stream = await this.streamOf(t, { forScan: true });
           if (token !== this.queueScanToken || !this.autoMix) return;
-          const t = pending[cursor++];
-          if (!t || this.trackAnalyses.has(t.id) || this.analysisJobs.has(t.id)) continue;
-          try {
-            const stream = await this.streamOf(t);
-            if (token !== this.queueScanToken || !this.autoMix) return;
-            if (stream && !stream.drm && !stream.snipped) {
-              await this.analyzeTrack(t, stream, { full: false });
-              if (smart && token === this.queueScanToken && this.autoMix) {
-                this.applySmartMatch();
-                this.updateSmartMasterBpm({ apply: true });
-              }
+          if (stream && !stream.drm && !stream.snipped) {
+            await this.analyzeTrack(t, stream, { full: false });
+            if (smart && token === this.queueScanToken && this.autoMix) {
+              this.applySmartMatch();
+              this.updateSmartMasterBpm({ apply: true });
             }
-          } catch { /* ignore unplayable tracks during background scan */ }
+          }
+        } catch (err) {
+          if (this.isRateLimitError(err)) {
+            this.noteRateLimit(180000);
+            return;
+          }
         }
-      });
-      await Promise.all(workers);
+        if (i + 1 < pending.length) await sleep(1200);
+      }
     })().catch(() => {});
   }
 

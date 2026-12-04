@@ -314,35 +314,51 @@ function rank(transcoding) {
 }
 
 /** Resolve a playable url. Returns { url, protocol, snipped, track, drm? } (drm: the license url and token for a Widevine stream) */
-export async function streamFor(trackOrId) {
+export async function streamFor(trackOrId, { reuseMetadata = false } = {}) {
   const id = typeof trackOrId === 'object' ? trackOrId.id : trackOrId;
-  // always refetch: track_authorization expires
-  const fresh = await get('tracks/' + id);
-  cacheTrack(fresh);
-  if (isProtected(fresh)) throw new ApiError(403, 'protected');
-  const all = ((fresh.media && fresh.media.transcodings) || []).filter(playable);
-  const full = all.filter(t => !t.snipped);
-  // plain streams always go before the Widevine one
-  const wide = (t) => t.format.protocol === WIDEVINE_PROTOCOL;
-  const candidates = (full.length ? full : all).slice().sort((a, b) => (wide(a) - wide(b)) || (rank(a) - rank(b)));
-  if (!candidates.length) throw new ApiError(403, 'This track is not available for streaming');
+  const resolveFrom = async (meta) => {
+    if (isProtected(meta)) throw new ApiError(403, 'protected');
+    const all = ((meta.media && meta.media.transcodings) || []).filter(playable);
+    const full = all.filter(t => !t.snipped);
+    // plain streams always go before the Widevine one
+    const wide = (t) => t.format.protocol === WIDEVINE_PROTOCOL;
+    const candidates = (full.length ? full : all).slice().sort((a, b) => (wide(a) - wide(b)) || (rank(a) - rank(b)));
+    if (!candidates.length) throw new ApiError(403, 'This track is not available for streaming');
 
-  let lastError;
-  for (const transcoding of candidates) {
-    try {
-      const data = await get(transcoding.url, { track_authorization: fresh.track_authorization });
-      const protocol = transcoding.format.protocol;
-      const stream = { url: data.url, protocol, snipped: !!transcoding.snipped, track: fresh };
-      if (protocol === WIDEVINE_PROTOCOL) {
-        if (typeof data.licenseAuthToken !== 'string' || !data.licenseAuthToken) throw new ApiError(403, 'no license');
-        stream.drm = { licenseUrl: WIDEVINE_LICENSE_URL, token: data.licenseAuthToken };
+    let lastError;
+    for (const transcoding of candidates) {
+      try {
+        const data = await get(transcoding.url, { track_authorization: meta.track_authorization });
+        const protocol = transcoding.format.protocol;
+        const stream = { url: data.url, protocol, snipped: !!transcoding.snipped, track: meta };
+        if (protocol === WIDEVINE_PROTOCOL) {
+          if (typeof data.licenseAuthToken !== 'string' || !data.licenseAuthToken) throw new ApiError(403, 'no license');
+          stream.drm = { licenseUrl: WIDEVINE_LICENSE_URL, token: data.licenseAuthToken };
+        }
+        return stream;
+      } catch (error) {
+        if (error?.status === 429) throw error; // never burn extra candidates when rate-limited!
+        lastError = error;
       }
-      return stream;
+    }
+    throw lastError;
+  };
+
+  // Background scans can reuse already-loaded transcodings + track_authorization (1 API call instead of 2!)
+  if (reuseMetadata && trackOrId && typeof trackOrId === 'object' &&
+      trackOrId.track_authorization && trackOrId.media?.transcodings?.length) {
+    try {
+      return await resolveFrom(trackOrId);
     } catch (error) {
-      lastError = error;
+      if (error?.status === 429 || error?.data === 'protected') throw error;
+      // Expired track_authorization: fall through once to refresh track metadata
     }
   }
-  throw lastError;
+
+  // always refetch for playback (or when metadata was missing/expired): track_authorization expires
+  const fresh = await get('tracks/' + id);
+  cacheTrack(fresh);
+  return resolveFrom(fresh);
 }
 
 // ---------------------------------------------------------------------------

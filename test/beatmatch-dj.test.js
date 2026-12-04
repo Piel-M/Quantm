@@ -1224,3 +1224,41 @@ test('Full 823-track collection loading, full-queue Smart Match beyond 20 tracks
   assert.ok(Math.abs(plan.ordered[0].feat.bpm - 172) <= 2, `first pick close to 172 BPM (got ${plan.ordered[0].feat.bpm})`);
   assert.ok(elapsedMs < 600, `400-track Smart Match organization completed fast (${elapsedMs.toFixed(1)} ms)`);
 });
+
+test('SoundCloud HTTP 429 immediately pauses background scans and stops failLoad auto-skip cascade', async (t) => {
+  const prevQueue = player.queue;
+  const prevIndex = player.index;
+  const prevStreamOf = player.streamOf;
+  const prevRateLimit = player.apiRateLimitedUntil;
+  const prevAnalyses = new Map(player.trackAnalyses);
+  t.after(() => {
+    player.queue = prevQueue;
+    player.index = prevIndex;
+    player.streamOf = prevStreamOf;
+    player.apiRateLimitedUntil = prevRateLimit;
+    player.trackAnalyses = prevAnalyses;
+  });
+
+  player.apiRateLimitedUntil = 0;
+  player.trackAnalyses.clear();
+  player.queue = Array.from({ length: 10 }, (_, i) => ({ id: 77000 + i, title: `Track ${i}`, duration: 200000 }));
+  player.index = 0;
+  player.ingestAnalysis(player.queue[0], { grid: makeGrid(170), bpm: 170, confidence: 0.9, duration: 200, full: false }, { persist: false, replan: false });
+
+  let streamCalls = 0;
+  player.streamOf = async () => {
+    streamCalls++;
+    const err = new Error('Too Many Requests');
+    err.status = 429;
+    throw err;
+  };
+  await player.organizePlaylistSmartMatch({ maxNewScans: 10, paceMs: 0 });
+  assert.ok(streamCalls <= 2, `aborted immediately on HTTP 429 without hammering remaining tracks (calls=${streamCalls})`);
+  assert.ok(player.apiRateLimitedUntil > Date.now(), 'cooldown window armed after HTTP 429');
+
+  // failLoad must NOT auto-skip every 800 ms on HTTP 429 (toast still uses its own dismiss timer)
+  let scheduledSkip = false;
+  t.mock.method(globalThis, 'setTimeout', (_fn, ms) => { if (ms === 800) scheduledSkip = true; return 0; });
+  player.failLoad(player.queue[0], player.loadId, Object.assign(new Error('429'), { status: 429 }));
+  assert.equal(scheduledSkip, false, 'failLoad did not schedule auto-skip during HTTP 429 rate-limit');
+});
