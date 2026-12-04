@@ -1059,14 +1059,13 @@ test('measureKickLead detects 130-160 ms offsets and BeatLock hard-snaps audible
   assert.equal(snaps.length, 1);
   assert.equal(snaps[0].deck, 'incoming');
 
-  // After bass swap (progress > bassCenter) & cooldown -> ducks & snaps bass-cut outgoing deck instead!
+  // After bass swap (progress > bassCenter): NEVER jump or micro-duck the outgoing/dominant deck!
   now += 2500;
   lock.progress = () => 0.72;
   const didSnapAfter = lock.hardSnapAudible(-0.085, 0.85);
-  assert.equal(didSnapAfter, true);
-  assert.equal(ducks[1], outEl, 'after bass swap, ducks & snaps bass-cut outgoing deck');
-  near(outEl.currentTime, 60 - 0.085, 1e-4);
-  assert.equal(snaps[1].deck, 'outgoing');
+  assert.equal(didSnapAfter, false, 'after bass swap, never glitches or jumps the outgoing deck');
+  near(outEl.currentTime, 60, 1e-4);
+  assert.equal(snaps.length, 1);
 });
 
 test('player.ingestAnalysis never evicts active/upcoming decks 100 Hz bands during large playlist scans', (t) => {
@@ -1148,16 +1147,17 @@ test('BeatLock DelayNode sub-ms instant kick-snap cancels +50 ms early and -50 m
   });
   t.after(() => lock.stop());
 
-  // +50 ms early (B arrives 50 ms BEFORE A) -> increases incoming DelayNode 0.180 -> 0.230 s instantaneously!
-  assert.equal(lock.hardSnapAudible(0.050, 0.55), true);
+  // +50 ms early (B arrives 50 ms BEFORE A, high confidence) -> increases incoming DelayNode 0.180 -> 0.230 s instantaneously!
+  assert.equal(lock.hardSnapAudible(0.050, 0.65), true);
   near(delays.get(inEl), 0.230, 1e-6);
   near(inEl.currentTime, 20.18, 1e-6); // <audio>.currentTime NEVER touched (0 seek jitter!)
   assert.equal(snaps[0].method, 'delay');
   assert.equal(ducks[0].el, inEl);
 
-  // -50 ms late after 1 s cooldown -> decreases incoming DelayNode 0.230 -> 0.180 s instantaneously!
-  now += 1000;
-  assert.equal(lock.hardSnapAudible(-0.050, 0.55), true);
+  // -50 ms late after 2.2 s cooldown -> requires 2 consecutive confirming readings before 2nd snap (anti-ping-pong!)
+  now += 2300;
+  assert.equal(lock.hardSnapAudible(-0.050, 0.65), false, '2nd snap waits for confirmation reading');
+  assert.equal(lock.hardSnapAudible(-0.050, 0.65), true, '2nd snap fires cleanly once confirmed');
   near(delays.get(inEl), 0.180, 1e-6);
   near(inEl.currentTime, 20.18, 1e-6);
   assert.equal(snaps[1].method, 'delay');
@@ -1465,4 +1465,70 @@ test('Continuous Smart Match sharp BPM priority, full-queue search without shuff
   assert.equal(promoted, true, 'Smart Match promotes beyond index 200 even with shuffle OFF');
   assert.equal(player.queue[1].id, freshTrack.id, 'fresh 170 BPM match beats recently played track at index 10');
   assert.ok(logged.some(l => l.includes('Smart Match')), 'logMix mirrors to window.native.dj.log');
+});
+
+test('Pure vinyl varispeed (no WSOLA <=6%), exact 0.1-BPM Smart Master BPM, and single-click jumpToTransition', (t) => {
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  t.mock.method(globalThis, 'setTimeout', () => 0);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+
+  // Exact 0.1-BPM Smart Master BPM: two 170.7 BPM tracks stay at 170.7 (never rounded to 171 -> zero solo WSOLA!)
+  const smartBpm = computeSmartMasterBpm({ id: 1, bpm: 170.7 }, [{ id: 2, bpm: 170.7 }, { id: 3, bpm: 170.9 }]);
+  assert.equal(smartBpm, 170.7, `keeps exact 170.7 BPM instead of rounding to 171 (got ${smartBpm})`);
+
+  // BeatLock varispeed sets preservesPitch=false within +/-6% and restores true beyond +/-6%
+  const outEl = { currentTime: 40, playbackRate: 1, preservesPitch: true, paused: false, ended: false, seeking: false, duration: 240 };
+  const inEl = { currentTime: 10, playbackRate: 1, preservesPitch: true, paused: false, ended: false, seeking: false, duration: 240 };
+  const lockSmall = new BeatLock(outEl, inEl, { ratio: 1.02, gridOut: makeGrid(165), gridIn: makeGrid(161.8) }, 1, true, {
+    prelock: false,
+    varispeed: true
+  });
+  assert.equal(inEl.preservesPitch, false, 'varispeed disables WSOLA preservesPitch for clean +/-2% DJ pitch match');
+  lockSmall.stop();
+
+  const lockBig = new BeatLock(outEl, inEl, { ratio: 1.09, gridOut: makeGrid(175), gridIn: makeGrid(160.5) }, 1, true, {
+    prelock: false,
+    varispeed: true
+  });
+  assert.equal(inEl.preservesPitch, true, 'keeps preservesPitch=true for large >6% tempo jumps');
+  lockBig.stop();
+
+  // Player keepPitchFor & targetRateForTrack exact 1.0 snap
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    p.fading = null;
+    saveSettings({ autoMix: false, transitionStyle: 'blend', beatmatchMasterBpm: null, speedMode: 'normal' });
+  });
+  saveSettings({ autoMix: true, transitionStyle: 'beatmatch', beatmatchMasterBpm: 'smart', speedMode: 'normal' });
+  p.normalizer = { ctx: { currentTime: 10 }, addDeck: () => true, setEqualizer() {} };
+  const trackA = { id: 99101, title: 'Tekno 170.7', duration: 240000 };
+  const trackB = { id: 99102, title: 'Tekno 170.8', duration: 240000 };
+  p.queue = [trackA, trackB]; p.index = 0; p.active = 0; p.loadId = 42;
+  p.decks[0].track = trackA;
+  Object.assign(p.decks[0].audio, {
+    readyState: 4, paused: false, seeking: false, duration: 240, playbackRate: 1, currentTime: 10,
+    pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); }
+  });
+  p.ingestAnalysis(trackA, { grid: makeGrid(170.7), bpm: 170.7, confidence: 0.9, duration: 240, full: true }, { persist: false, replan: false });
+  p.ingestAnalysis(trackB, { grid: makeGrid(170.8), bpm: 170.8, confidence: 0.9, duration: 240, full: false }, { persist: false, replan: false });
+  p.smartMasterBpm = 170.7;
+
+  assert.equal(p.targetRateForTrack(trackA), 1, 'exact native BPM solo track runs at literal 1.000x (zero resampling)');
+  assert.equal(p.keepPitchFor(1.02), false, 'Seamless DJ uses pure vinyl varispeed within +/-6%');
+  assert.equal(p.keepPitchFor(1.09), true, 'Seamless DJ keeps pitch above +/-6%');
+
+  // Single-click jumpToTransition calls planMix() BEFORE seeking so click 1 & click 2 use the exact same mixAt
+  t.mock.method(p, 'prepareNext', () => {});
+  t.mock.method(p, 'checkCrossfade', () => {});
+  t.mock.method(p, 'planMix', () => ({ at: 196, span: 22.5 }));
+  p.mixAt = null;
+  p.prepared = null;
+  assert.equal(p.jumpToTransition(), true);
+  assert.equal(p.mixAt.at, 196, '1st click resolved real planMix.at directly');
+  near(p.audio.currentTime, 191, 0.01); // 196 - 5 s (cached BPM leadSec)
+  // 2nd click lands at the exact same target (no 20 s double-jump!)
+  assert.equal(p.jumpToTransition(), true);
+  near(p.audio.currentTime, 191, 0.01);
 });

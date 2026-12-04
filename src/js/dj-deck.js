@@ -1657,6 +1657,12 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     glideBar);
 
   // Action buttons
+  const jumpTransiBtn = h('button.dj-action-btn.dj-jump-btn', {
+    type: 'button',
+    title: 'Aller juste avant la transition (raccourci : T)',
+    onclick: () => player.jumpToTransition()
+  }, '→ Transi');
+
   const mixNowBtn = h('button.dj-action-btn.dj-mix-now', {
     type: 'button',
     title: 'Start beatmatched transition into the next song now',
@@ -1694,7 +1700,7 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
   const expandBtn = onExpand ? h('button.dj-icon-btn', { type: 'button', title: 'Open full DJ Booth', 'aria-label': 'Open full DJ Booth', onclick: onExpand }, icon('expand', 15)) : null;
   const closeBtn = onClose ? h('button.dj-icon-btn', { type: 'button', title: 'Close DJ Deck (D)', 'aria-label': 'Close DJ Deck', onclick: onClose }, icon('close', 15)) : null;
 
-  const actions = h('div.dj-head-actions', mixNowBtn, dropsBtn, !isBooth ? autoBtn : null, expandBtn, closeBtn);
+  const actions = h('div.dj-head-actions', jumpTransiBtn, mixNowBtn, dropsBtn, !isBooth ? autoBtn : null, expandBtn, closeBtn);
   const header = h('header.dj-head', deckAHead, phaseBox, deckBHead, actions);
 
   // --- Parallel Dual Waveform Scope ---
@@ -1924,7 +1930,8 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
       glideBar.hidden = true;
     }
 
-    // Mix now button state
+    // Jump to transition & Mix now button states
+    jumpTransiBtn.disabled = !snap.canJumpToTransition;
     mixNowBtn.disabled = !snap.canMixNow;
     mixNowBtn.textContent = snap.mixNowPending ? 'Preparing…' : snap.state === 'mixing' ? 'Mixing' : 'Mix now';
 

@@ -69,6 +69,13 @@ export function mountPlayerBar(root, { offline = false } = {}) {
   const syncEq = () => { eqBtn.classList.toggle('active', settings.eq.enabled); eqBtn.setAttribute('aria-pressed', String(settings.eq.enabled)); };
   store.on('settings', syncEq);
   syncEq();
+  const jumpTransiBtn = h('button.pb-speed.pb-jump-transi', {
+    type: 'button',
+    hidden: true,
+    title: 'Aller à la transition (T)',
+    'aria-label': 'Aller à la transition',
+    onclick: (e) => { e.stopPropagation(); player.jumpToTransition(); }
+  }, '→ Transi');
   const djBtn = h('button.pb-speed.pb-dj', { title: 'DJ / Auto mix', 'aria-label': 'DJ / Auto mix', onclick: (e) => {
     e.stopPropagation();
     const dock = getDjDock();
@@ -100,11 +107,17 @@ export function mountPlayerBar(root, { offline = false } = {}) {
     djBtn.classList.toggle('live', live);
     djBtn.setAttribute('aria-pressed', String(autoOn));
     djBtn.title = autoOn ? 'Auto mix: On — Cliquer pour options DJ (D pour le dock)' : 'Auto mix: Off — Cliquer pour options DJ (D pour le dock)';
+    const showJump = autoOn && player.beatmatchActive();
+    const hasNext = !!(player.queue[player.index + 1] || (player.repeat === 'all' && player.queue.length > 1));
+    jumpTransiBtn.hidden = !showJump;
+    jumpTransiBtn.disabled = !showJump || !player.current || !hasNext || !!player.fading || !!player.loading;
   };
   onDjDockChange(syncDj);
   store.on('settings', syncDj);
   player.on('transition', syncDj);
   player.on('automix', syncDj);
+  player.on('track', syncDj);
+  player.on('queue', syncDj);
   syncDj();
   const sleep = getSleepTimer(player, toast);
   const sleepLabel = h('span.pb-sleep-label');
@@ -166,7 +179,7 @@ export function mountPlayerBar(root, { offline = false } = {}) {
     repeatBtn
   );
   const pbCenter = h('div.pb-center', controls, progressRow);
-  const pbRight = h('div.pb-right', moreBtn, speedBtn, eqBtn, djBtn, sleepBtn, queueBtn, volIcon, volume);
+  const pbRight = h('div.pb-right', moreBtn, speedBtn, eqBtn, jumpTransiBtn, djBtn, sleepBtn, queueBtn, volIcon, volume);
   const bar = h('footer.playerbar.idle', pbLeft, pbCenter, pbRight);
 
   // --- side layout ------------------------------------------------------------
@@ -207,13 +220,13 @@ export function mountPlayerBar(root, { offline = false } = {}) {
     slots.progress.append(progressRow);
     slots.controls.append(controls);
     slots.volume.append(volIcon, volume);
-    slots.buttons.append(speedBtn, eqBtn, djBtn, sleepBtn, queueBtn);
+    slots.buttons.append(speedBtn, eqBtn, jumpTransiBtn, djBtn, sleepBtn, queueBtn);
     mixRow.append(mixRateEl); // in the Auto mix strip, after the tempo and countdown
   };
   const dockBar = () => {
     pbLeft.append(art, pbText, likeSlot, addBtn, mixRateEl);
     pbCenter.prepend(controls, progressRow);
-    pbRight.prepend(moreBtn, speedBtn, eqBtn, djBtn, sleepBtn, queueBtn, volIcon, volume);
+    pbRight.prepend(moreBtn, speedBtn, eqBtn, jumpTransiBtn, djBtn, sleepBtn, queueBtn, volIcon, volume);
   };
   // the panel starts right under the top bar, wherever the theme puts its bottom edge
   // (Liquid floats the bar with margins, Tiling adds a gap and borders)
@@ -226,7 +239,7 @@ export function mountPlayerBar(root, { offline = false } = {}) {
     if (want === docked) { measureTop(); return; }
     // moving or hiding a focused control would drop keyboard focus: put it back afterwards
     const focused = document.activeElement;
-    const keepFocus = focused && focused !== document.body && [art, pbText, likeSlot, repostSlot, addBtn, moreBtn, controls, progressRow, volIcon, volume, speedBtn, eqBtn, djBtn, sleepBtn, queueBtn, mixRateEl].some(el => el.contains(focused));
+    const keepFocus = focused && focused !== document.body && [art, pbText, likeSlot, repostSlot, addBtn, moreBtn, controls, progressRow, volIcon, volume, speedBtn, eqBtn, jumpTransiBtn, djBtn, sleepBtn, queueBtn, mixRateEl].some(el => el.contains(focused));
     docked = want;
     side.hidden = !docked;
     document.documentElement.toggleAttribute('data-side-player', docked);

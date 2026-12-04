@@ -274,12 +274,12 @@ export function bridgeStretchLimit(value) {
   return norm === 'any' ? ANY_BRIDGE_STRETCH : norm;
 }
 
-/** Normalize an optional fixed numeric Master BPM lock (null = free/auto, or 60..220 BPM) */
+/** Normalize an optional fixed numeric Master BPM lock (null = free/auto, or 60..220 BPM, 0.1 BPM precision) */
 export function normalizeMasterBpm(value) {
   if (value == null || value === '' || value === false || value === 'auto' || value === 'smart') return null;
   const n = Number(value);
   if (!finite(n) || n < 60 || n > 220) return null;
-  return Math.round(n * 2) / 2;
+  return Math.round(n * 10) / 10;
 }
 
 /** Normalize the persisted Master BPM mode: null ('Libre', default), 'smart' (Auto Smart Match), or 60..220 fixed BPM. */
@@ -844,11 +844,14 @@ export function findCalmWindow(bands, nowSec, maxAheadSec = 45) {
 
 /**
  * Automatically compute an optimal Master BPM for a Smart Match set from the current track and the
- * upcoming compatible cluster (folded to the current track's octave). Returns an integer BPM or null.
+ * upcoming compatible cluster (folded to the current track's octave). Keeps 0.1 BPM precision and locks
+ * onto the current track's exact native BPM when the cluster sits within +/-0.6 BPM so solo playback
+ * runs at exact 1.000x (zero resampling / zero WSOLA!).
  */
 export function computeSmartMasterBpm(currentFeat, upcomingFeats = [], { maxSpread = 0.08 } = {}) {
   const baseBpm = currentFeat?.bpm;
   if (!(baseBpm >= 60 && baseBpm <= 220)) return null;
+  const round1 = (x) => Math.round(x * 10) / 10;
   const values = [{ bpm: baseBpm, w: 2.0 }];
   for (const f of upcomingFeats.slice(0, 6)) {
     if (!(f?.bpm > 0)) continue;
@@ -861,16 +864,17 @@ export function computeSmartMasterBpm(currentFeat, upcomingFeats = [], { maxSpre
     }
     if (folded >= 60 && folded <= 220) values.push({ bpm: folded, w: 1.0 });
   }
-  if (values.length === 1) return Math.round(baseBpm);
+  if (values.length === 1) return round1(baseBpm);
   // Weighted median is immune to outliers and stays comfortably close to the cluster center
   values.sort((a, b) => a.bpm - b.bpm);
   const halfW = values.reduce((s, v) => s + v.w, 0) / 2;
   let acc = 0;
+  let median = baseBpm;
   for (const v of values) {
     acc += v.w;
-    if (acc >= halfW) return Math.round(v.bpm);
+    if (acc >= halfW) { median = v.bpm; break; }
   }
-  return Math.round(baseBpm);
+  return Math.abs(median - baseBpm) <= 0.6 ? round1(baseBpm) : round1(median);
 }
 
 /**

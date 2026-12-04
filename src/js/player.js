@@ -300,13 +300,13 @@ class Player extends Emitter {
     // a new source can reset the rate, so put it back once the media is known (never clobber an active BeatLock!)
     a.addEventListener('loadedmetadata', () => {
       if (this.lock?.incoming === a) {
-        a.preservesPitch = this.speedInfo.keepPitch;
+        a.preservesPitch = this.keepPitchFor(this.lock.target);
         a.playbackRate = this.lock.target;
       } else if (this.lock?.outgoing === a) {
-        a.preservesPitch = this.speedInfo.keepPitch;
+        a.preservesPitch = this.keepPitchFor(this.lock.outTarget);
         a.playbackRate = this.lock.outTarget;
       } else if (this.tempoRelease?.incoming === a || (this.masterGlideTimer && this.audio === a)) {
-        a.preservesPitch = this.speedInfo.keepPitch;
+        a.preservesPitch = this.keepPitchFor(a.playbackRate || this.rate);
       } else {
         this.applySpeed(a);
       }
@@ -334,10 +334,21 @@ class Player extends Emitter {
     return `${+this.rate.toFixed(2)}×`;
   }
 
+  /**
+   * Whether `<audio>.preservesPitch` (Chromium WSOLA) should be enabled for `targetRate`.
+   * In Seamless DJ mode (at Normal speed), bypasses Chromium's granular WSOLA time-stretcher within +/-6%
+   * in favor of pure vinyl/CDJ varispeed resampling: zero kick smearing, zero metallic phasing, zero WSOLA lag!
+   */
+  keepPitchFor(targetRate = this.rate) {
+    if (settings.speedMode !== 'normal') return this.speedInfo.keepPitch;
+    if (this.autoMix && this.beatmatchActive() && Math.abs((targetRate || 1) - 1) <= 0.06) return false;
+    return true;
+  }
+
   applySpeed(audio) {
-    const { rate, keepPitch } = this.speedInfo;
+    const { rate } = this.speedInfo;
     const target = audio === this.audio && !this.fading ? this.targetRateForTrack(this.current) : rate;
-    audio.preservesPitch = keepPitch;
+    audio.preservesPitch = this.keepPitchFor(target);
     audio.defaultPlaybackRate = target; // survives loading a new source
     audio.playbackRate = target;
   }
@@ -349,7 +360,7 @@ class Player extends Emitter {
     if (setting === 'smart') {
       if (this.smartMasterBpm) return this.smartMasterBpm;
       const curBpm = this.audioBpmOf(this.current);
-      return curBpm > 0 ? Math.round(curBpm) : null;
+      return curBpm > 0 ? Math.round(curBpm * 10) / 10 : null;
     }
     return setting;
   }
@@ -402,7 +413,11 @@ class Player extends Emitter {
     const master = this.effectiveMasterBpm();
     if (!master || !track) return this.rate;
     const nativeBpm = this.audioBpmOf(track);
-    return nativeBpm > 0 ? masterRateFor(nativeBpm, master, this.rate) : this.rate;
+    if (!(nativeBpm > 0)) return this.rate;
+    const r = masterRateFor(nativeBpm, master, this.rate);
+    // Snap tiny < 0.25% (~0.4 BPM) rounding differences to exact 1.000x during solo playback so audio stays bit-exact!
+    if (this.rate === 1 && Math.abs(r - 1) < 0.0025) return 1;
+    return r;
   }
 
   cancelMasterGlide() {
@@ -423,12 +438,11 @@ class Player extends Emitter {
     const audio = this.audio;
     if (!audio) return;
     const target = this.targetRateForTrack(this.current);
-    const { keepPitch } = this.speedInfo;
-    audio.preservesPitch = keepPitch;
+    audio.preservesPitch = this.keepPitchFor(target);
     audio.defaultPlaybackRate = target;
     const from = audio.playbackRate || this.rate;
     const delta = Math.abs(target - from);
-    if (!smooth || audio.paused || !this.current || delta < 0.002) {
+    if (!smooth || audio.paused || !this.current || delta < 0.003) {
       audio.playbackRate = target;
       return;
     }
@@ -1268,6 +1282,7 @@ class Player extends Emitter {
       mixInSec,
       mixNowPending: this.mixNowPending === this.loadId,
       canMixNow: !f && !!this.current && !!upcoming && this.mixNowPending !== this.loadId,
+      canJumpToTransition: !f && !this.loading && !!this.current && !!upcoming && settings.autoMix === true && this.beatmatchActive(),
       rateable: !!this.mixRating,
       deckA,
       deckB
@@ -1394,18 +1409,29 @@ class Player extends Emitter {
     const rate = audio.playbackRate || 1;
     const prep = this.prepared?.loadId === this.loadId ? this.prepared : null;
     const ready = !!(prep?.stream && prep.preroll?.done);
-    const leadSec = (ready ? 3 : AUTO_LEAD) * rate;
+    const hasBpm = !!(this.audioBpmOf(upcoming) > 0 || this.trackAnalyses.has(upcoming.id));
+    // 3 s when already pre-rolled, 5 s when BPM is cached (just enough to buffer), 10 s only if uncached
+    const leadSec = (ready ? 3 : hasBpm ? 5 : 10) * rate;
 
+    // Plan using the EXACT same planMix() as checkCrossfade() BEFORE seeking, so the 1st click lands
+    // directly before the real transition (never a 32-bar guess that shifts forward 15-20 s on click 2!).
     let mixStart = this.mixAt?.loadId === this.loadId ? this.mixAt.at : null;
     if (mixStart == null) {
-      const known = this.structureOf(this.current.id);
-      const grid = this.outgoingGrid(audio, dur);
-      const bmEnd = this.beatmatchEnd(dur, rate, known, grid, 0);
-      const bmMaxSec = Math.max(BEATMATCH_MAX_SECONDS, outHoldProfile(settings.beatmatchOutHold).maxSeconds);
-      const estSpan = mixSeconds(grid, rate, 1, bmMaxSec);
-      const phrase = phraseMix({ grid, dur: bmEnd, now: 0, rate, factor: 1, maxSeconds: bmMaxSec, outroStart: null });
-      mixStart = phrase ? phrase.at : Math.max(0, bmEnd - Math.min(estSpan, bmEnd * 0.45));
-      this.mixAt = { loadId: this.loadId, at: mixStart };
+      const t = this.upcomingTransition();
+      const plan = !t.custom ? this.planMix(audio, dur) : null;
+      if (plan?.span && dur >= plan.span * 2) {
+        mixStart = plan.at ?? dur - plan.span;
+        this.mixAt = { loadId: this.loadId, at: mixStart };
+      } else {
+        const known = this.structureOf(this.current.id);
+        const grid = this.outgoingGrid(audio, dur);
+        const bmEnd = this.beatmatchEnd(dur, rate, known, grid, 0);
+        const bmMaxSec = Math.max(BEATMATCH_MAX_SECONDS, outHoldProfile(settings.beatmatchOutHold).maxSeconds);
+        const estSpan = mixSeconds(grid, rate, 1, bmMaxSec);
+        const phrase = phraseMix({ grid, dur: bmEnd, now: 0, rate, factor: 1, maxSeconds: bmMaxSec, outroStart: null });
+        mixStart = phrase ? phrase.at : Math.max(0, bmEnd - Math.min(estSpan, bmEnd * 0.45));
+        this.mixAt = { loadId: this.loadId, at: mixStart };
+      }
     }
 
     const target = Math.max(0, Math.min(dur - 4 * rate, mixStart - leadSec));
@@ -3832,6 +3858,7 @@ class Player extends Emitter {
         glideProfile: normalizeGlideProfile(settings.beatmatchGlide),
         snapBars: !!selected.beatmatch,
         prelock: !!selected.beatmatch,
+        varispeed: settings.speedMode === 'normal' && !!selected.beatmatch,
         normalizer: norm,
         bassCenter: () => fading.bassOpts?.bassCenter ?? fading.bassOpts?.center ?? 0.5,
         onHardSnap: (info) => {

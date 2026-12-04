@@ -253,6 +253,11 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
 }
 .dj-mix-now:hover:not(:disabled) { background: var(--accent); color: var(--accent-text, #fff); border-color: var(--accent); }
 .dj-mix-now:disabled { opacity: .42; cursor: default; }
+.dj-jump-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+  color: var(--accent);
+}
+.dj-jump-btn:disabled { opacity: .42; cursor: default; }
 .dj-icon-btn {
   height: 26px;
   min-width: 26px;
@@ -1218,6 +1223,12 @@ html[data-dj-booth] .page {
 .dj-crate-empty { margin: 8px 0; }
 
 /* ---- Player bar DJ button ---- */
+.pb-jump-transi {
+  font-size: 11px;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+.pb-jump-transi:disabled { opacity: .4; cursor: default; }
 .pb-dj {
   position: relative;
   display: inline-flex;
