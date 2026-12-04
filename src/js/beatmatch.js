@@ -26,16 +26,16 @@ export const BRIDGE_CHOICES = Object.freeze([
 ]);
 
 export const GLIDE_PROFILES = Object.freeze({
-  slow: Object.freeze({ id: 'slow', label: 'Ultra-smooth', ratePerSec: 0.0014, minSec: 8, maxSec: 45 }),
-  balanced: Object.freeze({ id: 'balanced', label: 'Natural', ratePerSec: 0.0024, minSec: 6, maxSec: 34 }),
-  brisk: Object.freeze({ id: 'brisk', label: 'Brisk', ratePerSec: 0.0045, minSec: 4, maxSec: 18 })
+  slow: Object.freeze({ id: 'slow', label: 'Ultra-smooth', ratePerSec: 0.0007, calmRatePerSec: 0.0024, minSec: 10, maxSec: 65 }),
+  balanced: Object.freeze({ id: 'balanced', label: 'Natural', ratePerSec: 0.0011, calmRatePerSec: 0.0032, minSec: 8, maxSec: 48 }),
+  brisk: Object.freeze({ id: 'brisk', label: 'Brisk', ratePerSec: 0.0024, calmRatePerSec: 0.0050, minSec: 5, maxSec: 24 })
 });
 
 export const OUT_HOLD_PROFILES = Object.freeze({
-  short: Object.freeze({ id: 'short', label: 'Short', outStart: 0.62, maxSeconds: 32, tailFrac: 0.44 }),
-  balanced: Object.freeze({ id: 'balanced', label: 'Balanced', outStart: 0.72, maxSeconds: 38, tailFrac: 0.50 }),
-  long: Object.freeze({ id: 'long', label: 'Long (default)', outStart: 0.84, maxSeconds: 48, tailFrac: 0.58 }),
-  extended: Object.freeze({ id: 'extended', label: 'Extended', outStart: 0.89, maxSeconds: 58, tailFrac: 0.64 })
+  short: Object.freeze({ id: 'short', label: 'Short', outStart: 0.52, maxSeconds: 34, tailFrac: 0.48, fadeSec: 8 }),
+  balanced: Object.freeze({ id: 'balanced', label: 'Balanced', outStart: 0.56, maxSeconds: 44, tailFrac: 0.56, fadeSec: 12 }),
+  long: Object.freeze({ id: 'long', label: 'Long (default)', outStart: 0.58, maxSeconds: 54, tailFrac: 0.65, fadeSec: 16 }),
+  extended: Object.freeze({ id: 'extended', label: 'Extended', outStart: 0.62, maxSeconds: 64, tailFrac: 0.72, fadeSec: 21 })
 });
 
 export const DROP_MODE_PROFILES = Object.freeze({
@@ -91,6 +91,21 @@ export function normalizeOutHold(value) {
 /** Resolve the outgoing-track hold profile object */
 export function outHoldProfile(value) {
   return OUT_HOLD_PROFILES[normalizeOutHold(value)];
+}
+
+/**
+ * Compute where the outgoing volume begins easing out (`0..1` of blend) so that:
+ *  - Track A stays full through the bass swap and for a clean post-drop groove hold,
+ *  - AND the audible fade-out ALWAYS spans a smooth, progressive `fadeSec` window (8-21 s)
+ *    instead of chopping Track A abruptly in 2-3 seconds at the very end!
+ */
+export function computeOutStart(bassCenter, seconds, hold = outHoldProfile(DEFAULT_OUT_HOLD)) {
+  const c = clamp(finite(bassCenter) ? bassCenter : 0.5, 0.12, 0.82);
+  const sec = Math.max(4, finite(seconds) ? seconds : 24);
+  const postSec = Math.max(2, sec * (1 - c));
+  const desiredFade = Math.min(hold?.fadeSec ?? 14, postSec * 0.78);
+  const dynamicStart = 1 - desiredFade / sec;
+  return clamp(Math.max(c + 0.05, Math.min(0.76, dynamicStart)), c, 0.78);
 }
 
 /** Normalize the Seamless DJ drop targeting mode ('last' | 'aggressive' | 'outro') */
@@ -259,12 +274,18 @@ export function bridgeStretchLimit(value) {
   return norm === 'any' ? ANY_BRIDGE_STRETCH : norm;
 }
 
-/** Normalize an optional fixed Master BPM lock (null = free/auto, or 60..220 BPM) */
+/** Normalize an optional fixed numeric Master BPM lock (null = free/auto, or 60..220 BPM) */
 export function normalizeMasterBpm(value) {
-  if (value == null || value === '' || value === false || value === 'auto') return null;
+  if (value == null || value === '' || value === false || value === 'auto' || value === 'smart') return null;
   const n = Number(value);
   if (!finite(n) || n < 60 || n > 220) return null;
   return Math.round(n * 2) / 2;
+}
+
+/** Normalize the persisted Master BPM mode: null ('Libre', default), 'smart' (Auto Smart Match), or 60..220 fixed BPM. */
+export function normalizeMasterBpmSetting(value) {
+  if (value === 'smart') return 'smart';
+  return normalizeMasterBpm(value);
 }
 
 /** Compute the playbackRate required for a track at `nativeBpm` to play at `masterBpm` (octave-folded cleanly). */
@@ -751,5 +772,207 @@ export function computePreCueState({
     ratio,
     bridge,
     negativeBars
+  };
+}
+
+/**
+ * Scan a track's 100 Hz LOW band (`bands.low`) to find quiet / breakdown / bassless moments where
+ * a tempo adjustment can happen completely imperceptibly (zero kick reference for the ear!).
+ * Returns `{ isCalmNow, nextCalmSec, calmDurationSec, threshold }` or null when bands aren't available.
+ */
+export function findCalmWindow(bands, nowSec, maxAheadSec = 45) {
+  if (!bands?.low?.length || !(bands.rate > 0) || !finite(nowSec)) return null;
+  const low = bands.low;
+  const rate = bands.rate;
+  const dur = bands.duration || (low.length / rate);
+  if (nowSec < 0 || nowSec >= dur - 2) return null;
+
+  // Estimate the track's energetic kick reference (80th percentile of non-zero low bins)
+  const sample = [];
+  const stride = Math.max(1, Math.floor(low.length / 400));
+  for (let i = 0; i < low.length; i += stride) if (low[i] > 5) sample.push(low[i]);
+  if (sample.length < 10) return null;
+  sample.sort((a, b) => a - b);
+  const kickRef = sample[Math.floor(sample.length * 0.80)] || 120;
+  const thresh = Math.max(18, kickRef * 0.34);
+
+  // Measure 1-second RMS/mean low-end blocks
+  const blockBins = Math.max(10, Math.round(rate));
+  const blockCalm = (sec) => {
+    const a = Math.max(0, Math.floor(sec * rate));
+    const b = Math.min(low.length, a + blockBins);
+    if (b - a < 10) return false;
+    let sum = 0;
+    for (let i = a; i < b; i++) sum += low[i];
+    return (sum / (b - a)) <= thresh;
+  };
+
+  const isCalmNow = blockCalm(nowSec) && (blockCalm(nowSec + 0.8) || blockCalm(Math.max(0, nowSec - 0.8)));
+  const limitSec = Math.min(dur - 2, nowSec + Math.max(4, maxAheadSec));
+  let nextCalmSec = null;
+  let calmDurationSec = 0;
+  let runStart = null;
+  for (let s = Math.floor(nowSec); s <= limitSec; s += 1) {
+    if (blockCalm(s)) {
+      if (runStart == null) runStart = s;
+      const len = s - runStart + 1;
+      if (len >= 3) {
+        if (nextCalmSec == null) nextCalmSec = Math.max(nowSec, runStart);
+        calmDurationSec = len;
+      }
+    } else {
+      if (nextCalmSec != null) break;
+      runStart = null;
+    }
+  }
+  return { isCalmNow, nextCalmSec, calmDurationSec, threshold: thresh };
+}
+
+/**
+ * Automatically compute an optimal Master BPM for a Smart Match set from the current track and the
+ * upcoming compatible cluster (folded to the current track's octave). Returns an integer BPM or null.
+ */
+export function computeSmartMasterBpm(currentFeat, upcomingFeats = [], { maxSpread = 0.08 } = {}) {
+  const baseBpm = currentFeat?.bpm;
+  if (!(baseBpm >= 60 && baseBpm <= 220)) return null;
+  const values = [{ bpm: baseBpm, w: 2.0 }];
+  for (const f of upcomingFeats.slice(0, 6)) {
+    if (!(f?.bpm > 0)) continue;
+    const fit = tempoFit(baseBpm, f.bpm, maxSpread);
+    if (!fit || !fit.ok) continue;
+    // Fold candidate BPM onto baseBpm's octave
+    let folded = f.bpm;
+    for (const k of [2, 0.5]) {
+      if (Math.abs(f.bpm * k - baseBpm) < Math.abs(folded - baseBpm)) folded = f.bpm * k;
+    }
+    if (folded >= 60 && folded <= 220) values.push({ bpm: folded, w: 1.0 });
+  }
+  if (values.length === 1) return Math.round(baseBpm);
+  // Weighted median is immune to outliers and stays comfortably close to the cluster center
+  values.sort((a, b) => a.bpm - b.bpm);
+  const halfW = values.reduce((s, v) => s + v.w, 0) / 2;
+  let acc = 0;
+  for (const v of values) {
+    acc += v.w;
+    if (acc >= halfW) return Math.round(v.bpm);
+  }
+  return Math.round(baseBpm);
+}
+
+/**
+ * Organize an entire upcoming playlist (`items = [{ id, origPos, feat, hasDrop, analyzed }]`) into the
+ * highest-transition-quality DJ set starting from `currentFeat`.
+ *  - `shuffle = true`: completely ignores original playlist order (pure transition-quality TSP via greedy + 2-opt).
+ *  - `shuffle = false`: prioritizes transition quality while adding a gentle original-order anchor so nearby
+ *    compatible tracks flow together without completely scrambling the playlist's narrative arc.
+ * Unanalyzed / no-BPM tracks are placed cleanly at the end in their original order.
+ * Returns `{ ordered, avgScore, smartMasterBpm }`.
+ */
+export function planSmartPlaylistOrder(currentFeat, items, {
+  shuffle = false,
+  maxStretch = 0.10,
+  history = null
+} = {}) {
+  if (!Array.isArray(items) || !items.length) {
+    return { ordered: [], avgScore: null, smartMasterBpm: computeSmartMasterBpm(currentFeat, []) };
+  }
+  const withBpm = [];
+  const withoutBpm = [];
+  items.forEach((it, origPos) => {
+    const entry = { ...it, origPos };
+    if (it?.feat?.bpm > 0) withBpm.push(entry);
+    else withoutBpm.push(entry);
+  });
+  if (withBpm.length <= 1) {
+    const ordered = [...withBpm, ...withoutBpm];
+    return { ordered, avgScore: null, smartMasterBpm: computeSmartMasterBpm(currentFeat, ordered.map(x => x.feat)) };
+  }
+
+  // Precompute pairwise transition scores (0..100) for fast O(N^2) greedy + 2-opt refinement
+  const n = withBpm.length;
+  const pairScore = (aFeat, bItem) => {
+    if (!aFeat?.bpm || !bItem?.feat?.bpm) return 20;
+    const s = scoreSmartMatch(aFeat, bItem.feat, {
+      maxStretch,
+      hasDrop: !!bItem.hasDrop,
+      analyzed: !!bItem.analyzed,
+      history
+    });
+    return s.score + (s.ok ? 10 : -18);
+  };
+  const matrix = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (__, j) => (i === j ? -Infinity : pairScore(withBpm[i].feat, withBpm[j])))
+  );
+  const startScores = withBpm.map(item => (currentFeat?.bpm > 0 ? pairScore(currentFeat, item) : 50));
+
+  // Gentle positional gravity when shuffle is OFF (max ~14 pts penalty across full playlist span,
+  // so a great BPM/key match (+30..60 pts) still wins, while equal matches preserve original order!)
+  const posPenalty = (origPos, slot) => (shuffle ? 0 : (Math.abs(origPos - slot) / Math.max(1, n)) * 14);
+
+  // 1) Greedy chain construction with 1-step lookahead
+  const used = new Uint8Array(n);
+  const path = [];
+  for (let slot = 0; slot < n; slot++) {
+    let bestIdx = -1;
+    let bestVal = -Infinity;
+    const prev = slot > 0 ? path[slot - 1] : -1;
+    for (let j = 0; j < n; j++) {
+      if (used[j]) continue;
+      const base = prev < 0 ? startScores[j] : matrix[prev][j];
+      const val = base - posPenalty(withBpm[j].origPos, slot);
+      if (val > bestVal) { bestVal = val; bestIdx = j; }
+    }
+    used[bestIdx] = 1;
+    path.push(bestIdx);
+  }
+
+  // 2) 2-opt local optimization to eliminate awkward transitions / crossing tempo jumps
+  const pathObjective = (p) => {
+    let total = startScores[p[0]] - posPenalty(withBpm[p[0]].origPos, 0);
+    for (let k = 1; k < p.length; k++) {
+      total += matrix[p[k - 1]][p[k]] - posPenalty(withBpm[p[k]].origPos, k);
+    }
+    return total;
+  };
+  let bestObj = pathObjective(path);
+  let improved = true;
+  let passes = 0;
+  while (improved && passes < 8) {
+    improved = false;
+    passes++;
+    for (let i = 0; i < n - 1; i++) {
+      for (let j = i + 1; j < n; j++) {
+        // Reverse segment [i..j]
+        const cand = path.slice();
+        for (let l = i, r = j; l < r; l++, r--) {
+          const tmp = cand[l]; cand[l] = cand[r]; cand[r] = tmp;
+        }
+        const obj = pathObjective(cand);
+        if (obj > bestObj + 0.5) {
+          for (let k = i; k <= j; k++) path[k] = cand[k];
+          bestObj = obj;
+          improved = true;
+        }
+      }
+    }
+  }
+
+  const orderedBpm = path.map(i => withBpm[i]);
+  let scoreSum = 0;
+  let scoreCnt = 0;
+  if (currentFeat?.bpm > 0 && orderedBpm[0]) {
+    scoreSum += scoreSmartMatch(currentFeat, orderedBpm[0].feat, { maxStretch, hasDrop: !!orderedBpm[0].hasDrop, analyzed: !!orderedBpm[0].analyzed, history }).score;
+    scoreCnt++;
+  }
+  for (let k = 1; k < orderedBpm.length; k++) {
+    scoreSum += scoreSmartMatch(orderedBpm[k - 1].feat, orderedBpm[k].feat, { maxStretch, hasDrop: !!orderedBpm[k].hasDrop, analyzed: !!orderedBpm[k].analyzed, history }).score;
+    scoreCnt++;
+  }
+
+  const ordered = [...orderedBpm, ...withoutBpm];
+  return {
+    ordered,
+    avgScore: scoreCnt > 0 ? Math.round(scoreSum / scoreCnt) : null,
+    smartMasterBpm: computeSmartMasterBpm(currentFeat, orderedBpm.map(x => x.feat))
   };
 }

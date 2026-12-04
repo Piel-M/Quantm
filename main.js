@@ -10,6 +10,7 @@ const offline = require('./offline');
 const crashlog = require('./crashlog');
 const authStore = require('./auth-store');
 const importSources = require('./import-sources');
+const djEssentia = require('./dj-essentia');
 const { isCaptchaUrl, redact, humanCheckUrl, clearanceFrom, clearanceFromCookie, apiHeaders, recentlyPassed, datadomeFromHeader, tagHeaders, responseFromPage, isReadMethod } = require('./human-check');
 const { createTagPage } = require('./tag-page');
 
@@ -1407,6 +1408,25 @@ handle('lab:recipes', () => {
     return null; // missing or unreadable: Lab DJ plays Smooth blends
   }
 });
+
+// Seamless DJ DSP worker sources (read from app.asar so file:// renderer runs a classic Blob worker
+// without weakening CSP) + MTG Essentia.js WASM analyzer running in dedicated Node worker_threads.
+let djAssetsCache = null;
+handle('dj:assets', () => {
+  if (djAssetsCache) return djAssetsCache;
+  try {
+    const readText = (...parts) => fs.readFileSync(path.join(__dirname, 'src', ...parts), 'utf8');
+    djAssetsCache = {
+      beatsJs: readText('js', 'beats.js'),
+      trackAnalyzerJs: readText('js', 'track-analyzer.js'),
+      dspWorkerJs: readText('js', 'dsp-worker.js')
+    };
+    return djAssetsCache;
+  } catch (e) {
+    return null;
+  }
+});
+handle('dj:essentia', (_event, { pcm, sampleRate, full } = {}) => djEssentia.analyze(pcm, sampleRate, full));
 handle('app:openCrashLogs', () => shell.openPath(crashlog.folder()));
 
 // resource usage of all Quantm processes (Settings → Performance shows it)
@@ -1486,6 +1506,7 @@ if (!app.requestSingleInstanceLock()) {
     quitting = true;
     invalidateRenewal();
     tagPage.destroy(true); // a hidden page must never hold up quitting, and nothing is sent from it any more
+    djEssentia.destroy();
     if (flushed) return;
     event.preventDefault();
     flushed = true;

@@ -1875,9 +1875,13 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
       }
       phaseMsEl.textContent = snap.phaseMs != null ? `${snap.phaseMs >= 0 ? '+' : ''}${snap.phaseMs.toFixed(1)} ms` : `${Math.round(snap.progress * 100)}%`;
     } else if (snap.state === 'gliding' && snap.glide) {
-      const target = snap.glide.targetBpm ? `${snap.glide.targetBpm.toFixed(1)} BPM` : 'native tempo';
-      phaseState.textContent = `Gliding → ${target}`;
-      phaseMsEl.textContent = `${snap.glide.remainingSec.toFixed(1)}s`;
+      const target = snap.glide.targetBpm ? `${snap.glide.targetBpm.toFixed(1)} BPM` : 'tempo natif';
+      phaseState.textContent = snap.glide.waitingForCalm
+        ? `Attente temps calme → ${target}`
+        : snap.glide.calmActive
+          ? `Glide temps calme → ${target}`
+          : `Glide doux → ${target}`;
+      phaseMsEl.textContent = `${Math.max(1, Math.ceil(snap.glide.remainingSec || 0))}s`;
       tone = 'good';
     } else if (snap.preCue?.active) {
       const sec = Math.max(1, Math.ceil(snap.preCue.remSec || 0));

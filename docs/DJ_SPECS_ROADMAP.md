@@ -86,17 +86,22 @@
 - [x] **P1** **Maintien prolongé des hi-hats sortants** dans `eqLevels()` (aigus sortants ouverts tard avec sortie douce `-6 dB`).
 - [x] **P1** **Refonte UX de l'en-tête DJ Booth** (5 contrôles + popover `Options ▾`).
 
-### Court terme (Prochaine itération : `seamless15` — 1 à 2 sessions)
-1. **Cache persistant IndexedDB des analyses PCM** (`trackAnalyses` : BPM exact, downbeat, drops, tonalité, bande réduite) : évite de re-décoder une playlist déjà connue, rend `Smart Match` et `Up next` instantanés dès l'ouverture.
-2. **Analyse audio déportée en Web Worker** : évite toute micro-saccade de l'UI à 60 fps pendant le scan parallèle de 12 pistes en arrière-plan.
-3. **Diagnostic de mix léger exportable (JSON / copier)** : un bouton dans `Options ▾` pour copier les logs + valeurs BPM/phase/drop de la dernière transition afin de diagnostiquer un mauvais mix en 10 secondes avec précision.
-4. **Filtre HPF doux en sortie de piste sortante** : option pour balayer doucement un passe-haut (`20 Hz → 450 Hz`) sur les dernières mesures de la piste sortante tout en gardant les hi-hats cristallins.
+### Livré dans `seamless15`
+- [x] **Moteur `MTG/essentia.js` WASM hors thread UI** (`dj-essentia.js` en `worker_threads` côté Electron sans affaiblir la CSP + `essentia-worker.js` côté navigateur : `PercivalBpmEstimator` + `RhythmExtractor2013` + `KeyExtractor` `edma` + consensus hybride `< 180 Hz` rejetant les sous-harmoniques 2:3 en Tekno 170–200 BPM + tonalité Camelot offline immédiate).
+- [x] **Cache persistant IndexedDB** (`quantm-dj-analysis`, jusqu'à 500 pistes, hydratation `< 5 ms`).
+- [x] **Zéro changement de BPM pendant les transitions** (`beatmatchDualRamp: false` par défaut) + **glissement imperceptible en temps calme** (`findCalmWindow` sur `bands.low`, attente d'un breakdown ou courbe `0.07–0.11%/s`).
+- [x] **Master BPM 3 modes** : `BPM: Libre` (défaut recommandé), `BPM: Auto` (calculé automatiquement par Smart Match et adapté en temps calme uniquement), `BPM: XXX 🔒` (fixe sans aucun flottement d'affichage).
+- [x] **Fin de la coupure sèche des pistes sortantes** : blends jusqu'à 32 mesures (128 temps) en Tekno + `computeOutStart` garantissant un fondu progressif de 8 à 21 secondes (hi-hats sortants ouverts tard, médiums effacés en douceur).
+- [x] **Bouton `Organiser` (Smart Match)** dans `Up next` : analyse la file en parallèle (3 workers) et réorganise toute la playlist par qualité de transition (en Shuffle = ordre libre pur + 2-opt ; hors Shuffle = compromis souple avec l'ordre d'origine).
+
+### Court terme (`seamless16`)
+1. **Diagnostic de mix léger exportable (JSON / copier)** : un bouton dans `Options ▾` pour copier les logs + valeurs BPM/phase/drop de la dernière transition afin de diagnostiquer un mauvais mix en 10 secondes avec précision.
+2. **Filtre HPF doux en sortie de piste sortante** : option pour balayer doucement un passe-haut (`20 Hz → 450 Hz`) sur les dernières mesures de la piste sortante tout en gardant les hi-hats cristallins.
 
 ### Moyen terme (`seamless16+` — 2 à 4 semaines)
-1. **Moteur BPM / Downbeat / Tonalité via `MTG/essentia.js` (WASM en Web Worker)** : passe la fiabilité BPM/downbeat sur les sons Tekno complexes (kicks saturés, contre-temps, acid 303, intros longues) près de 99 % et fournit la tonalité Camelot **avant** même de jouer le morceau (boost majeur pour `Smart Match`).
-2. **Mode "Set progressif" (rampe de set)** : par ex. partir à 168 BPM et monter automatiquement de `+0.5` ou `+1 BPM` par transition jusqu'à 185 BPM (comme un vrai set de soirée).
-3. **Détection des phrases 16/32 mesures par matrice d'auto-similarité (novelty curve)** : aligne les transitions non seulement sur la mesure 1, mais sur le début d'une vraie phrase de 16 mesures (évite les décalages de structure de 4 ou 8 mesures).
-4. **Bouton manuel "Sauter au prochain drop" / "Boucle 4/8 mesures"** sur chaque deck dans le Booth pour laisser l'utilisateur reprendre la main ponctuellement.
+1. **Mode "Set progressif" (rampe de set)** : par ex. partir à 168 BPM et monter automatiquement de `+0.5` ou `+1 BPM` par transition jusqu'à 185 BPM (comme un vrai set de soirée).
+2. **Détection des phrases 16/32 mesures par matrice d'auto-similarité (novelty curve)** : aligne les transitions non seulement sur la mesure 1, mais sur le début d'une vraie phrase de 16 mesures (évite les décalages de structure de 4 ou 8 mesures).
+3. **Bouton manuel "Sauter au prochain drop" / "Boucle 4/8 mesures"** sur chaque deck dans le Booth pour laisser l'utilisateur reprendre la main ponctuellement.
 
 ### Long terme (Vision)
 1. **Séparation Stems locale optionnelle (ONNX / Demucs léger)** pour isoler strictement *Drums / Bass / Vocals / Synths* sur les pistes mises en cache (transitions ultra-propres sans jamais superposer deux voix ou deux 303).

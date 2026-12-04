@@ -1,14 +1,15 @@
 // Full-screen Serato-style DJ Booth view (#/dj) — Option B.
 // Embeds the full-size live hardware console (dual scrolling waveforms, spinning jog platters,
 // 6 animated EQ knobs, filters, motorized pitch & volume faders, phase meter) plus a clean
-// minimal header (Auto mix, style switcher, Master BPM lock, Smart Match, Options popover)
-// and the live Up Next crate beside the mixer.
+// minimal header (Auto mix, style switcher, Master BPM Libre/Auto/Fixe, Smart Match, Options popover)
+// and the live Up Next crate with one-click Smart Match playlist organization.
 
 import { h, clear, artwork, duration } from '../dom.js';
 import { player } from '../player.js';
 import { settings, saveSettings, store } from '../store.js';
 import { createDjConsole, getDjDock } from '../dj-deck.js';
-import { OUT_HOLD_PROFILES, DROP_MODE_PROFILES, normalizeOutHold, normalizeDropMode, normalizeMasterBpm } from '../beatmatch.js';
+import { OUT_HOLD_PROFILES, DROP_MODE_PROFILES, normalizeOutHold, normalizeDropMode, normalizeMasterBpmSetting } from '../beatmatch.js';
+import { camelot } from '../keys.js';
 import * as cues from '../cues.js';
 import { isLocked, openInSoundCloud } from '../ui.js';
 
@@ -28,8 +29,24 @@ export async function render(page) {
   // Live Crate (embedded beside the mixer so the full DJ Booth fits cleanly with zero page scroll)
   const crateList = h('div.dj-crate-list', { role: 'list' });
   const crateCount = h('span.muted.small');
+  const organizeBtn = h('button.dj-organize-btn', {
+    type: 'button',
+    title: 'Analyser la file (Essentia WASM) et organiser la playlist pour les meilleures transitions (Shuffle ON = ordre libre, Shuffle OFF = ordre souple)',
+    onclick: () => {
+      if (player.smartOrganize?.active) {
+        player.cancelSmartOrganize?.();
+      } else {
+        if (settings.autoMix !== true) saveSettings({ autoMix: true, transitionStyle: 'beatmatch', transitionStyleChosen: true });
+        if (settings.djSmartMatch !== true) saveSettings({ djSmartMatch: true });
+        player.organizePlaylistSmartMatch?.();
+      }
+    }
+  }, 'Organiser');
+
   const crateSection = h('section.dj-crate',
-    h('header.dj-crate-head', h('h2', 'Up next'), crateCount),
+    h('header.dj-crate-head',
+      h('div.dj-crate-head-l', h('h2', 'Up next'), crateCount),
+      organizeBtn),
     crateList);
 
   const consoleView = createDjConsole(player, { mode: 'booth', sidePanel: crateSection });
@@ -46,29 +63,31 @@ export async function render(page) {
     onclick: () => saveSettings({ autoMix: true, transitionStyle: s.id, transitionStyleChosen: true })
   }, s.label));
 
-  // Master BPM lock control: Libre (auto) or locked fixed BPM (e.g. 170 BPM) with - / + ±1 BPM nudges
+  // Master BPM control: cycles cleanly Libre (default) -> Auto (Smart Match) -> Fixe XXX 🔒 (with -/+) -> Libre
   const bpmDecBtn = h('button.dj-bpm-step', {
     type: 'button',
     title: 'Master BPM -1',
     'aria-label': 'Diminuer Master BPM de 1',
     onclick: () => {
-      const cur = normalizeMasterBpm(settings.beatmatchMasterBpm);
-      if (cur != null) saveSettings({ beatmatchMasterBpm: Math.max(60, Math.round(cur - 1)) });
+      const cur = normalizeMasterBpmSetting(settings.beatmatchMasterBpm);
+      if (typeof cur === 'number') saveSettings({ beatmatchMasterBpm: Math.max(60, Math.round(cur - 1)) });
     }
   }, '−');
   const bpmLockBtn = h('button.dj-chip.dj-bpm-lock', {
     type: 'button',
-    title: 'Verrouiller un BPM fixe sur tout le set (cliquer pour verrouiller le BPM actuel ou déverrouiller)',
+    title: 'Cliquer pour alterner : BPM Libre (recommandé, glisse en temps calme) → BPM Auto Smart → BPM Fixe 🔒',
     onclick: () => {
-      const cur = normalizeMasterBpm(settings.beatmatchMasterBpm);
-      if (cur != null) {
-        saveSettings({ beatmatchMasterBpm: null });
-      } else {
+      const cur = normalizeMasterBpmSetting(settings.beatmatchMasterBpm);
+      if (cur == null) {
+        saveSettings({ beatmatchMasterBpm: 'smart' });
+      } else if (cur === 'smart') {
         const snap = player.djSnapshot?.();
         const outDeck = snap?.activeSide === 'B' ? snap?.deckB : snap?.deckA;
-        const measured = outDeck?.nativeBpm || outDeck?.liveBpm || player.audioBpmOf?.(player.current) || 170;
+        const measured = player.effectiveMasterBpm?.() || outDeck?.nativeBpm || outDeck?.liveBpm || player.audioBpmOf?.(player.current) || 170;
         const target = Math.max(60, Math.min(220, Math.round(measured)));
         saveSettings({ beatmatchMasterBpm: target });
+      } else {
+        saveSettings({ beatmatchMasterBpm: null });
       }
     }
   }, 'BPM: Libre');
@@ -77,15 +96,15 @@ export async function render(page) {
     title: 'Master BPM +1',
     'aria-label': 'Augmenter Master BPM de 1',
     onclick: () => {
-      const cur = normalizeMasterBpm(settings.beatmatchMasterBpm);
-      if (cur != null) saveSettings({ beatmatchMasterBpm: Math.min(220, Math.round(cur + 1)) });
+      const cur = normalizeMasterBpmSetting(settings.beatmatchMasterBpm);
+      if (typeof cur === 'number') saveSettings({ beatmatchMasterBpm: Math.min(220, Math.round(cur + 1)) });
     }
   }, '+');
   const masterBpmGroup = h('div.dj-master-bpm', bpmDecBtn, bpmLockBtn, bpmIncBtn);
 
   const smartMatchToggle = h('button.dj-chip', {
     type: 'button',
-    title: 'Mode facile : analyse en avance la file et choisit le prochain morceau le plus compatible (BPM + tonalité)',
+    title: 'Mode Auto-DJ facile : analyse en avance la file et choisit le prochain morceau le plus compatible (BPM + tonalité)',
     onclick: () => {
       const next = settings.djSmartMatch !== true;
       saveSettings({ djSmartMatch: next });
@@ -146,7 +165,7 @@ export async function render(page) {
   let optsOpen = false;
   const optsPopover = h('div.dj-opts-popover', { hidden: true, role: 'dialog', 'aria-label': 'Options DJ' },
     optRow('Cible de drop', 'Où placer le changement de basses', dropModeBtn),
-    optRow('Maintien sortante', 'Durée des aigus / percus sortants', holdBtn),
+    optRow('Maintien sortante', 'Durée du fondu & hi-hats sortants', holdBtn),
     optRow('Rappels basses', 'Tease basses avant & après le swap', recallsBtn),
     optRow('Decks A / B', 'Alterner gauche/droite à chaque mix', altDecksBtn),
     optRow('Skip sans BPM', 'Passer les tracks sans kick détectable', skipNoBpmBtn),
@@ -191,7 +210,8 @@ export async function render(page) {
     const dropModeLabel = DROP_MODE_PROFILES[dropModeId].shortLabel;
     const holdId = normalizeOutHold(settings.beatmatchOutHold);
     const holdLabel = OUT_HOLD_PROFILES[holdId].label.replace(' (default)', '');
-    const masterBpm = normalizeMasterBpm(settings.beatmatchMasterBpm);
+    const masterMode = normalizeMasterBpmSetting(settings.beatmatchMasterBpm);
+    const effMaster = player.effectiveMasterBpm?.();
 
     autoToggle.classList.toggle('active', on);
     autoToggle.setAttribute('aria-pressed', String(on));
@@ -204,18 +224,32 @@ export async function render(page) {
     });
 
     masterBpmGroup.hidden = !isBm;
-    const locked = masterBpm != null;
-    bpmDecBtn.hidden = !locked;
-    bpmIncBtn.hidden = !locked;
-    bpmLockBtn.classList.toggle('active', locked);
-    bpmLockBtn.setAttribute('aria-pressed', String(locked));
-    bpmLockBtn.textContent = locked ? `BPM: ${masterBpm} 🔒` : 'BPM: Libre';
+    const isFixed = typeof masterMode === 'number';
+    const isSmart = masterMode === 'smart';
+    bpmDecBtn.hidden = !isFixed;
+    bpmIncBtn.hidden = !isFixed;
+    bpmLockBtn.classList.toggle('active', isFixed || isSmart);
+    bpmLockBtn.setAttribute('aria-pressed', String(isFixed || isSmart));
+    bpmLockBtn.textContent = isFixed
+      ? `BPM: ${masterMode} 🔒`
+      : isSmart
+        ? (effMaster ? `BPM: Auto (${effMaster})` : 'BPM: Auto')
+        : 'BPM: Libre';
 
     const smartOn = settings.djSmartMatch === true;
     smartMatchToggle.hidden = !isBm;
     smartMatchToggle.classList.toggle('active', smartOn);
     smartMatchToggle.setAttribute('aria-pressed', String(smartOn));
     smartMatchToggle.textContent = smartOn ? 'Smart Match: On' : 'Smart Match';
+
+    const org = player.smartOrganize;
+    if (org?.active) {
+      organizeBtn.classList.add('running');
+      organizeBtn.textContent = `Stop (${org.done}/${org.total})`;
+    } else {
+      organizeBtn.classList.remove('running');
+      organizeBtn.textContent = 'Organiser';
+    }
 
     dropModeBtn.textContent = dropModeLabel;
     dropModeBtn.classList.toggle('active', dropModeId !== 'outro');
@@ -239,6 +273,7 @@ export async function render(page) {
   };
   syncControls();
   cleanups.push(store.on('settings', syncControls));
+  cleanups.push(player.on('automix', syncControls));
 
   const toolbar = h('div.dj-booth-bar',
     h('div.dj-booth-title', h('h1', 'DJ Booth')),
@@ -257,9 +292,11 @@ export async function render(page) {
     // During an active crossfade, player.index has already advanced to f.to: keep f.from as row 0 so
     // the Up next crate stays 100% synchronized with Deck A and Deck B instead of shifting by 1!
     const start = f ? Math.max(0, player.index - 1) : Math.max(0, player.index);
-    const curIdx = f ? start : player.index;
-    const nextIdx = curIdx + 1;
-    const slice = queue.slice(start, start + 40);
+    let slice = queue.slice(start, start + 40).map((track, offset) => ({ track, idx: start + offset }));
+    // When repeat === 'all' on the last track, mirror the wrap-around track that Deck B actually loads!
+    if (!f && player.repeat === 'all' && queue.length > 1 && player.index === queue.length - 1) {
+      slice = [...slice, { track: queue[0], idx: 0 }];
+    }
     const snap = player.djSnapshot?.();
     const activeSide = snap?.activeSide || 'A';
     const nextSide = snap?.incomingSide || 'B';
@@ -267,24 +304,25 @@ export async function render(page) {
     const inDeckSnap = activeSide === 'B' ? snap?.deckA : snap?.deckB;
     const smartAnchor = f ? f.to : player.current;
 
-    const rows = slice.map((track, offset) => {
-      const idx = start + offset;
-      const current = idx === curIdx;
-      const next = idx === nextIdx;
+    const rows = slice.map(({ track, idx }, offset) => {
+      const current = offset === 0;
+      const next = offset === 1;
       // NEVER display aliased 5 Hz SoundCloud waveform BPM guesses: only real audio/deck/explicit BPMs!
       const liveBpm = current ? outDeckSnap?.nativeBpm : next ? inDeckSnap?.nativeBpm : null;
       const realBpm = player.realBpmOf?.(track) ?? null;
       const bpm = liveBpm || realBpm || null;
+      const keyObj = player.keyOf?.(track) || null;
+      const keyCode = keyObj ? camelot(keyObj) : null;
       const scanning = !bpm && (!!player.analysisJobs?.has?.(track.id) || (next && snap?.state === 'preroll'));
-      const note = offset > 0 ? player.blendNote?.(idx - 1) : null;
-      const compareRow = f ? idx > nextIdx : offset > 0;
+      const note = offset > 0 && idx > 0 ? player.blendNote?.(idx - 1) : null;
+      const compareRow = f ? offset > 1 : offset > 0;
       const smart = compareRow ? player.smartMatchScore?.(track, smartAnchor) : null;
       const c = cues.getCues(track.id);
       const hasDrop = c.dropIn != null || c.dropOut != null;
       const side = current ? activeSide : next ? nextSide : null;
-      return { track, idx, offset, current, next, side, bpm, scanning, note, smart, hasDrop };
+      return { track, idx, offset, current, next, side, bpm, keyCode, scanning, note, smart, hasDrop };
     });
-    const sig = `${player.index}|${f ? 1 : 0}|${activeSide}|${player.shuffleMode}|${settings.djSmartMatch ? 1 : 0}|${rows.map(r => `${r.track.id}:${r.bpm ? Math.round(r.bpm * 10) : r.scanning ? 's' : ''}:${r.hasDrop ? 'd' : ''}:${r.smart?.score ?? ''}:${r.note?.text || ''}`).join(',')}`;
+    const sig = `${player.index}|${f ? 1 : 0}|${activeSide}|${player.shuffleMode}|${settings.djSmartMatch ? 1 : 0}|${player.repeat}|${rows.map(r => `${r.track.id}:${r.bpm ? Math.round(r.bpm * 10) : r.scanning ? 's' : ''}:${r.keyCode || ''}:${r.hasDrop ? 'd' : ''}:${r.smart?.score ?? ''}:${r.note?.text || ''}`).join(',')}`;
     if (sig === crateSig) return;
     crateSig = sig;
     clear(crateList);
@@ -293,7 +331,7 @@ export async function render(page) {
       crateList.append(h('p.muted.small.dj-crate-empty', 'Queue is empty. Play a playlist or track to load the decks.'));
       return;
     }
-    rows.forEach(({ track, idx, offset, current, next, side, bpm, scanning, note, smart, hasDrop }) => {
+    rows.forEach(({ track, idx, offset, current, next, side, bpm, keyCode, scanning, note, smart, hasDrop }) => {
       const locked = isLocked(track);
       const art = h('span.dj-crate-art');
       const src = artwork(track.artwork_url || track.user?.avatar_url, 't120x120');
@@ -305,6 +343,7 @@ export async function render(page) {
         const tip = `Compatibilité DJ : ${smart.score}%${smart.stretchPct != null ? ` (tempo ±${smart.stretchPct}%)` : ''}${smart.keyRel?.to ? ` · ${smart.keyRel.to}` : ''}`;
         badges.push(h(`span.dj-crate-match${tier}`, { title: tip }, smart.label));
       }
+      if (keyCode) badges.push(h('span.dj-crate-key', keyCode));
       if (hasDrop) badges.push(h('span.dj-crate-drop', 'DROP'));
       else if (!badges.length && note) badges.push(h('span.dj-crate-note' + (note.ok === true ? '.good' : note.ok === false ? '.warn' : ''), note.text));
       crateList.append(h('button.dj-crate-row' + (current ? '.current' : next ? '.next' : '') + sideCls, {
@@ -316,10 +355,12 @@ export async function render(page) {
       art,
       h('span.dj-crate-info',
         h('span.dj-crate-name', track.title || 'Untitled'),
-        h('span.dj-crate-artist', track.user?.username || '')),
-      h('span.dj-crate-badges', ...badges),
-      h('span.dj-crate-bpm', bpm ? `${Math.round(bpm)} BPM` : scanning ? 'Scan…' : '—'),
-      h('span.dj-crate-dur', duration(track.duration))));
+        h('span.dj-crate-sub',
+          h('span.dj-crate-artist', track.user?.username || ''),
+          badges.length ? h('span.dj-crate-badges', ...badges) : null)),
+      h('span.dj-crate-meta',
+        h('span.dj-crate-bpm', bpm ? `${Math.round(bpm)} BPM` : scanning ? 'Scan…' : '—'),
+        h('span.dj-crate-dur', duration(track.duration)))));
     });
   };
 

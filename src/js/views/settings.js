@@ -15,7 +15,7 @@ import * as mixlearn from '../mixlearn.js';
 import * as mixpairs from '../mixpairs.js';
 import * as lab from '../lab.js';
 import { styleName } from '../transitions.js';
-import { BRIDGE_CHOICES, GLIDE_PROFILES, OUT_HOLD_PROFILES, DROP_MODE_PROFILES, isBeatmatchStyle, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold, normalizeDropMode, normalizeMasterBpm } from '../beatmatch.js';
+import { BRIDGE_CHOICES, GLIDE_PROFILES, OUT_HOLD_PROFILES, DROP_MODE_PROFILES, isBeatmatchStyle, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold, normalizeDropMode, normalizeMasterBpmSetting } from '../beatmatch.js';
 import * as look from '../appearance.js';
 import { pageHeader, button, toast, avatar, confirmDialog, promptDialog, removeAllDownloads } from '../ui.js';
 import { subscribeUpdates, performUpdate, updateStatusText } from '../updates.js';
@@ -896,18 +896,18 @@ async function autoMixTab(cleanups) {
   cleanups.push(() => clearInterval(timer));
 
   const MASTER_BPM_CHOICES = [
-    { id: 'auto', label: 'Libre (auto)' },
-    { id: '160', label: '160' },
+    { id: 'auto', label: 'Libre (recommandé)' },
+    { id: 'smart', label: 'Auto Smart' },
     { id: '165', label: '165' },
     { id: '170', label: '170' },
     { id: '175', label: '175' },
     { id: '180', label: '180' },
     { id: '185', label: '185' }
   ];
-  const masterBpmRow = chipRow('Master BPM (tempo fixe)', 'Lock the entire Seamless DJ set to a fixed BPM so tracks never speed up or slow down between transitions. Choose Libre (auto) for gradual tempo bridging.',
+  const masterBpmRow = chipRow('Master BPM', 'Libre keeps natural tempos and adjusts silently in calm moments after each mix (recommended). Auto Smart adapts a fixed BPM to your Smart Match cluster. Numeric values lock the whole set.',
     MASTER_BPM_CHOICES,
-    String(normalizeMasterBpm(settings.beatmatchMasterBpm) ?? 'auto'),
-    v => saveSettings({ beatmatchMasterBpm: v === 'auto' ? null : Number(v) }));
+    String(normalizeMasterBpmSetting(settings.beatmatchMasterBpm) ?? 'auto'),
+    v => saveSettings({ beatmatchMasterBpm: v === 'auto' ? null : v === 'smart' ? 'smart' : Number(v) }));
 
   const bmControls = h('div.automix-beatmatch-opts',
     masterBpmRow,
@@ -930,9 +930,9 @@ async function autoMixTab(cleanups) {
     toggleRow('Rhythmic bass recalls (teasing)', 'Perform short on-beat bass teases before the main swap and a brief recall of the outgoing track afterward to harmonize the transition.',
       settings.beatmatchRecalls !== false,
       on => saveSettings({ beatmatchRecalls: on })),
-    toggleRow('Dual-deck tempo ramp', 'Glide both songs together during the blend so the incoming song arrives closer to its native BPM without breaking beat lock.',
-      settings.beatmatchDualRamp !== false,
-      on => saveSettings({ beatmatchDualRamp: on })),
+    toggleRow('Dual-deck tempo ramp during mix', 'Off by default: keeps BPM 100% constant during transitions and shifts tempo only during calm moments afterward.',
+      settings.beatmatchDualRamp === true,
+      on => saveSettings({ beatmatchDualRamp: on, beatmatchDualRampChosen: true })),
     toggleRow('Alternate Left / Right decks', 'Keep the incoming track on its side (Left A -> Right B -> Left A) after each mix, like physical dual DJ decks.',
       settings.djAlternateDecks !== false,
       on => saveSettings({ djAlternateDecks: on })),
@@ -952,7 +952,7 @@ async function autoMixTab(cleanups) {
     const styleSel = styleRow.querySelector?.('select');
     if (styleSel) styleSel.value = settings.transitionStyle || 'blend';
     bmControls.hidden = !isBeatmatchStyle(settings.transitionStyle);
-    const curMaster = String(normalizeMasterBpm(settings.beatmatchMasterBpm) ?? 'auto');
+    const curMaster = String(normalizeMasterBpmSetting(settings.beatmatchMasterBpm) ?? 'auto');
     masterBpmRow.querySelectorAll?.('.chip')?.forEach((chip, i) => chip.classList.toggle('active', MASTER_BPM_CHOICES[i].id === curMaster));
   };
   syncAutoMixControls();

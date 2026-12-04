@@ -429,7 +429,251 @@ async function fetchHlsBuffer(url, { full, signal }) {
 }
 
 /**
- * Fetch and decode a SoundCloud/offline stream off the main audio path, returning a full 3-band + BPM profile.
+ * Fuse our < 180 Hz kick-autocorrelation grid with Essentia.js WASM (`PercivalBpmEstimator` + `RhythmExtractor2013`).
+ * Eliminates 2:3 metric sub-harmonics at high Tekno BPMs (170-200 BPM), resolves half/double-time cleanly,
+ * and preserves sub-millisecond kick-aligned phase/downbeat.
+ */
+export function fuseBpmConsensus(ourGrid, ess, tempoOpts = null) {
+  const valid = v => Number.isFinite(v) && v >= 45 && v <= 225;
+  const foldTo = (bpm, ref) => {
+    let best = bpm;
+    let bestErr = Math.abs(bpm / ref - 1);
+    for (const k of [2, 0.5]) {
+      const cand = bpm * k;
+      const err = Math.abs(cand / ref - 1);
+      if (err < bestErr) { best = cand; bestErr = err; }
+    }
+    return { bpm: best, err: bestErr };
+  };
+
+  const sources = [];
+  if (valid(ourGrid?.bpm)) sources.push({ name: 'kick', bpm: ourGrid.bpm, w: 1.15 + clamp(ourGrid.confidence || 0, 0, 1) * 0.5 });
+  if (valid(ess?.percivalBpm)) sources.push({ name: 'percival', bpm: ess.percivalBpm, w: 1.05 });
+  if (valid(ess?.rhythmBpm)) sources.push({ name: 'rhythm', bpm: ess.rhythmBpm, w: (ess.rhythmConf || 0) >= 1.5 ? 1.05 : 0.85 });
+  if (!sources.length) return ourGrid || null;
+
+  // Pick the consensus cluster with the highest total weight (modulo 0.5x/1x/2x octaves)
+  let bestCluster = null;
+  for (const seed of sources) {
+    let totalW = 0;
+    let weightedSum = 0;
+    const members = [];
+    for (const s of sources) {
+      const f = foldTo(s.bpm, seed.bpm);
+      if (f.err <= 0.02) {
+        totalW += s.w;
+        weightedSum += f.bpm * s.w;
+        members.push({ ...s, folded: f.bpm });
+      }
+    }
+    // Slight preference when our low-end kick anchor belongs to the cluster (keeps native kick octave)
+    const kickBonus = members.some(m => m.name === 'kick') ? 0.15 : 0;
+    const score = totalW + kickBonus;
+    if (!bestCluster || score > bestCluster.score) {
+      bestCluster = { score, members, bpm: weightedSum / totalW };
+    }
+  }
+
+  let bpm = bestCluster.bpm;
+  // Fold final BPM to the octave preferred by our < 180 Hz kick grid (or tekno/genre tempoOptions)
+  const kickMember = bestCluster.members.find(m => m.name === 'kick');
+  if (kickMember) {
+    bpm = foldTo(bpm, kickMember.bpm).bpm;
+  } else if (bpm < 105 && bpm * 2 <= 205) {
+    // Essentia Percival often outputs 0.5x (e.g. 86 for 172 BPM, 92.3 for 184.5 BPM): bring electronic tempos to natural octave
+    const dbl = bpm * 2;
+    if (!tempoOpts || dbl >= 120) bpm = dbl;
+  }
+
+  const agreedCount = bestCluster.members.length;
+  const baseConf = ourGrid?.confidence || 0.72;
+  const confidence = agreedCount >= 3 ? Math.max(baseConf, 0.96) :
+    agreedCount === 2 ? Math.max(baseConf, 0.90) :
+      Math.max(baseConf, 0.76);
+
+  let grid = ourGrid ? {
+    ...ourGrid,
+    bpm,
+    period: 60 / bpm,
+    confidence: Math.min(0.98, confidence)
+  } : {
+    bpm,
+    period: 60 / bpm,
+    offset: 0,
+    confidence: Math.min(0.92, confidence)
+  };
+  if (tempoOpts) {
+    const cleanOpts = { ...tempoOpts };
+    delete cleanOpts.bpm;
+    grid = beats.orientGrid(grid, cleanOpts);
+  }
+  return grid;
+}
+
+/** Pick the strongest 35 s energetic mono slice (skipping quiet intros) for Essentia WASM analysis. */
+function pickEssentiaSlice(mono, sampleRate, profile) {
+  const maxSamples = Math.min(mono.length, Math.floor(sampleRate * 35));
+  if (mono.length <= maxSamples) return mono.slice(0);
+  let startSec = 0;
+  const low = profile?.bands?.low;
+  const rate = profile?.bands?.rate || BAND_RATE;
+  const availBins = low?.length && rate > 0 ? Math.min(low.length, Math.floor((mono.length / sampleRate) * rate)) : 0;
+  if (availBins > 0 && rate > 0) {
+    const winBins = Math.min(availBins, Math.floor(35 * rate));
+    let cur = 0;
+    for (let i = 0; i < winBins; i++) cur += low[i];
+    let best = cur, bestIdx = 0;
+    for (let i = winBins; i < availBins; i++) {
+      cur += low[i] - low[i - winBins];
+      if (cur > best) { best = cur; bestIdx = i - winBins + 1; }
+    }
+    startSec = bestIdx / rate;
+  } else if (profile?.drumsIn > 0) {
+    startSec = Math.max(0, Math.min((mono.length / sampleRate) - 35, profile.drumsIn));
+  }
+  const s0 = Math.max(0, Math.min(mono.length - maxSamples, Math.floor(startSec * sampleRate)));
+  return mono.slice(s0, s0 + maxSamples);
+}
+
+// ---- Reusable Web Worker pools (keep 100% of heavy DSP & Essentia WASM off the UI thread) ----
+
+let nativeAssetsPromise = null;
+let dspBlobUrl = null;
+
+function isFileOrigin() {
+  return typeof location !== 'undefined' && location.protocol === 'file:';
+}
+
+function loadNativeDjAssets() {
+  if (nativeAssetsPromise) return nativeAssetsPromise;
+  const loader = typeof window !== 'undefined' && window.native?.dj?.assets;
+  if (typeof loader !== 'function') return Promise.resolve(null);
+  nativeAssetsPromise = Promise.resolve().then(() => loader()).catch(() => null);
+  return nativeAssetsPromise;
+}
+
+function buildDspClassicSource(beatsSrc, taSrc, dspSrc) {
+  const beatsExports = [];
+  const beatsBody = beatsSrc.replace(/^export\s+(?:async\s+)?(?:function|const|let|var)\s+(\w+)/gm, (m, name) => {
+    beatsExports.push(name);
+    return m.replace(/^export\s+/, '');
+  });
+  const taBody = taSrc
+    .replace(/^import\s+[^\n]+\n?/gm, '')
+    .replace(/^export\s+/gm, '')
+    .replace(/\bimport\.meta\.url\b/g, 'self.location.href');
+  const dspBody = dspSrc.replace(/^import\s+[^\n]+\n?/gm, '');
+  return `"use strict";\n(() => {\nconst beats = (() => {\n${beatsBody}\nreturn { ${beatsExports.join(', ')} };\n})();\n${taBody}\n${dspBody}\n})();`;
+}
+
+async function makeDspWorker() {
+  if (isFileOrigin()) {
+    const assets = await loadNativeDjAssets();
+    if (!assets?.beatsJs || !assets?.trackAnalyzerJs || !assets?.dspWorkerJs) {
+      throw new Error('Missing native DJ DSP assets');
+    }
+    if (!dspBlobUrl) {
+      const code = buildDspClassicSource(assets.beatsJs, assets.trackAnalyzerJs, assets.dspWorkerJs);
+      dspBlobUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    }
+    return new Worker(dspBlobUrl);
+  }
+  return new Worker(new URL('./dsp-worker.js', import.meta.url), { type: 'module' });
+}
+
+async function makeEssentiaWorker() {
+  return new Worker(new URL('./essentia-worker.js', import.meta.url));
+}
+
+function hasNativeEssentia() {
+  return typeof window !== 'undefined' && typeof window.native?.dj?.essentia === 'function';
+}
+
+function createWorkerPool(makeWorker, maxWorkers = 2) {
+  const idle = [];
+  const queue = [];
+  let created = 0;
+  let nextId = 1;
+  let disabled = false;
+
+  const dispatch = (worker, task) => {
+    const id = nextId++;
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try { worker.terminate(); } catch { /* ignore */ }
+      created = Math.max(0, created - 1);
+      task.resolve(null);
+      pump();
+    }, 25000);
+    worker.onmessage = (ev) => {
+      if (done || ev.data?.id !== id) return;
+      done = true;
+      clearTimeout(timer);
+      idle.push(worker);
+      task.resolve(ev.data);
+      pump();
+    };
+    worker.onerror = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { worker.terminate(); } catch { /* ignore */ }
+      created = Math.max(0, created - 1);
+      task.resolve(null);
+      pump();
+    };
+    try {
+      worker.postMessage({ ...task.payload, id }, task.transfer || []);
+    } catch {
+      done = true;
+      clearTimeout(timer);
+      idle.push(worker);
+      task.resolve(null);
+      pump();
+    }
+  };
+
+  const pump = () => {
+    while (queue.length && (idle.length || created < maxWorkers)) {
+      const task = queue.shift();
+      const ready = idle.pop();
+      if (ready) {
+        dispatch(ready, task);
+        continue;
+      }
+      created++;
+      Promise.resolve().then(() => makeWorker()).then(worker => {
+        if (!worker) throw new Error('worker unavailable');
+        dispatch(worker, task);
+      }).catch(() => {
+        created = Math.max(0, created - 1);
+        disabled = true;
+        task.resolve(null);
+        while (queue.length) queue.shift().resolve(null);
+      });
+    }
+  };
+
+  return {
+    available: () => !disabled && typeof Worker === 'function' && typeof window !== 'undefined',
+    run(payload, transfer = []) {
+      if (!this.available()) return Promise.resolve(null);
+      return new Promise(resolve => {
+        queue.push({ payload, transfer, resolve });
+        pump();
+      });
+    }
+  };
+}
+
+const dspPool = createWorkerPool(makeDspWorker, 2);
+const essentiaPool = createWorkerPool(makeEssentiaWorker, 2);
+
+/**
+ * Fetch and decode a SoundCloud/offline stream off the main audio path, returning a full 3-band + BPM + Key profile.
+ * Runs 3-band DSP & Essentia.js WASM inside Web Workers (with pure-JS fallback when Workers aren't available).
  * Never throws: returns null on DRM streams, network failure, or decode error so live preroll fallback applies.
  */
 export async function analyzeStream(stream, track, { ctx, full = true, signal = null } = {}) {
@@ -461,12 +705,57 @@ export async function analyzeStream(stream, track, { ctx, full = true, signal = 
       mono = new Float32Array(len);
       for (let i = 0; i < len; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
     } else {
-      mono = ch0;
+      mono = new Float32Array(ch0);
     }
-    return extractTrackProfile(mono, audioBuffer.sampleRate, {
-      full: isFull,
-      tempoOpts: beats.tempoOptions(track)
-    });
+
+    const sampleRate = audioBuffer.sampleRate;
+    const tempoOpts = beats.tempoOptions(track);
+    const dspOpts = { full: isFull, tempoOpts };
+
+    // Keep an energetic slice BEFORE transferring `mono.buffer` to the DSP worker
+    const useNativeEss = hasNativeEssentia();
+    const useWebEss = !useNativeEss && !isFileOrigin() && essentiaPool.available();
+    const needEssentia = (useNativeEss || useWebEss) && (len / sampleRate) >= 8;
+    const preSlice = needEssentia ? mono.slice(0, Math.min(len, Math.floor(sampleRate * 90))) : null;
+
+    let profile = null;
+    if (dspPool.available()) {
+      const res = await dspPool.run({ pcmBuffer: mono.buffer, sampleRate, opts: dspOpts }, [mono.buffer]);
+      profile = res?.profile || null;
+    }
+    if (!profile) {
+      profile = extractTrackProfile(preSlice || mono, sampleRate, dspOpts);
+    }
+    if (signal?.aborted || !profile) return null;
+
+    // Run MTG Essentia.js WASM (PercivalBpmEstimator + RhythmExtractor2013 + KeyExtractor 'edma')
+    // Electron uses Node worker_threads via native.dj.essentia (zero CSP weakening, works from app.asar);
+    // HTTP browser preview uses the classic Web Worker in src/js/essentia-worker.js.
+    if (needEssentia && preSlice) {
+      const slice = pickEssentiaSlice(preSlice, sampleRate, profile);
+      let ess = null;
+      if (useNativeEss) {
+        ess = await window.native.dj.essentia(slice, sampleRate, isFull).catch(() => null);
+      } else {
+        const essMsg = await essentiaPool.run(
+          { pcmBuffer: slice.buffer, sampleRate, full: isFull },
+          [slice.buffer]
+        );
+        ess = essMsg?.result || null;
+      }
+      if (ess && !signal?.aborted) {
+        const fusedGrid = fuseBpmConsensus(profile.grid, ess, tempoOpts);
+        if (fusedGrid) {
+          profile.grid = fusedGrid;
+          profile.bpm = fusedGrid.bpm;
+          profile.confidence = fusedGrid.confidence;
+        }
+        if (ess.key) profile.key = ess.key;
+        profile.essentia = true;
+      }
+    }
+
+    return profile;
   } catch {
     return null;
   }

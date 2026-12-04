@@ -815,4 +815,63 @@ test('DJ Booth renders minimal 5-control header with Options popover & Master BP
   assert.equal(textOf(findOne(rows[1], 'dj-crate-name')), 'Track Incoming B');
   assert.equal(textOf(findOne(rows[1], 'dj-crate-idx')), 'B');
   assert.equal(textOf(findOne(rows[2], 'dj-crate-name')), 'Track Queued C');
+  assert.ok(findOne(page, 'dj-organize-btn'), 'renders Organiser (Smart Match) button in Up next header');
+});
+
+test('organizePlaylistSmartMatch reorders entire queue (respecting shuffle) and Master BPM Lock shows rock-solid BPM without jitter', async t => {
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  t.mock.method(globalThis, 'setTimeout', () => 0);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    p.cancelSmartOrganize();
+    p.fading = null;
+    saveSettings({ autoMix: false, transitionStyle: 'blend', beatmatchMasterBpm: null, djSmartMatch: false });
+  });
+  cues._reset(); mixmemory.reset(); mixlearn.reset();
+
+  const t0 = { id: 9701, title: 'Current 170', duration: 240000 };
+  const t1 = { id: 9702, title: 'Slow 128', duration: 240000 };
+  const t2 = { id: 9703, title: 'Match 172', duration: 240000 };
+  const t3 = { id: 9704, title: 'Match 174', duration: 240000 };
+  p.queue = [t0, t1, t2, t3]; p.index = 0; p.active = 0; p.loadId = 15; p.shuffle = true;
+  p.decks[0].track = t0;
+  Object.assign(p.decks[0].audio, { currentTime: 30, duration: 240, playbackRate: 1, paused: false });
+  p.normalizer = { ctx: { currentTime: 10 }, addDeck: () => true, setEqualizer() {} };
+  t.mock.method(p, 'prepareNext', () => {});
+
+  const mkA = (bpm, tonic) => ({ grid: { bpm, period: 60 / bpm, offset: 0, confidence: 0.95, phrase: true }, bpm, confidence: 0.95, key: { tonic, mode: 'minor', confidence: 0.85 }, full: true, duration: 240 });
+  p.trackAnalyses.set(t0.id, mkA(170, 9));
+  p.trackAnalyses.set(t1.id, mkA(128, 0));
+  p.trackAnalyses.set(t2.id, mkA(172, 9));
+  p.trackAnalyses.set(t3.id, mkA(174, 4));
+
+  saveSettings({ autoMix: true, transitionStyle: 'beatmatch', beatmatchMasterBpm: 'smart', djSmartMatch: true });
+  const ok = await p.organizePlaylistSmartMatch();
+  assert.equal(ok, true);
+  assert.deepEqual(p.queue.slice(1, 3).map(x => x.id), [t2.id, t3.id], 'places 172 and 174 BPM ahead of 128 BPM');
+  assert.ok(p.smartMasterBpm >= 170 && p.smartMasterBpm <= 174, `Smart Auto Master BPM adapted automatically (${p.smartMasterBpm})`);
+
+  // During an active Master BPM Lock mix, even if incoming audio has a +0.3% PLL micro-nudge, displayed liveBpm stays rock-solid!
+  const master = p.effectiveMasterBpm();
+  p.fading = { from: t0, to: t2, outgoing: p.decks[0], incoming: p.decks[1], seconds: 32, progress: 0.4, startedAt: null, style: 'blend', genre: 'beatmatch' };
+  p.decks[0].audio.playbackRate = master / 170;
+  p.decks[1].audio.playbackRate = (master / 172) * 1.003; // simulate +0.3% PLL phase trim
+  p.lock = {
+    timer: 1,
+    outgoing: p.decks[0].audio,
+    incoming: p.decks[1].audio,
+    outTarget: master / 170,
+    target: master / 172,
+    match: { gridOut: p.trackAnalyses.get(t0.id).grid, gridIn: p.trackAnalyses.get(t2.id).grid, ratio: 170 / 172 },
+    bridge: { lockedMaster: master, nativeBpmIn: 172, dualRamp: false },
+    isPrelocked: () => true,
+    stop() {}
+  };
+  const snap = p.djSnapshot();
+  near(snap.deckA.liveBpm, master, 1e-6);
+  near(snap.deckB.liveBpm, master, 1e-6);
 });

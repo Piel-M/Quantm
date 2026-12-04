@@ -3,7 +3,7 @@ import * as api from './api.js';
 import { normalizeEqualizer } from './equalizer.js';
 import { Emitter } from './dom.js';
 import { transitionStyles } from './lab.js';
-import { DEFAULT_MAX_BRIDGE, DEFAULT_GLIDE_PROFILE, DEFAULT_OUT_HOLD, DEFAULT_DROP_MODE, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold, normalizeDropMode, normalizeMasterBpm } from './beatmatch.js';
+import { DEFAULT_MAX_BRIDGE, DEFAULT_GLIDE_PROFILE, DEFAULT_OUT_HOLD, DEFAULT_DROP_MODE, normalizeBridgeStretch, normalizeGlideProfile, normalizeOutHold, normalizeDropMode, normalizeMasterBpmSetting } from './beatmatch.js';
 import { toast } from './ui.js';
 import { isExternal } from './sources.js';
 
@@ -152,8 +152,8 @@ const defaults = {
   beatmatchOutHold: DEFAULT_OUT_HOLD,        // Seamless DJ: how long the outgoing track stays audible (short | balanced | long | extended)
   beatmatchDropMode: DEFAULT_DROP_MODE,      // Seamless DJ: drop target mode (last | aggressive | outro)
   beatmatchRecalls: true,                    // Seamless DJ: rhythmic DJ bass tease & post-swap recalls
-  beatmatchDualRamp: true,                   // Seamless DJ: dual-deck synchronized tempo ramp during blend
-  beatmatchMasterBpm: null,                  // Seamless DJ: optional locked Master BPM (null = auto/gradual, or 60..220)
+  beatmatchDualRamp: false,                  // Seamless DJ: default OFF (never change BPM mid-transition; adjust during calm moments after!)
+  beatmatchMasterBpm: null,                  // Seamless DJ: null = Libre (default), 'smart' = Smart Match auto BPM, or 60..220 fixed BPM
   beatmatchSkipNoBeat: false,                // Seamless DJ: optionally skip queued tracks with no analyzable BPM
   djSmartMatch: false,                       // Seamless DJ: auto-pick & pre-analyze the best BPM+key matching track in the queue
   djDockAuto: true,                          // Auto-open the live Serato-style DJ Deck during transitions
@@ -178,8 +178,8 @@ settings.beatmatchGlide = normalizeGlideProfile(settings.beatmatchGlide);
 settings.beatmatchOutHold = normalizeOutHold(settings.beatmatchOutHold);
 settings.beatmatchDropMode = normalizeDropMode(settings.beatmatchDropMode);
 settings.beatmatchRecalls = settings.beatmatchRecalls !== false;
-settings.beatmatchDualRamp = settings.beatmatchDualRamp !== false;
-settings.beatmatchMasterBpm = normalizeMasterBpm(settings.beatmatchMasterBpm);
+settings.beatmatchDualRamp = settings.beatmatchDualRamp === true;
+settings.beatmatchMasterBpm = normalizeMasterBpmSetting(settings.beatmatchMasterBpm);
 settings.beatmatchSkipNoBeat = settings.beatmatchSkipNoBeat === true;
 settings.djSmartMatch = settings.djSmartMatch === true;
 settings.djDockAuto = settings.djDockAuto !== false;
@@ -192,6 +192,8 @@ if (savedSettings?.transitionStyle === 'auto' && !savedSettings.transitionStyleC
 if (savedSettings?.beatmatchMaxStretch === 0.14 && !savedSettings.beatmatchMaxStretchChosen) settings.beatmatchMaxStretch = 'any';
 // Crisp 100 Hz bars are now the default unless the user explicitly enabled Smooth mode
 if (savedSettings?.djWaveSmooth === true && !savedSettings.djWaveSmoothChosen) settings.djWaveSmooth = false;
+// Never ramp BPM mid-transition by default (tempo adjustments happen in calm moments after the mix)
+if (savedSettings?.beatmatchDualRamp === true && !savedSettings.beatmatchDualRampChosen) settings.beatmatchDualRamp = false;
 
 export function saveSettings(patch) {
   if ('transitionStyle' in patch && !transitionStyles().includes(patch.transitionStyle)) patch = { ...patch, transitionStyle: defaults.transitionStyle };
@@ -201,7 +203,7 @@ export function saveSettings(patch) {
   if ('beatmatchDropMode' in patch) patch = { ...patch, beatmatchDropMode: normalizeDropMode(patch.beatmatchDropMode) };
   if ('beatmatchRecalls' in patch) patch = { ...patch, beatmatchRecalls: !!patch.beatmatchRecalls };
   if ('beatmatchDualRamp' in patch) patch = { ...patch, beatmatchDualRamp: !!patch.beatmatchDualRamp };
-  if ('beatmatchMasterBpm' in patch) patch = { ...patch, beatmatchMasterBpm: normalizeMasterBpm(patch.beatmatchMasterBpm) };
+  if ('beatmatchMasterBpm' in patch) patch = { ...patch, beatmatchMasterBpm: normalizeMasterBpmSetting(patch.beatmatchMasterBpm) };
   if ('beatmatchSkipNoBeat' in patch) patch = { ...patch, beatmatchSkipNoBeat: !!patch.beatmatchSkipNoBeat };
   if ('djSmartMatch' in patch) patch = { ...patch, djSmartMatch: !!patch.djSmartMatch };
   if ('djDockAuto' in patch) patch = { ...patch, djDockAuto: !!patch.djDockAuto };

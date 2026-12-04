@@ -17,10 +17,19 @@ module.exports = [
   },
   {
     files: ['src/**/*.js'],
+    ignores: ['src/js/essentia-worker.js', 'src/js/dsp-worker.js'],
     languageOptions: { sourceType: 'module', globals: { ...globals.browser, Hls: 'readonly' } }
   },
   {
-    files: ['main.js', 'preload.js', 'human-check.js', 'tag-page.js', 'updater.js', 'offline.js', 'crashlog.js', 'auth-store.js', 'import-sources.js', 'window-snap.js', 'discord.js', 'eslint.config.js', '.github/scripts/**/*.js', 'scripts/**/*.js'],
+    files: ['src/js/essentia-worker.js'],
+    languageOptions: { sourceType: 'script', globals: { ...globals.worker, EssentiaWASM: 'readonly', Essentia: 'readonly' } }
+  },
+  {
+    files: ['src/js/dsp-worker.js'],
+    languageOptions: { sourceType: 'module', globals: globals.worker }
+  },
+  {
+    files: ['main.js', 'preload.js', 'human-check.js', 'tag-page.js', 'updater.js', 'offline.js', 'crashlog.js', 'auth-store.js', 'import-sources.js', 'window-snap.js', 'discord.js', 'dj-essentia.js', 'eslint.config.js', '.github/scripts/**/*.js', 'scripts/**/*.js'],
     languageOptions: { sourceType: 'commonjs', globals: globals.node }
   },
   {

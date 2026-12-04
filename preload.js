@@ -67,5 +67,9 @@ contextBridge.exposeInMainWorld('native', {
   },
   info: () => ipcRenderer.invoke('app:info'),
   lab: { recipes: () => ipcRenderer.invoke('lab:recipes') },
+  dj: {
+    assets: () => ipcRenderer.invoke('dj:assets'),
+    essentia: (pcm, sampleRate, full) => ipcRenderer.invoke('dj:essentia', { pcm, sampleRate, full })
+  },
   openCrashLogs: () => ipcRenderer.invoke('app:openCrashLogs')
 });

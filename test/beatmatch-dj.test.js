@@ -11,15 +11,21 @@ import {
   computePhaseResnap,
   describeBridge,
   outHoldProfile,
+  computeOutStart,
   pickTargetDropOut,
   planBassRecalls,
   normalizeMasterBpm,
+  normalizeMasterBpmSetting,
   masterRateFor,
+  findCalmWindow,
+  computeSmartMasterBpm,
+  planSmartPlaylistOrder,
   MAX_OUT_DRIFT,
   BEATMATCH_STYLE
 } from '../src/js/beatmatch.js';
 import { BeatLock, alignedStart } from '../src/js/automix.js';
 import { phaseError } from '../src/js/beats.js';
+import { fuseBpmConsensus } from '../src/js/track-analyzer.js';
 
 installBrowser();
 const startup = mock.method(globalThis, 'setInterval', () => 0);
@@ -537,8 +543,8 @@ test('Seamless DJ mode plans full 16-bar blends at 120 BPM (32 s), bridges 120 -
   // Rating works under beatmatch style
   assert.equal(p.rateMix('good'), true);
 
-  // Advance glide to completion
-  now += 40000;
+  // Advance glide to completion (imperceptible Natural glide spans up to 48 s)
+  now += 55000;
   timers.get(p.tempoRelease.glide)();
   assert.equal(p.tempoRelease, null);
   near(incoming.audio.playbackRate, 1, 1e-9);
@@ -668,11 +674,10 @@ test('beatmatchOutHold keeps outgoing volume and mids/highs audible longer and m
 
   const eqLegacy = eqLevels(false, 0.65, 1, 0.5, false, null);
   const eqHeld = eqLevels(false, 0.65, 1, 0.5, false, 0.72);
-  near(eqHeld.mid, 0, 1e-6);
   near(eqHeld.high, 0, 1e-6);
   assert.ok(eqHeld.mid > eqLegacy.mid, 'held mids are louder than legacy fade');
 
-  // 3) Manual dropOut (A) + manual dropIn (B) override auto drops and apply outStart
+  // 3) Manual dropOut (A) + manual dropIn (B) override auto drops and apply dynamic smooth fade-out (never a 2 s cliff!)
   const { p, from, to, outgoing, incoming } = playerFixture(t);
   const gA = makeGrid(128, { downbeat: 0, offset: 0 });
   const gB = makeGrid(128, { downbeat: 0, offset: 0 });
@@ -698,8 +703,8 @@ test('beatmatchOutHold keeps outgoing volume and mids/highs audible longer and m
   assert.ok(p.fading, 'crossfade started with manual drop pins');
   // 188 - 176 = 12 s into 24 s mix => bassCenter = 0.5, startAt = 22 - 12 = 10 s
   near(p.fading.bassOpts.bassCenter, 0.5, 0.03);
-  assert.ok(p.fading.bassOpts.outStart >= 0.70, `outStart applied (${p.fading.bassOpts.outStart})`);
-  assert.ok(p.fading.shapeOut.outStart >= 0.70, `shapeOut.outStart applied (${p.fading.shapeOut.outStart})`);
+  const fadeOutSec = (1 - p.fading.shapeOut.outStart) * p.fading.seconds;
+  assert.ok(p.fading.shapeOut.outStart > 0.52 && fadeOutSec >= 8, `smooth progressive outgoing fade-out (${fadeOutSec.toFixed(1)} s, outStart=${p.fading.shapeOut.outStart.toFixed(2)})`);
   assert.match(p.fading.reason, /manual drop-swap/);
   p.cutFade();
   p.stopLock();
@@ -830,19 +835,147 @@ test('Master BPM Lock locks both decks to exact fixed BPM (with half/double-time
 });
 
 test('eqLevels keeps outgoing hi-hats open late into Seamless DJ blends while mids ease out cleanly', () => {
-  const outStart = outHoldProfile('long').outStart; // 0.84
-  // Before outStart: both outgoing mid and high stay completely open (0 dB)
-  const at75 = eqLevels(false, 0.75, 1, 0.5, null, outStart);
-  near(at75.mid, 0, 1e-6);
-  near(at75.high, 0, 1e-6);
+  const outStart = computeOutStart(0.45, 36, outHoldProfile('long')); // ~0.56 -> 16 s smooth fade-out!
+  assert.ok((1 - outStart) * 36 >= 14, `smooth fade-out spans >= 14 s (outStart=${outStart.toFixed(2)})`);
+  // Right after swap (0.50): outgoing hi-hats stay 100% open (0 dB)
+  const at50 = eqLevels(false, 0.50, 1, 0.45, null, outStart);
+  near(at50.high, 0, 1e-6);
 
-  // Past outStart (0.90): outgoing mids have clearly eased out (-2.85 dB), while hi-hats remain untouched (0 dB)!
-  const at90 = eqLevels(false, 0.90, 1, 0.5, null, outStart);
-  assert.ok(at90.mid < -2.5, `outgoing mids ease out (${at90.mid.toFixed(2)} dB)`);
-  assert.ok(at90.high > -0.1, `outgoing hi-hats remain open (${at90.high.toFixed(2)} dB)`);
+  // Mid-way through smooth fade-out (0.76): outgoing mids have eased out to prevent 303/vocal clash,
+  // while hi-hats remain untouched (0 dB)!
+  const at76 = eqLevels(false, 0.76, 1, 0.45, null, outStart);
+  assert.ok(at76.mid < -2.5, `outgoing mids ease out (${at76.mid.toFixed(2)} dB)`);
+  assert.ok(at76.high > -0.1, `outgoing hi-hats remain open (${at76.high.toFixed(2)} dB)`);
 
   // End of blend (1.0): hi-hats finish with a gentle -6 dB roll-off (not a harsh -14 dB cut) while mids reach -9 dB
-  const atEnd = eqLevels(false, 1.0, 1, 0.5, null, outStart);
+  const atEnd = eqLevels(false, 1.0, 1, 0.45, null, outStart);
   near(atEnd.high, -6, 1e-4);
   near(atEnd.mid, -9, 1e-4);
+});
+
+test('fuseBpmConsensus eliminates 2:3 Tekno outliers and resolves Essentia 0.5x octaves cleanly', () => {
+  // 195 BPM Tekno: kick=195, Percival=97.51 (0.5x), Rhythm2013=130.04 (2:3 outlier!) -> consensus = 195.0!
+  const f195 = fuseBpmConsensus(makeGrid(195.0, { confidence: 0.75 }), { percivalBpm: 97.51, rhythmBpm: 130.04, rhythmConf: 2.66 });
+  near(f195.bpm, 195.0, 0.15);
+  assert.ok(f195.confidence >= 0.90);
+
+  // 184.5 BPM Tekno: kick=184.5, Percival=92.29 (0.5x), Rhythm2013=92.29 (0.5x) -> all 3 agree -> 184.5!
+  const f184 = fuseBpmConsensus(makeGrid(184.5, { confidence: 0.8 }), { percivalBpm: 92.29, rhythmBpm: 92.29, rhythmConf: 3.47 });
+  near(f184.bpm, 184.5, 0.15);
+  assert.ok(f184.confidence >= 0.95);
+
+  // Drumless intro where kick grid missed, Essentia Percival + Rhythm agree on 172 -> recovers 172 BPM!
+  const f172 = fuseBpmConsensus(null, { percivalBpm: 86.1, rhythmBpm: 172.2, rhythmConf: 3.1 });
+  near(f172.bpm, 172.2, 0.15);
+});
+
+test('findCalmWindow & calm-aware BeatLock.release wait for breakdowns before shifting tempo', t => {
+  let now = 1000;
+  const timers = new Map();
+  let nextId = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', (fn, ms) => { timers.set(++nextId, { fn, ms }); return nextId; });
+  t.mock.method(globalThis, 'clearInterval', id => timers.delete(id));
+
+  // Synthetic 60 s track: strong kicks 0..10 s, calm breakdown 10..20 s, strong kicks 20..60 s
+  const rate = 100;
+  const low = new Uint8Array(60 * rate);
+  for (let i = 0; i < low.length; i++) {
+    const sec = i / rate;
+    low[i] = sec >= 10 && sec < 20 ? 12 : 210;
+  }
+  const bands = { rate, duration: 60, low };
+
+  const wAt4 = findCalmWindow(bands, 4, 30);
+  assert.equal(wAt4.isCalmNow, false);
+  assert.ok(wAt4.nextCalmSec >= 9 && wAt4.nextCalmSec <= 11, `detected upcoming breakdown at ${wAt4.nextCalmSec}s`);
+  const wAt12 = findCalmWindow(bands, 12, 30);
+  assert.equal(wAt12.isCalmNow, true, 'recognizes active calm breakdown');
+
+  // BeatLock.release waits at constant BPM during pounding kicks (4..9 s), then glides invisibly during breakdown (10..20 s)!
+  const gA = makeGrid(170);
+  const gB = makeGrid(176);
+  const br = planTempoBridge(gA, gB, { dualRamp: false });
+  const outA = { currentTime: 180, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  const inB = { currentTime: 4, playbackRate: br.inStart, paused: false, ended: false, seeking: false, duration: 60 };
+  const lock = new BeatLock(outA, inB, br, 1, false, { bridge: br });
+  let done = false;
+  lock.release(() => { done = true; }, { targetRate: 1, bands, maxWaitSec: 20 });
+  assert.equal(lock.glideInfo.waitingForCalm, true, 'starts waiting for approaching breakdown');
+  const glideEntry = timers.get(lock.glide);
+
+  // Advance 4 seconds of pounding kicks (4s -> 8s): playbackRate MUST stay 100% constant!
+  for (let s = 0; s < 100; s++) {
+    now += 40;
+    inB.currentTime += 0.04;
+    glideEntry.fn();
+  }
+  near(inB.playbackRate, br.inStart, 1e-6);
+  assert.equal(lock.glideInfo.waitingForCalm, true);
+
+  // Enter the breakdown (10s -> 22s): tempo glides cleanly to 1.0x during the calm moment!
+  inB.currentTime = 10.5;
+  for (let s = 0; s < 400 && !done; s++) {
+    now += 40;
+    inB.currentTime += 0.04;
+    glideEntry.fn();
+  }
+  assert.equal(done, true, 'glide completed cleanly inside the calm breakdown');
+  near(inB.playbackRate, 1, 1e-6);
+});
+
+test('planSmartPlaylistOrder & computeSmartMasterBpm organize playlists for shuffle ON (free) and OFF (loose order)', () => {
+  assert.equal(normalizeMasterBpmSetting('smart'), 'smart');
+  assert.equal(normalizeMasterBpmSetting(null), null);
+  assert.equal(normalizeMasterBpmSetting(172), 172);
+
+  const cur = { id: 1, bpm: 170, key: { tonic: 9, mode: 'minor', confidence: 0.9 } };
+  const items = [
+    { track: { id: 2 }, feat: { id: 2, bpm: 130, key: { tonic: 0, mode: 'major', confidence: 0.9 } }, analyzed: true },
+    { track: { id: 3 }, feat: { id: 3, bpm: 171, key: { tonic: 9, mode: 'minor', confidence: 0.9 } }, analyzed: true, hasDrop: true },
+    { track: { id: 4 }, feat: { id: 4, bpm: 132, key: { tonic: 0, mode: 'major', confidence: 0.9 } }, analyzed: true },
+    { track: { id: 5 }, feat: { id: 5, bpm: 173, key: { tonic: 4, mode: 'minor', confidence: 0.9 } }, analyzed: true, hasDrop: true },
+    { track: { id: 6 }, feat: { id: 6, bpm: null }, analyzed: false }
+  ];
+
+  // Shuffle ON: completely ignores original order -> chains 170-cluster (3 & 5) ahead of 130-cluster (2 & 4), unanalyzed last!
+  const shuf = planSmartPlaylistOrder(cur, items, { shuffle: true, maxStretch: 0.12 });
+  assert.deepEqual(shuf.ordered.slice(0, 2).map(x => x.track.id).sort(), [3, 5], 'chains closest 170 BPM+key cluster first');
+  assert.equal(shuf.ordered.at(-1).track.id, 6, 'places unanalyzed tracks at the end');
+  assert.ok(shuf.smartMasterBpm >= 170 && shuf.smartMasterBpm <= 173, `auto Master BPM fits cluster (${shuf.smartMasterBpm})`);
+
+  // Shuffle OFF: still promotes the 170-BPM cluster (3 & 5) ahead of 130/132 to avoid a brutal 40 BPM jump!
+  const seq = planSmartPlaylistOrder(cur, items, { shuffle: false, maxStretch: 0.12 });
+  assert.deepEqual(seq.ordered.slice(0, 2).map(x => x.track.id).sort(), [3, 5], 'avoids 40 BPM jump even when shuffle is off');
+  assert.ok(computeSmartMasterBpm(cur, [items[1].feat, items[3].feat]) >= 170);
+});
+
+test('dj-essentia Node worker_threads runs real MTG Essentia.js WASM for BPM and Camelot key extraction', async (t) => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const djEssentia = require('../dj-essentia.js');
+  t.after(() => djEssentia.destroy());
+
+  const sr = 44100;
+  const mono = new Float32Array(sr * 12);
+  const period = Math.round(sr * 60 / 172);
+  const notes = [220, 261.63, 329.63, 440]; // A minor (8A)
+  for (let i = 0; i < mono.length; i++) {
+    const sec = i / sr;
+    const d = i % period;
+    const kick = d < 950 ? Math.sin(2 * Math.PI * (52 + 80 * Math.exp(-d / 180)) * d / sr) * Math.exp(-d / 240) * 0.75 : 0;
+    const nIdx = Math.floor(sec * 2) % notes.length;
+    const chord = 0.14 * (Math.sin(2 * Math.PI * notes[nIdx] * sec) + 0.6 * Math.sin(2 * Math.PI * 220 * sec) + 0.5 * Math.sin(2 * Math.PI * 261.63 * sec) + 0.5 * Math.sin(2 * Math.PI * 329.63 * sec));
+    mono[i] = Math.max(-1, Math.min(1, kick + chord));
+  }
+
+  const res = await djEssentia.analyze(mono, sr, true);
+  assert.ok(res, 'Essentia worker_threads returned a result');
+  assert.ok(Math.abs(res.rhythmBpm - 172) < 1.5, `RhythmExtractor2013 detected ~172 BPM (got ${res.rhythmBpm})`);
+  assert.ok(Math.abs(res.percivalBpm * 2 - 172) < 1.5 || Math.abs(res.percivalBpm - 172) < 1.5,
+    `PercivalBpmEstimator detected 172 BPM or 0.5x octave (got ${res.percivalBpm})`);
+  assert.equal(res.key?.tonic, 9, 'KeyExtractor detected A tonic');
+  assert.equal(res.key?.mode, 'minor', 'KeyExtractor detected minor mode (8A)');
+  const fused = fuseBpmConsensus({ bpm: 171.97, period: 60 / 171.97, offset: 0, confidence: 0.9 }, res);
+  assert.ok(Math.abs(fused.bpm - 172) < 0.8 && fused.confidence >= 0.95, `consensus fused cleanly (${fused.bpm}, conf ${fused.confidence})`);
 });

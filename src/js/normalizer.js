@@ -112,13 +112,15 @@ export const eqLevels = (fadeIn, t, amount = 0, center = 0.5, hold = null, outSt
     return { mid: Math.min(MID_DIP * mid * a, held), high: HIGH_DIP * high * a };
   }
   // Bass-first DJ layering (Tekno / Club standard):
-  //  - Outgoing LOW is already cut at the bass swap; outgoing MIDS ease gently down from `os` so synths/leads clear.
-  //  - Outgoing HIGHS (hi-hats / rides / top percussion) stay open much longer (`highStart` -> gentle -6 dB tail)
-  //    so Track A's top groove keeps driving cleanly over Track B's new kick until the end of the phrase!
-  const os = Math.max(center, Math.min(0.92, outStart));
-  const highStart = Math.max(0.84, os + (1 - os) * 0.50);
-  const high = fadeIn ? 1 - smooth((t - 0.08) / 0.18) : smooth((t - highStart) / Math.max(0.06, 1 - highStart));
-  const mid = fadeIn ? 1 - smooth((t - (center - 0.08)) / 0.16) : smooth((t - os) / Math.max(0.10, 1 - os));
+  //  - Outgoing LOW is already cut at the bass swap; outgoing MIDS ease smoothly down right after the swap
+  //    so 303/synths/vocals never clash while the two tracks overlap for 16-32 bars.
+  //  - Outgoing HIGHS (hi-hats / rides / top percussion) stay completely open (`0 dB`) deep into the smooth
+  //    volume fade-out (`highStart`), rolling off only gently (-6 dB) at the very end!
+  const os = Math.max(center, Math.min(0.88, outStart));
+  const midStart = Math.max(center + 0.03, Math.min(os, center + 0.12));
+  const highStart = Math.max(0.76, os + (1 - os) * 0.55);
+  const high = fadeIn ? 1 - smooth((t - 0.08) / 0.18) : smooth((t - highStart) / Math.max(0.08, 1 - highStart));
+  const mid = fadeIn ? 1 - smooth((t - (center - 0.08)) / 0.16) : smooth((t - midStart) / Math.max(0.14, 1 - midStart));
   const outHighDip = fadeIn ? HIGH_DIP : -6;
   return { mid: Math.min(MID_DIP * mid * a, held), high: outHighDip * high * a };
 };
