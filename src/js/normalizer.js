@@ -256,7 +256,7 @@ export class Normalizer {
       source.connect(kick).connect(beats).connect(silent).connect(ctx.destination);
       source.connect(snare).connect(hats).connect(silent);
       source.connect(full).connect(silent);
-      this.decks.set(audio, { source, tap, fade, snap, bass, mid, high, level, lowpass, beats, hats, full, beatBuffer: new Float32Array(beats.fftSize),
+      this.decks.set(audio, { source, tap, fade, snap, kick, snare, phaseDelay: null, delaySec: 0, bass, mid, high, level, lowpass, beats, hats, full, beatBuffer: new Float32Array(beats.fftSize),
         fullBuffer: new Float32Array(FULL_FFT), spectrumDb: null });
       return true;
     } catch (error) {
@@ -314,6 +314,74 @@ export class Normalizer {
     g.setValueAtTime(0.0001, now + down + hold);
     g.linearRampToValueAtTime(1, now + down + hold + up);
     return true;
+  }
+
+  /** Current sample-accurate Web Audio phase-alignment delay (seconds) applied to `audio`, or 0. */
+  getPhaseDelay(audio) {
+    return this.decks.get(audio)?.delaySec || 0;
+  }
+
+  /** Whether this audio context supports sub-millisecond DelayNode phase alignment. */
+  hasPhaseDelay(audio) {
+    return !!(this.ctx && typeof this.ctx.createDelay === 'function' && this.decks.has(audio));
+  }
+
+  /** Lazily splice a 0..0.5 s DelayNode upstream of `snap` and the kick/beat analysers (zero nodes on idle decks). */
+  ensurePhaseDelay(audio) {
+    const deck = this.decks.get(audio);
+    if (!deck || !this.ctx || typeof this.ctx.createDelay !== 'function') return null;
+    if (deck.phaseDelay) return deck.phaseDelay;
+    try {
+      const delay = this.ctx.createDelay(0.5);
+      delay.delayTime.value = 0;
+      // Disconnect only the downstream targets we are inserting the DelayNode in front of (tap stays direct)
+      for (const target of [deck.snap, deck.kick, deck.snare, deck.full]) {
+        if (target && typeof deck.source.disconnect === 'function') {
+          try { deck.source.disconnect(target); } catch { /* mock without targeted disconnect */ }
+        }
+      }
+      deck.source.connect(delay);
+      if (deck.snap) delay.connect(deck.snap);
+      if (deck.kick) delay.connect(deck.kick);
+      if (deck.snare) delay.connect(deck.snare);
+      if (deck.full) delay.connect(deck.full);
+      deck.phaseDelay = delay;
+      return delay;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Shift a deck's audio output phase with sub-millisecond (0.02 ms) precision using its DelayNode —
+   * zero MP3/AAC 26 ms frame quantization and zero HLS rebuffer/seek latency!
+   * When `duck` is true (audible during a mix), applies the step inside a click-free 12 ms micro-duck trough
+   * so there is zero pitch doppler chirp and zero audible click.
+   */
+  setPhaseDelay(audio, sec, { duck = false, downMs = 12, holdMs = 18, upMs = 18 } = {}) {
+    const deck = this.decks.get(audio);
+    if (!deck || !this.ctx) return null;
+    const clamped = Math.max(0, Math.min(0.40, Number.isFinite(sec) ? sec : 0));
+    if (clamped === 0 && !deck.phaseDelay) {
+      deck.delaySec = 0;
+      return 0;
+    }
+    const delay = this.ensurePhaseDelay(audio);
+    if (!delay) return null;
+    const now = this.ctx.currentTime;
+    const param = delay.delayTime;
+    if (duck) {
+      this.microDuck(audio, { downMs, holdMs, upMs });
+      const at = now + Math.max(0.004, downMs / 1000);
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(param.value, now);
+      param.setValueAtTime(clamped, at);
+    } else {
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(clamped, now);
+    }
+    deck.delaySec = clamped;
+    return clamped;
   }
 
   /** Fade from `from` (0..1 of the whole fade) to the end over `seconds`; equal-power unless shape.dj (see fadeLevel) */

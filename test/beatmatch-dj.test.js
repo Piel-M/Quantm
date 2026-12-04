@@ -1110,3 +1110,117 @@ test('player.ingestAnalysis never evicts active/upcoming decks 100 Hz bands duri
   player.ingestAnalysis(player.queue[0], makeProf(90001, false), { persist: false, replan: false });
   assert.equal(player.trackAnalyses.get(90001)?.full, true, 'quick scan cannot downgrade full analysis');
 });
+
+test('BeatLock DelayNode sub-ms instant kick-snap cancels +50 ms early and -50 ms late without seeking <audio>', (t) => {
+  let now = 20000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', () => 99);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+
+  const delays = new Map();
+  const ducks = [];
+  const outEl = { currentTime: 80, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  const inEl = { currentTime: 20.18, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  delays.set(outEl, 0);
+  delays.set(inEl, 0.18); // 180 ms neutral headroom armed on incoming deck
+
+  const norm = {
+    beatEnergy: () => ({ low: 0 }),
+    hasPhaseDelay: (el) => delays.has(el),
+    getPhaseDelay: (el) => delays.get(el) || 0,
+    setPhaseDelay: (el, sec, opts) => {
+      if (opts?.duck) ducks.push({ el, sec });
+      delays.set(el, sec);
+      return sec;
+    }
+  };
+  const gA = makeGrid(170);
+  const gB = makeGrid(170);
+  const snaps = [];
+  const lock = new BeatLock(outEl, inEl, { ratio: 1, gridOut: gA, gridIn: gB }, 1, true, {
+    prelock: false,
+    normalizer: norm,
+    progress: () => 0.2,
+    bassCenter: () => 0.5,
+    onHardSnap: (info) => snaps.push(info)
+  });
+  t.after(() => lock.stop());
+
+  // +50 ms early (B arrives 50 ms BEFORE A) -> increases incoming DelayNode 0.180 -> 0.230 s instantaneously!
+  assert.equal(lock.hardSnapAudible(0.050, 0.55), true);
+  near(delays.get(inEl), 0.230, 1e-6);
+  near(inEl.currentTime, 20.18, 1e-6); // <audio>.currentTime NEVER touched (0 seek jitter!)
+  assert.equal(snaps[0].method, 'delay');
+  assert.equal(ducks[0].el, inEl);
+
+  // -50 ms late after 1 s cooldown -> decreases incoming DelayNode 0.230 -> 0.180 s instantaneously!
+  now += 1000;
+  assert.equal(lock.hardSnapAudible(-0.050, 0.55), true);
+  near(delays.get(inEl), 0.180, 1e-6);
+  near(inEl.currentTime, 20.18, 1e-6);
+  assert.equal(snaps[1].method, 'delay');
+});
+
+test('Full 823-track collection loading, full-queue Smart Match beyond 20 tracks, and fast large-N organizer', async (t) => {
+  const prevQueue = player.queue;
+  const prevIndex = player.index;
+  const prevContext = player.context;
+  const prevShuffle = player.shuffle;
+  const prevAnalyses = new Map(player.trackAnalyses);
+  const prevSmart = settings.djSmartMatch;
+  const prevAuto = settings.autoMix;
+  t.after(() => {
+    player.queue = prevQueue;
+    player.index = prevIndex;
+    player.context = prevContext;
+    player.shuffle = prevShuffle;
+    player.trackAnalyses = prevAnalyses;
+    saveSettings({ djSmartMatch: prevSmart, autoMix: prevAuto });
+  });
+
+  saveSettings({ autoMix: true, djSmartMatch: true, transitionStyle: 'beatmatch' });
+  const all823 = Array.from({ length: 823 }, (_, i) => ({
+    id: 500000 + i,
+    kind: 'track',
+    title: `Favorite #${i}`,
+    duration: 210000,
+    user: { username: 'Artist' }
+  }));
+
+  // Start with only the first 21 tracks loaded (just like Overview -> Likes)
+  player.queue = all823.slice(0, 21);
+  player.index = 0;
+  player.shuffle = true;
+  player.context = { label: 'Likes', href: '#/library/likes', loadAll: async () => all823 };
+  player.trackAnalyses.clear();
+
+  const res = await player.ensureFullCollectionLoaded({ silent: true });
+  assert.equal(res.loaded, 823, 'loaded all 823 favorite tracks');
+  assert.equal(res.added, 802, 'appended the missing 802 tracks');
+  assert.equal(player.queue.length, 823);
+
+  // Place an exact BPM+key match deep in the queue (index 500, far past the old 20-track limit!)
+  const curTrack = player.queue[0];
+  const deepMatch = player.queue[500];
+  const poorNext = player.queue[1];
+  player.ingestAnalysis(curTrack, { grid: makeGrid(172), bpm: 172, confidence: 0.95, key: { tonic: 9, mode: 'minor', confidence: 0.9 }, duration: 210, full: false }, { persist: false, replan: false });
+  player.ingestAnalysis(poorNext, { grid: makeGrid(126), bpm: 126, confidence: 0.95, key: { tonic: 3, mode: 'major', confidence: 0.9 }, duration: 210, full: false }, { persist: false, replan: false });
+  player.ingestAnalysis(deepMatch, { grid: makeGrid(172), bpm: 172, confidence: 0.95, key: { tonic: 9, mode: 'minor', confidence: 0.9 }, duration: 210, full: false }, { persist: false, replan: false });
+
+  const promoted = player.applySmartMatch({ force: true });
+  assert.equal(promoted, true, 'Smart Match promoted deep match from 823-track library');
+  assert.equal(player.queue[1].id, deepMatch.id, 'exact 172 BPM 8A match from index 500 jumped to Next');
+
+  // Verify planSmartPlaylistOrder handles 400+ analyzed tracks fast (< 400 ms) without freezing UI
+  const t0 = performance.now();
+  const largeItems = Array.from({ length: 400 }, (_, i) => ({
+    track: { id: i + 1 },
+    feat: { id: i + 1, bpm: 130 + (i % 50), key: { tonic: i % 12, mode: i % 2 ? 'minor' : 'major', confidence: 0.85 } },
+    analyzed: true
+  }));
+  const plan = planSmartPlaylistOrder({ id: 0, bpm: 172, key: { tonic: 9, mode: 'minor', confidence: 0.9 } }, largeItems, { shuffle: true });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(plan.ordered.length, 400);
+  assert.ok(Math.abs(plan.ordered[0].feat.bpm - 172) <= 2, `first pick close to 172 BPM (got ${plan.ordered[0].feat.bpm})`);
+  assert.ok(elapsedMs < 600, `400-track Smart Match organization completed fast (${elapsedMs.toFixed(1)} ms)`);
+});

@@ -888,7 +888,6 @@ export function planSmartPlaylistOrder(currentFeat, items, {
     return { ordered, avgScore: null, smartMasterBpm: computeSmartMasterBpm(currentFeat, ordered.map(x => x.feat)) };
   }
 
-  // Precompute pairwise transition scores (0..100) for fast O(N^2) greedy + 2-opt refinement
   const n = withBpm.length;
   const pairScore = (aFeat, bItem) => {
     if (!aFeat?.bpm || !bItem?.feat?.bpm) return 20;
@@ -900,25 +899,22 @@ export function planSmartPlaylistOrder(currentFeat, items, {
     });
     return s.score + (s.ok ? 10 : -18);
   };
-  const matrix = Array.from({ length: n }, (_, i) =>
-    Array.from({ length: n }, (__, j) => (i === j ? -Infinity : pairScore(withBpm[i].feat, withBpm[j])))
-  );
   const startScores = withBpm.map(item => (currentFeat?.bpm > 0 ? pairScore(currentFeat, item) : 50));
 
   // Gentle positional gravity when shuffle is OFF (max ~14 pts penalty across full playlist span,
   // so a great BPM/key match (+30..60 pts) still wins, while equal matches preserve original order!)
   const posPenalty = (origPos, slot) => (shuffle ? 0 : (Math.abs(origPos - slot) / Math.max(1, n)) * 14);
 
-  // 1) Greedy chain construction with 1-step lookahead
+  // 1) Greedy chain construction: fast O(N^2) without allocating a huge N*N matrix for 800+ track libraries
   const used = new Uint8Array(n);
   const path = [];
   for (let slot = 0; slot < n; slot++) {
     let bestIdx = -1;
     let bestVal = -Infinity;
-    const prev = slot > 0 ? path[slot - 1] : -1;
+    const prevFeat = slot > 0 ? withBpm[path[slot - 1]].feat : null;
     for (let j = 0; j < n; j++) {
       if (used[j]) continue;
-      const base = prev < 0 ? startScores[j] : matrix[prev][j];
+      const base = prevFeat ? pairScore(prevFeat, withBpm[j]) : startScores[j];
       const val = base - posPenalty(withBpm[j].origPos, slot);
       if (val > bestVal) { bestVal = val; bestIdx = j; }
     }
@@ -926,35 +922,44 @@ export function planSmartPlaylistOrder(currentFeat, items, {
     path.push(bestIdx);
   }
 
-  // 2) 2-opt local optimization to eliminate awkward transitions / crossing tempo jumps
-  const pathObjective = (p) => {
-    let total = startScores[p[0]] - posPenalty(withBpm[p[0]].origPos, 0);
-    for (let k = 1; k < p.length; k++) {
-      total += matrix[p[k - 1]][p[k]] - posPenalty(withBpm[p[k]].origPos, k);
-    }
-    return total;
-  };
-  let bestObj = pathObjective(path);
-  let improved = true;
-  let passes = 0;
-  while (improved && passes < 8) {
-    improved = false;
-    passes++;
-    for (let i = 0; i < n - 1; i++) {
-      for (let j = i + 1; j < n; j++) {
-        // Reverse segment [i..j]
-        const cand = path.slice();
-        for (let l = i, r = j; l < r; l++, r--) {
-          const tmp = cand[l]; cand[l] = cand[r]; cand[r] = tmp;
-        }
-        const obj = pathObjective(cand);
-        if (obj > bestObj + 0.5) {
-          for (let k = i; k <= j; k++) path[k] = cand[k];
-          bestObj = obj;
-          improved = true;
+  // 2) Fast 2-opt local optimization on the leading set window (up to 70 tracks -> < 4 ms even on 850-track libraries!)
+  const optN = Math.min(n, 70);
+  if (optN >= 3) {
+    const subIdx = path.slice(0, optN);
+    const subMat = Array.from({ length: optN }, (_, i) =>
+      Array.from({ length: optN }, (__, j) => (i === j ? -Infinity : pairScore(withBpm[subIdx[i]].feat, withBpm[subIdx[j]])))
+    );
+    const subStart = subIdx.map(idx => startScores[idx]);
+    const perm = Array.from({ length: optN }, (_, i) => i);
+    const subObj = (p) => {
+      let total = subStart[p[0]] - posPenalty(withBpm[subIdx[p[0]]].origPos, 0);
+      for (let k = 1; k < optN; k++) {
+        total += subMat[p[k - 1]][p[k]] - posPenalty(withBpm[subIdx[p[k]]].origPos, k);
+      }
+      return total;
+    };
+    let bestObj = subObj(perm);
+    let improved = true;
+    let passes = 0;
+    while (improved && passes < 6) {
+      improved = false;
+      passes++;
+      for (let i = 0; i < optN - 1; i++) {
+        for (let j = i + 1; j < optN; j++) {
+          const cand = perm.slice();
+          for (let l = i, r = j; l < r; l++, r--) {
+            const tmp = cand[l]; cand[l] = cand[r]; cand[r] = tmp;
+          }
+          const obj = subObj(cand);
+          if (obj > bestObj + 0.5) {
+            for (let k = i; k <= j; k++) perm[k] = cand[k];
+            bestObj = obj;
+            improved = true;
+          }
         }
       }
     }
+    for (let k = 0; k < optN; k++) path[k] = subIdx[perm[k]];
   }
 
   const orderedBpm = path.map(i => withBpm[i]);

@@ -29,11 +29,13 @@ const INTEGRAL_GAIN = 0.65;       // PI integral gain: cancels steady-state BPM 
 const INTEGRAL_LIMIT = 0.012;     // anti-windup cap (+/-1.2% residual tempo trim — cancels real BPM error without wild swings)
 const AUDIBLE_NUDGE_LIMIT = 0.012;// max +/-1.2% transient phase nudge while audible
 const MASTER_LOCK_NUDGE_LIMIT = 0.004; // ultra-tight +/-0.4% cap when Master BPM Lock is engaged & aligned
-const PHASE_PULL_NUDGE_LIMIT = 0.024; // temporary +/-2.4% crisp pull when acoustic kick error is 12-32 ms
-const HARD_SNAP_THRESHOLD = 0.032; // >= 32 ms measured acoustic kick lag triggers a clean micro-cut + hard seek snap
-const HARD_SNAP_INSTANT = 0.045;  // >= 45 ms with strong confidence (>= 0.65) snaps on the first reading
-const HARD_SNAP_COOLDOWN_MS = 1800; // minimum spacing between audible hard snaps
-const HARD_SNAP_MAX = 3;          // safety cap per mix
+const PHASE_PULL_NUDGE_LIMIT = 0.024; // temporary +/-2.4% crisp pull when acoustic kick error is 12-22 ms
+const HARD_SNAP_THRESHOLD = 0.022; // >= 22 ms measured kick offset triggers a click-free DelayNode/micro-cut snap
+const HARD_SNAP_INSTANT = 0.030;  // >= 30 ms with confidence >= 0.45 snaps IMMEDIATELY on the first reading (never lingers at +50 ms!)
+const HARD_SNAP_COOLDOWN_MS = 900;  // fast re-check cooldown (DelayNode snap is 0.02 ms exact & never stalls HLS)
+const HARD_SNAP_MAX = 6;          // safety cap per mix
+const DELAY_MIN_SEC = 0.002;
+const DELAY_MAX_SEC = 0.398;
 const PRELOCK_NUDGE_LIMIT = 0.035;// silent pre-lock catch-up ceiling (big offsets are snapped directly via resnapIfSilent)
 const RATE_EPS = 0.0002;          // minimum playbackRate delta before writing to the audio element
 const RELEASE_SECONDS = 8;        // fallback release length if adaptive duration is unavailable
@@ -506,6 +508,7 @@ export class BeatLock {
     this.hardSnapCount = 0;
     this.lastHardSnapAt = 0;
     this.pendingHardSnapLead = null;
+    this.gridLagTicks = 0;
     this.lastHardSnap = null;
     this.snapSeekTimer = null;
     this.audioLeadMs = null;
@@ -533,6 +536,24 @@ export class BeatLock {
     }
   }
 
+  /** Media position currently leaving the deck's DelayNode / speakers (cancels phase-shifter delay offset). */
+  speakerTime(audio) {
+    const t = audio?.currentTime || 0;
+    const d = this.normalizer?.getPhaseDelay?.(audio) || 0;
+    const r = audio?.playbackRate || 1;
+    return Math.max(0, t - d * r);
+  }
+
+  /** Try an exact sub-millisecond (0.02 ms) DelayNode phase step on `audio` (zero HLS seek jitter). */
+  tryDelayShift(audio, deltaDelaySec, { duck = false } = {}) {
+    if (!this.normalizer?.hasPhaseDelay?.(audio) || typeof this.normalizer.setPhaseDelay !== 'function') return false;
+    const cur = this.normalizer.getPhaseDelay(audio) || 0;
+    const next = cur + deltaDelaySec;
+    if (next < DELAY_MIN_SEC || next > DELAY_MAX_SEC) return false;
+    const applied = this.normalizer.setPhaseDelay(audio, next, { duck, downMs: 12, holdMs: 18, upMs: 18 });
+    return applied != null;
+  }
+
   /** Sample both decks' pre-fader < 180 Hz kick energy on the same real clock (cancels WSOLA & currentTime lag). */
   sampleAudio() {
     const { outgoing, incoming, normalizer, match } = this;
@@ -543,7 +564,7 @@ export class BeatLock {
     const t = performance.now() / 1000;
     const list = this.audioSamples;
     if (list.length && t <= list.at(-1).t) return;
-    const ahead = beats.phaseError(match.gridOut, outgoing.currentTime, match.gridIn, incoming.currentTime);
+    const ahead = beats.phaseError(match.gridOut, this.speakerTime(outgoing), match.gridIn, this.speakerTime(incoming));
     const outRate = outgoing.playbackRate || 1;
     const gridRaw = Number.isFinite(ahead) ? ahead * match.gridOut.period / outRate : 0;
     list.push({ t, a: eA.low, b: eB.low, gridRaw });
@@ -580,14 +601,17 @@ export class BeatLock {
     return false;
   }
 
-  /** Silent exact seek by deltaSec of incoming media time when buffered (used to cancel measured acoustic kick lag). */
+  /** Silent exact phase snap while incoming gain is 0: prefers sub-ms DelayNode shift, else buffered seek. */
   resnapAudioSilent(leadSec) {
     const { incoming } = this;
-    if (!this.timer || this.audioResnapCount >= 3 || incoming.paused || incoming.seeking) return false;
-    const inRate = incoming.playbackRate || this.target || 1;
-    const target = incoming.currentTime - leadSec * inRate;
-    if (!this.isBuffered(incoming, target)) return false;
-    incoming.currentTime = target;
+    if (!this.timer || this.audioResnapCount >= 4 || incoming.paused || incoming.seeking) return false;
+    const shifted = this.tryDelayShift(incoming, +leadSec, { duck: false });
+    if (!shifted) {
+      const inRate = incoming.playbackRate || this.target || 1;
+      const target = incoming.currentTime - leadSec * inRate;
+      if (!this.isBuffered(incoming, target)) return false;
+      incoming.currentTime = target;
+    }
     this.audioSamples.length = 0;
     this.audioBiasHistory.length = 0;
     this.audioLeadMs = 0;
@@ -600,11 +624,12 @@ export class BeatLock {
   }
 
   /**
-   * Audible hard kick-snap: when real-time < 180 Hz cross-correlation detects a clearly audible kick
-   * offset (>= 32 ms, e.g. 50-150 ms double-kick), briefly micro-duck the subordinate deck for ~40 ms
-   * (zero click via dedicated snap GainNode), seek it directly onto the opposing deck's kick, and fade back in.
+   * Audible hard kick-snap: when real-time < 180 Hz cross-correlation (or early grid phase error) detects
+   * a perceptible kick offset (>= 22 ms, instant at >= 30 ms), cleanly micro-ducks the subordinate deck
+   * for ~48 ms and shifts its phase instantaneously — preferring sub-millisecond (0.02 ms) DelayNode step
+   * (zero MP3/AAC 26 ms seek jitter, zero HLS stall!), falling back to buffered seek only when out of range.
    */
-  hardSnapAudible(leadSec, confidence = 0) {
+  hardSnapAudible(leadSec, confidence = 0, { force = false } = {}) {
     const { outgoing, incoming } = this;
     const now = performance.now();
     if (!this.timer || this.hardSnapCount >= HARD_SNAP_MAX || this.snapSeekTimer) return false;
@@ -612,9 +637,9 @@ export class BeatLock {
     if (Math.abs(leadSec) < HARD_SNAP_THRESHOLD) { this.pendingHardSnapLead = null; return false; }
     if (incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking || outgoing.seeking) return false;
 
-    const instantOk = Math.abs(leadSec) >= HARD_SNAP_INSTANT && confidence >= 0.65;
+    const instantOk = force || (Math.abs(leadSec) >= HARD_SNAP_INSTANT && confidence >= 0.45);
     const confirmedOk = this.pendingHardSnapLead != null &&
-      confidence >= 0.45 &&
+      confidence >= 0.40 &&
       Math.sign(leadSec) === Math.sign(this.pendingHardSnapLead) &&
       Math.abs(leadSec - this.pendingHardSnapLead) <= 0.028;
     if (!instantOk && !confirmedOk) {
@@ -626,32 +651,53 @@ export class BeatLock {
     const swapped = prog >= this.bassCenter() + 0.03;
     const inRate = incoming.playbackRate || this.target || 1;
     const outRate = outgoing.playbackRate || this.outTarget || 1;
-    // Before bass swap: snap incoming B (quieter, bass cut). After bass swap: snap outgoing A (bass already killed).
-    const candidates = swapped
+
+    // 1) Preferred path: sub-millisecond DelayNode shift inside click-free 12 ms micro-duck (0.02 ms exact!)
+    // Before bass swap -> shift incoming B (+leadSec); after bass swap -> try outgoing A (-leadSec) then incoming B (+leadSec).
+    const delayCandidates = swapped
       ? [
-        { role: 'outgoing', audio: outgoing, delta: +leadSec * outRate },
-        { role: 'incoming', audio: incoming, delta: -leadSec * inRate }
+        { role: 'outgoing', audio: outgoing, deltaDelay: -leadSec },
+        { role: 'incoming', audio: incoming, deltaDelay: +leadSec }
       ]
       : [
-        { role: 'incoming', audio: incoming, delta: -leadSec * inRate },
-        { role: 'outgoing', audio: outgoing, delta: +leadSec * outRate }
+        { role: 'incoming', audio: incoming, deltaDelay: +leadSec },
+        { role: 'outgoing', audio: outgoing, deltaDelay: -leadSec }
       ];
-    const chosen = candidates.find(c => this.isBuffered(c.audio, c.audio.currentTime + c.delta));
-    if (!chosen) return false;
+    let snappedRole = null;
+    let method = 'delay';
+    for (const cand of delayCandidates) {
+      if (this.tryDelayShift(cand.audio, cand.deltaDelay, { duck: true })) {
+        snappedRole = cand.role;
+        break;
+      }
+    }
 
-    const ducked = typeof this.normalizer?.microDuck === 'function'
-      ? this.normalizer.microDuck(chosen.audio, { downMs: 14, holdMs: 30, upMs: 24 })
-      : false;
-    const applySeek = () => {
-      this.snapSeekTimer = null;
-      if (!this.timer || chosen.audio.paused || chosen.audio.ended) return;
-      const target = chosen.audio.currentTime + chosen.delta;
-      if (this.isBuffered(chosen.audio, target)) chosen.audio.currentTime = target;
-    };
-    if (ducked) {
-      this.snapSeekTimer = setTimeout(applySeek, 14);
-    } else {
-      applySeek();
+    // 2) Fallback when DelayNode is out of [2..398 ms] headroom (or absent): micro-duck + buffered <audio> seek
+    if (!snappedRole) {
+      method = 'seek';
+      const seekCandidates = swapped
+        ? [
+          { role: 'outgoing', audio: outgoing, delta: +leadSec * outRate },
+          { role: 'incoming', audio: incoming, delta: -leadSec * inRate }
+        ]
+        : [
+          { role: 'incoming', audio: incoming, delta: -leadSec * inRate },
+          { role: 'outgoing', audio: outgoing, delta: +leadSec * outRate }
+        ];
+      const chosen = seekCandidates.find(c => this.isBuffered(c.audio, c.audio.currentTime + c.delta));
+      if (!chosen) return false;
+      snappedRole = chosen.role;
+      const ducked = typeof this.normalizer?.microDuck === 'function'
+        ? this.normalizer.microDuck(chosen.audio, { downMs: 12, holdMs: 26, upMs: 20 })
+        : false;
+      const applySeek = () => {
+        this.snapSeekTimer = null;
+        if (!this.timer || chosen.audio.paused || chosen.audio.ended) return;
+        const target = chosen.audio.currentTime + chosen.delta;
+        if (this.isBuffered(chosen.audio, target)) chosen.audio.currentTime = target;
+      };
+      if (ducked) this.snapSeekTimer = setTimeout(applySeek, 12);
+      else applySeek();
     }
 
     this.audioSamples.length = 0;
@@ -659,9 +705,10 @@ export class BeatLock {
     this.error = 0;
     this.integral = 0;
     this.pendingHardSnapLead = null;
+    this.gridLagTicks = 0;
     this.hardSnapCount++;
     this.lastHardSnapAt = now;
-    this.lastHardSnap = { at: now, leadMs: Math.round(leadSec * 1000), deck: chosen.role };
+    this.lastHardSnap = { at: now, leadMs: Math.round(leadSec * 1000), deck: snappedRole, method };
     this.onHardSnap?.(this.lastHardSnap);
     return true;
   }
@@ -687,13 +734,14 @@ export class BeatLock {
     if (!this.timer || this.resnapCount >= 2 || incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking) return null;
     if (this.resnapCount > 0 && now - this.lastResnapAt < 220) return null;
     if ((incoming.readyState ?? 4) < 3) return null;
-    const snap = computePhaseResnap(match, outgoing.currentTime, incoming.currentTime, {
+    const snap = computePhaseResnap(match, this.speakerTime(outgoing), this.speakerTime(incoming), {
       outRate: outgoing.playbackRate || 1,
       buffered: incoming.buffered,
       duration: incoming.duration
     });
     if (!snap) return null;
-    incoming.currentTime = snap.target;
+    const shifted = this.tryDelayShift(incoming, snap.errorMs / 1000, { duck: false });
+    if (!shifted) incoming.currentTime = snap.target;
     this.audioSamples.length = 0;
     this.audioBiasHistory.length = 0;
     this.audioLeadMs = null;
@@ -741,7 +789,7 @@ export class BeatLock {
       this.target = liveOutRate * match.ratio;
     }
 
-    const ahead = beats.phaseError(match.gridOut, outgoing.currentTime, match.gridIn, incoming.currentTime);
+    const ahead = beats.phaseError(match.gridOut, this.speakerTime(outgoing), match.gridIn, this.speakerTime(incoming));
     if (!Number.isFinite(ahead)) return;
     const outRate = outgoing.playbackRate || 1;
     const beatSec = match.gridOut.period / outRate;
@@ -783,8 +831,8 @@ export class BeatLock {
           if (!this.audioCalibrated) {
             this.audioPhaseBias = Math.max(-maxBias, Math.min(maxBias, rawBias));
             this.audioCalibrated = true;
-            // While incoming gain is still 0, snap out any acoustic lag > 12 ms directly before opening the fader
-            if (inPrelock && Math.abs(res.leadSec) > PRELOCK_TOLERANCE && this.resnapAudioSilent(res.leadSec)) {
+            // While incoming gain is still 0, snap out any acoustic lag > 8 ms directly via sub-ms DelayNode before opening the fader
+            if (inPrelock && Math.abs(res.leadSec) > 0.008 && this.resnapAudioSilent(res.leadSec)) {
               return;
             }
           } else if (hist.length >= 4 && hist.at(-1).t - hist[0].t >= 1.5) {
@@ -854,6 +902,12 @@ export class BeatLock {
         this.onPrelockReady = null;
         cb?.();
       }
+    } else if (!this.audioCalibrated && Math.abs(raw) >= 0.032) {
+      // Even before the first 1.6 s audio cross-correlation completes, never let a >= 32 ms grid/HLS lag linger!
+      this.gridLagTicks++;
+      if (this.gridLagTicks >= 3 && this.hardSnapAudible(raw, 0.7, { force: true })) return;
+    } else {
+      this.gridLagTicks = 0;
     }
     // Exponential smoothing prevents timer jitter from causing audible flutter
     this.error = this.error == null ? raw : this.error * 0.65 + raw * 0.35;

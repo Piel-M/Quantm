@@ -34,7 +34,7 @@ export async function render(page) {
   });
   const organizeBtn = h('button.dj-organize-btn', {
     type: 'button',
-    title: 'Scanne jusqu’à 60 pistes suivantes (Essentia WASM) et trie toute la file locale en un set continu (Shuffle ON = ordre libre, Shuffle OFF = ordre souple). Ne touche pas à ta playlist SoundCloud.',
+    title: 'Scanne toute la playlist/favoris (Essentia WASM + cache IndexedDB) et trie la file locale en un set continu (Shuffle ON = ordre libre, Shuffle OFF = ordre souple). Stoppable/reprenable à tout moment sans jamais modifier SoundCloud.',
     onclick: () => {
       if (player.smartOrganize?.active) {
         player.cancelSmartOrganize?.();
@@ -113,8 +113,10 @@ export async function render(page) {
       const next = settings.djSmartMatch !== true;
       saveSettings({ djSmartMatch: next });
       if (next) {
-        player.applySmartMatch?.({ force: true });
-        player.scanUpcomingQueue?.();
+        Promise.resolve(player.ensureFullCollectionLoaded?.({ silent: true })).then(() => {
+          player.applySmartMatch?.({ force: true });
+          player.scanUpcomingQueue?.();
+        });
       }
     }
   }, 'Smart Match');
@@ -249,8 +251,13 @@ export async function render(page) {
     const org = player.smartOrganize;
     if (org?.active) {
       organizeBtn.classList.add('running');
-      organizeBtn.textContent = `Stop (${org.done}/${org.total})`;
-      crateHint.textContent = `Scan Essentia (${org.done}/${org.total}) · tri de la file locale…`;
+      if (org.loadingList) {
+        organizeBtn.textContent = 'Chargement…';
+        crateHint.textContent = 'Chargement de toute la playlist / favoris SoundCloud…';
+      } else {
+        organizeBtn.textContent = `Stop (${org.done}/${org.total})`;
+        crateHint.textContent = `Scan Essentia (${org.done}/${org.total}) · tri de toute la file locale…`;
+      }
     } else {
       organizeBtn.classList.remove('running');
       organizeBtn.textContent = 'Organiser';
@@ -258,7 +265,7 @@ export async function render(page) {
         const modeTxt = org.organizedMode === 'free' ? 'ordre libre' : 'ordre souple';
         crateHint.textContent = `File locale triée (${modeTxt}) · % = transition chaînée`;
       } else if (smartOn && isBm) {
-        crateHint.textContent = 'Smart Match : choisit auto le meilleur suivant (file locale)';
+        crateHint.textContent = 'Smart Match : choisit auto le meilleur dans toute la file locale';
       } else {
         crateHint.textContent = 'File locale dans l’ordre · clique Organiser pour trier';
       }

@@ -5,7 +5,8 @@ const DB_NAME = 'quantm-dj-analysis';
 const DB_VERSION = 1;
 const STORE_NAME = 'tracks';
 const SCHEMA_VERSION = 2; // bumped when analysis payload shape improves (e.g. essentia key + 100 Hz bands)
-const MAX_ENTRIES = 500;
+const MAX_ENTRIES = 2500; // fits entire 800-2000 track SoundCloud Likes libraries permanently!
+const MAX_BAND_ENTRIES = 250; // cap heavy 100 Hz waveform blobs while preserving lightweight BPM/Key metadata for all 2500 tracks
 
 let dbPromise = null;
 
@@ -129,7 +130,9 @@ export async function putCachedAnalysis(trackId, profile) {
     softDrops: profile.softDrops || [],
     phraseDrops: profile.phraseDrops || [],
     beatToEnd: !!profile.beatToEnd,
-    bands: profile.bands || null,
+    // Quick-scans (full: false, from Organiser / background scan) only persist lightweight BPM/Key/Drop metadata (~400 B),
+    // while full-track analyses persist the full 100 Hz 3-band waveform (~180 KB) for instant Booth rendering.
+    bands: profile.full ? (profile.bands || null) : null,
     duration: profile.duration,
     full: !!profile.full
   };
@@ -144,7 +147,7 @@ export async function putCachedAnalysis(trackId, profile) {
         store.put(record);
       };
       tx.oncomplete = () => {
-        if (++writeCount % 25 === 0) pruneOld(db).catch(() => {});
+        if (++writeCount % 40 === 0) pruneOld(db).catch(() => {});
         resolve(true);
       };
       tx.onerror = () => resolve(false);
@@ -161,17 +164,30 @@ async function pruneOld(db) {
       const store = tx.objectStore(STORE_NAME);
       const countReq = store.count();
       countReq.onsuccess = () => {
-        let excess = countReq.result - MAX_ENTRIES;
-        if (excess <= 0) return;
+        let excess = Math.max(0, countReq.result - MAX_ENTRIES);
         const idx = store.index('updatedAt');
+        // Walk oldest -> newest: delete overflow beyond 2500 and strip heavy 100 Hz bands from old full records beyond 250
+        let fullBandsSeen = 0;
+        const fullToStrip = [];
         const curReq = idx.openCursor();
         curReq.onsuccess = () => {
           const cursor = curReq.result;
-          if (cursor && excess > 0) {
+          if (!cursor) {
+            const stripCount = Math.max(0, fullBandsSeen - MAX_BAND_ENTRIES);
+            for (let i = 0; i < stripCount; i++) {
+              const rec = fullToStrip[i];
+              store.put({ ...rec, bands: null, full: false });
+            }
+            return;
+          }
+          if (excess > 0) {
             cursor.delete();
             excess--;
-            cursor.continue();
+          } else if (cursor.value?.bands) {
+            fullBandsSeen++;
+            fullToStrip.push(cursor.value);
           }
+          cursor.continue();
         };
       };
       tx.oncomplete = () => resolve();

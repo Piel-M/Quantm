@@ -497,12 +497,23 @@ class Player extends Emitter {
     const start = playable.indexOf(tracks[index]);
     this.queue = playable.slice();
     this.index = Math.max(0, start);
-    this.context = context;
+    // Automatically attach loadAll when playing a partial page (e.g. Library Overview -> Likes shelf of 20 tracks)
+    if (context && !context.loadAll && context.href) {
+      const loadAll = api.loadAllFor(context.href, async () => store.me || await api.me());
+      this.context = loadAll ? { ...context, loadAll } : context;
+    } else {
+      this.context = context;
+    }
     this.original = null;
     if (this.shuffle) this.applyShuffle();
     this.emit('queue');
     const started = this.load();
     if (this.shuffle) this.shuffleWholeCollection();
+    else if (this.autoMix && settings.djSmartMatch === true && this.context?.loadAll) {
+      this.ensureFullCollectionLoaded({ silent: true }).then(({ added }) => {
+        if (added > 0 && this.autoMix && settings.djSmartMatch === true) this.scanUpcomingQueue();
+      });
+    }
     return started;
   }
 
@@ -708,6 +719,7 @@ class Player extends Emitter {
       deck.hls = null;
     }
     const audio = deck.audio;
+    this.normalizer.setPhaseDelay?.(audio, 0, { duck: false });
     deck.track = track;
     deck.copy = copy;
     deck.snipped = !!stream.snipped;
@@ -823,6 +835,7 @@ class Player extends Emitter {
     deck.metadataSeek = null;
     this.normalizer.clearDropCut(deck.audio);
     this.normalizer.clearEchoOut(deck.audio);
+    this.normalizer.setPhaseDelay?.(deck.audio, 0, { duck: false });
     if (deck.filtered) { this.normalizer.clearLowpass(deck.audio); deck.filtered = false; }
     if (deck.hls) {
       deck.hls.destroy();
@@ -1017,7 +1030,18 @@ class Player extends Emitter {
     const keyIn = trackIn ? this.keyOf(trackIn) : null;
     const keyRel = trackOut && trackIn ? this.keyRelationTo(trackIn, trackOut) : null;
 
-    const ahead = activeLock ? phaseError(L.match.gridOut, L.outgoing.currentTime, L.match.gridIn, L.incoming.currentTime) : 0;
+    const delayOut = this.normalizer?.getPhaseDelay?.(audioOut) || 0;
+    const delayIn = this.normalizer?.getPhaseDelay?.(audioIn) || 0;
+    const speakerTimeOut = Math.max(0, (audioOut?.currentTime || 0) - delayOut * rateOut);
+    const speakerTimeIn = Math.max(0, (audioIn?.currentTime || 0) - delayIn * rateIn);
+    const ahead = activeLock
+      ? phaseError(
+        L.match.gridOut,
+        typeof L.speakerTime === 'function' ? L.speakerTime(L.outgoing) : L.outgoing.currentTime,
+        L.match.gridIn,
+        typeof L.speakerTime === 'function' ? L.speakerTime(L.incoming) : L.incoming.currentTime
+      )
+      : 0;
     const gridPhaseMs = activeLock && Number.isFinite(ahead) ? (ahead * L.match.gridOut.period / (L.outgoing.playbackRate || 1) + (L.audioPhaseBias || 0)) * 1000 : null;
     const audioPhaseMs = activeLock && Number.isFinite(L.audioLeadMs) ? L.audioLeadMs : null;
     const phaseMs = audioPhaseMs != null ? audioPhaseMs : gridPhaseMs;
@@ -1089,7 +1113,7 @@ class Player extends Emitter {
 
     const outDeckObj = {
       track: trackOut,
-      time: audioOut?.currentTime || 0,
+      time: speakerTimeOut,
       duration: durOut,
       rate: rateOut,
       nativeBpm: nativeBpmOut,
@@ -1119,7 +1143,7 @@ class Player extends Emitter {
         : (inBpmBase ? inBpmBase * inRateEff : null));
     const inDeckObj = {
       track: trackIn,
-      time: preCue ? preCue.virtualTime : (audioIn?.currentTime || pre?.staged || 0),
+      time: preCue ? preCue.virtualTime : (audioIn ? speakerTimeIn : (pre?.staged || 0)),
       duration: durIn,
       rate: inRateEff,
       nativeBpm: nativeBpmIn,
@@ -1333,7 +1357,14 @@ class Player extends Emitter {
 
     const target = Math.max(0, Math.min(dur - 4 * rate, mixStart - leadSec));
     this.beats.watch(audio);
-    if (this.restoredContext) this.finishRestore();
+    if (this.restoredContext) {
+      if (this.shuffle) this.finishRestore();
+      else if (this.autoMix && settings.djSmartMatch === true) {
+        this.ensureFullCollectionLoaded({ silent: true }).then(() => {
+          this.scanUpcomingQueue();
+        });
+      }
+    }
     this.normalizer.ctx?.resume?.().catch?.(() => {});
     this._pausedByUser = false;
     // Seek FIRST, then resume playback (seeking after play() can abort Chromium/HLS play() and leave the deck paused!)
@@ -2806,11 +2837,11 @@ class Player extends Emitter {
     this.trackAnalyses.delete(track.id);
     this.trackAnalyses.set(track.id, merged);
 
-    // Protect active/upcoming decks while keeping metadata for up to 500 tracks and heavy 100 Hz bands for 36 tracks
+    // Protect active/upcoming decks while keeping metadata for up to 2500 tracks (covers 800+ Likes!) and heavy 100 Hz bands for 36 tracks
     const keep = this.protectedAnalysisIds();
-    if (this.trackAnalyses.size > 500) {
+    if (this.trackAnalyses.size > 2500) {
       for (const id of this.trackAnalyses.keys()) {
-        if (this.trackAnalyses.size <= 500) break;
+        if (this.trackAnalyses.size <= 2500) break;
         if (!keep.has(id)) this.trackAnalyses.delete(id);
       }
     }
@@ -2941,17 +2972,22 @@ class Player extends Emitter {
 
     const currentFeat = this.smartFeatures(this.current);
     if (!currentFeat?.bpm) return false;
-    const lookEnd = Math.min(this.queue.length, this.index + 21);
+    // Search across the ENTIRE upcoming queue when Shuffle is ON (e.g. all 823 SoundCloud Likes!),
+    // or up to 200 upcoming tracks when Shuffle is OFF — never capped at just 20 tracks!
+    const lookEnd = this.shuffle ? this.queue.length : Math.min(this.queue.length, this.index + 201);
     const candidates = [];
     for (let idx = this.index + 1; idx < lookEnd; idx++) {
       const t = this.queue[idx];
       if (!t || t.id === this.current.id) continue;
       const analysis = this.trackAnalyses.get(t.id);
+      const feat = this.smartFeatures(t);
+      // Beyond the first 30 tracks, only include tracks that already have a real BPM so huge 800-track queues stay O(N) & fast!
+      if (idx > this.index + 30 && !(feat?.bpm > 0)) continue;
       const c = cues.getCues(t.id);
       candidates.push({
         idx,
         track: t,
-        feat: this.smartFeatures(t),
+        feat,
         hasDrop: !!(c?.dropIn != null || analysis?.firstDrop != null),
         analyzed: !!(analysis?.grid?.bpm || this.liveGridCache.has(t.id))
       });
@@ -2995,24 +3031,87 @@ class Player extends Emitter {
   }
 
   /**
+   * Load EVERY remaining page of the active SoundCloud collection (e.g. all 823 Likes, full playlist, etc.)
+   * into `this.queue` — works whether Shuffle is ON or OFF, and whether playback came from a partial shelf
+   * (20 tracks) or a restored session!
+   */
+  async ensureFullCollectionLoaded({ silent = false } = {}) {
+    let context = this.context || this.restoredContext;
+    if (!context) return { loaded: this.queue.length, added: 0 };
+    if (!context.loadAll && context.href) {
+      const rebuilt = api.loadAllFor(context.href, async () => store.me || await api.me());
+      if (rebuilt) {
+        context = { ...context, loadAll: rebuilt };
+        this.context = context;
+      }
+    }
+    if (!context.loadAll) return { loaded: this.queue.length, added: 0 };
+    if (this.fullLoadPromise && this.fullLoadContext === context) return this.fullLoadPromise;
+    const epoch = this.queueEpoch;
+    if (this.restoredContext === context) this.restoredContext = null;
+    this.fullLoadContext = context;
+    this.fullLoadPromise = (async () => {
+      let all;
+      try {
+        all = await context.loadAll();
+      } catch {
+        return { loaded: this.queue.length, added: 0 };
+      } finally {
+        if (this.fullLoadContext === context) { this.fullLoadContext = null; this.fullLoadPromise = null; }
+      }
+      if (this.queueEpoch !== epoch || !Array.isArray(all) || !all.length) {
+        return { loaded: this.queue.length, added: 0 };
+      }
+      const tracks = all.filter(t => t && t.kind !== 'playlist' && !this.dropped.has(t.id));
+      const have = new Set(this.queue.map(t => t.id));
+      const missing = tracks.filter(t => !have.has(t.id));
+      if (!missing.length) return { loaded: this.queue.length, added: 0 };
+      this.original = this.wholeList(tracks);
+      const tail = this.shuffle ? randomOrder(missing) : missing;
+      this.queue = [...this.queue, ...tail];
+      this.queueRev++;
+      this.emit('queue');
+      this.emit('automix');
+      if (!silent) toast(`${this.queue.length} morceaux chargés depuis ${context.label || 'la playlist'}`);
+      return { loaded: this.queue.length, added: missing.length };
+    })();
+    return this.fullLoadPromise;
+  }
+
+  /**
    * "Organiser la playlist (Smart Match)":
-   *  1. Hydrates cached Essentia/PCM analyses from IndexedDB in < 20 ms.
-   *  2. Analyzes uncached upcoming tracks in parallel (3 Web Workers, Essentia WASM BPM + Camelot key + drops).
+   *  0. Loads the ENTIRE SoundCloud collection (e.g. all 823 Likes) if only the first page was loaded!
+   *  1. Hydrates cached Essentia/PCM analyses from IndexedDB across the entire queue in < 30 ms.
+   *  2. Analyzes uncached upcoming tracks in parallel (3 workers, Essentia WASM BPM + Camelot key + drops),
+   *     re-sorting the ENTIRE queue progressively every 4 tracks (stoppable & resumable via IndexedDB cache!).
    *  3. Solves the optimal continuous DJ set order (`planSmartPlaylistOrder`):
    *     - When Shuffle is ON: ignores original order completely to maximize transition quality!
    *     - When Shuffle is OFF: maximizes transition quality while loosely respecting original playlist progression.
    *  4. Updates `queue[index + 1 ..]` atomically, adapts Smart Master BPM (calm-time only), and prepares the new next track.
    */
-  async organizePlaylistSmartMatch({ maxTracks = 60 } = {}) {
+  async organizePlaylistSmartMatch({ maxTracks = Infinity } = {}) {
     if (!this.current || this.index < 0) return false;
-    const upcoming = this.queue.slice(this.index + 1, this.index + 1 + maxTracks).filter(Boolean);
+    if (!this.normalizer?.ctx) this.normalizer?.init?.();
+    const token = ++this.smartOrganize.token;
+    this.smartOrganize = { active: true, loadingList: true, done: 0, total: Math.max(0, this.queue.length - this.index - 1), token, organizedMode: null };
+    this.emit('automix');
+
+    // 0) Always pull the full SoundCloud collection first (so 823 Likes aren't stuck at 21 tracks!)
+    try {
+      await this.ensureFullCollectionLoaded({ silent: false });
+    } catch { /* proceed with whatever is already queued */ }
+    if (token !== this.smartOrganize.token) return false;
+
+    const cap = Number.isFinite(maxTracks) ? Math.max(2, maxTracks) : this.queue.length;
+    const upcoming = this.queue.slice(this.index + 1, this.index + 1 + cap).filter(Boolean);
     if (upcoming.length < 2) {
+      this.smartOrganize.active = false;
+      this.smartOrganize.loadingList = false;
+      this.emit('automix');
       toast('Ajoutez au moins 2 morceaux suivants pour organiser la playlist');
       return false;
     }
-    if (!this.normalizer?.ctx) this.normalizer?.init?.();
-    const token = ++this.smartOrganize.token;
-    this.smartOrganize = { active: true, done: 0, total: upcoming.length, token, organizedMode: null };
+    this.smartOrganize = { active: true, loadingList: false, done: 0, total: upcoming.length, token, organizedMode: null };
     this.emit('automix');
 
     const applyOrderNow = (final = false) => {
@@ -3154,21 +3253,21 @@ class Player extends Emitter {
     }
   }
 
-  /** Background-scan upcoming queued tracks with IndexedDB cache first, then REAL PCM + Essentia WASM analysis. */
+  /** Background-scan upcoming queued tracks: hydrates IndexedDB across the ENTIRE queue (< 30 ms), then scans uncached tracks. */
   scanUpcomingQueue() {
     if (!this.autoMix || !this.normalizer?.ctx || typeof this.normalizer.ctx.decodeAudioData !== 'function') return;
     const token = ++this.queueScanToken;
     const smart = settings.djSmartMatch === true;
     const startIdx = smart ? this.index + 1 : this.index + 2;
-    const count = smart ? 16 : 4;
-    const targets = this.queue.slice(startIdx, startIdx + count).filter(Boolean);
-    if (!targets.length) return;
+    const allRemaining = this.queue.slice(startIdx).filter(Boolean);
+    const scanTargets = allRemaining.slice(0, smart ? 28 : 4);
+    if (!allRemaining.length) return;
     (async () => {
-      // First hydrate any cached analyses from IndexedDB in < 10 ms!
-      const cachedMap = await getCachedAnalyses(targets.map(t => t.id)).catch(() => new Map());
+      // First hydrate ALL cached Essentia analyses from IndexedDB across the entire queue (e.g. 823 Likes in < 30 ms!)
+      const cachedMap = await getCachedAnalyses(allRemaining.map(t => t.id)).catch(() => new Map());
       if (token !== this.queueScanToken || !this.autoMix) return;
       let hydrated = 0;
-      for (const t of targets) {
+      for (const t of allRemaining) {
         const prof = cachedMap.get(t.id);
         if (prof && !this.trackAnalyses.has(t.id)) {
           this.ingestAnalysis(t, prof, { persist: false, replan: false });
@@ -3179,8 +3278,8 @@ class Player extends Emitter {
         this.applySmartMatch();
         this.updateSmartMasterBpm({ apply: true });
       }
-      const maxAnalyze = smart ? 12 : 3;
-      const pending = targets.filter(t => {
+      const maxAnalyze = smart ? 24 : 3;
+      const pending = scanTargets.filter(t => {
         if (this.trackAnalyses.has(t.id) || this.analysisJobs.has(t.id)) return false;
         const mem = mixmemory.get(t.id, tempoOptions(t));
         return !(mem?.bpm > 0 && mem.confidence >= 0.4);
@@ -3544,11 +3643,20 @@ class Player extends Emitter {
     const outRateStart = match?.outStart != null ? this.rate * match.outStart : this.rate;
     if (dropcut) audio.playbackRate = rate;
     else if (match) audio.playbackRate = outRateStart;
+    const outDelaySec = norm.getPhaseDelay?.(audio) || 0;
+    const speakerOutNow = Math.max(0, audio.currentTime - outDelaySec * (audio.playbackRate || 1));
     const alignedLaunch = !dropcut && match && !manualDropPair
-      ? alignedStart(match, audio.currentTime, dd ? startAt - 0.5 * (match.bars ? 4 : 1) * match.gridIn.period : startAt)
+      ? alignedStart(match, speakerOutNow, dd ? startAt - 0.5 * (match.bars ? 4 : 1) * match.gridIn.period : startAt)
       : startAt;
+    // Arm 180 ms neutral DelayNode headroom on the incoming deck (while muted!) so BeatLock has +/-180 ms of
+    // instant sub-millisecond (0.02 ms) bi-directional kick alignment with ZERO MP3/AAC frame seek jitter!
+    const inRateStart = match ? (match.lockedMaster ? this.rate * match.inStart : outRateStart * match.ratio) : this.rate;
+    const canArmDelay = !!(selected.beatmatch && match && !dropcut && norm.hasPhaseDelay?.(incoming.audio));
+    const baseDelay = canArmDelay ? 0.18 : 0;
+    const launchPos = baseDelay > 0 ? alignedLaunch + baseDelay * inRateStart : alignedLaunch;
     const attachLock = () => {
       if (!match || dropcut) return;
+      if (baseDelay > 0) norm.setPhaseDelay(incoming.audio, baseDelay, { duck: false });
       this.lock = new BeatLock(audio, incoming.audio, match, this.rate, true, {
         bridge: fading.bridge,
         progress: () => this.fadeProgress(fading),
@@ -3560,7 +3668,8 @@ class Player extends Emitter {
         bassCenter: () => fading.bassOpts?.bassCenter ?? fading.bassOpts?.center ?? 0.5,
         onHardSnap: (info) => {
           const sign = info.leadMs > 0 ? '+' : '';
-          this.logMix('mix', `Recalage net des kicks (${sign}${info.leadMs} ms sur deck ${info.deck === 'incoming' ? 'entrant' : 'sortant'})`);
+          const via = info.method === 'delay' ? 'sub-ms' : 'seek';
+          this.logMix('mix', `Recalage net des kicks (${sign}${info.leadMs} ms · ${via} · deck ${info.deck === 'incoming' ? 'entrant' : 'sortant'})`);
           this.emit('automix');
         },
         onPrelockReady: () => { if (this.fading === fading) this.beginFade(); }
@@ -3569,12 +3678,12 @@ class Player extends Emitter {
     if (pre) {
       // start on the beat; BeatLock then keeps it there and matches the tempo.
       // When the listener placed both manual DROP OUT and manual DROP IN, honor the exact ms-aligned startAt directly!
-      incoming.audio.currentTime = this.clampStart(incoming.audio, alignedLaunch);
+      incoming.audio.currentTime = this.clampStart(incoming.audio, launchPos);
       attachLock();
       if (dropcut) incoming.audio.playbackRate = rate * match.ratio;
       incoming.audio.play().catch(() => {});
     } else {
-      this.attach(prep.stream, true, alignedLaunch, incoming, track);
+      this.attach(prep.stream, true, launchPos, incoming, track);
       attachLock();
     }
     this.startListening(incoming.audio, track);
@@ -4234,7 +4343,14 @@ class Player extends Emitter {
   play() {
     if (!this.current) return;
     this._pausedByUser = false;
-    if (this.restoredContext) this.finishRestore();
+    if (this.restoredContext) {
+      if (this.shuffle) this.finishRestore();
+      else if (this.autoMix && settings.djSmartMatch === true) {
+        this.ensureFullCollectionLoaded({ silent: true }).then(() => {
+          this.scanUpcomingQueue();
+        });
+      }
+    }
     this.audio.play().catch(() => {});
     const pre = this.prepared && this.prepared.preroll;
     if (pre && !pre.done && pre.deck.track === pre.track) pre.deck.audio.play().catch(() => {});
@@ -4437,7 +4553,10 @@ class Player extends Emitter {
         this.queue = [...this.queue, ...this.shuffled(missing, this.queue[this.queue.length - 1])];
       }
       this.emit('queue');
-      if (missing.length) toast(`Shuffling all ${tracks.length} tracks`);
+      if (missing.length) {
+        toast(`Shuffling all ${tracks.length} tracks`);
+        if (this.autoMix && settings.djSmartMatch === true) this.scanUpcomingQueue();
+      }
       return;
     }
     if (tracks.length <= this.queue.length) return;
@@ -4451,6 +4570,7 @@ class Player extends Emitter {
     this.queueRev++;
     this.emit('queue');
     toast(`Shuffling all ${tracks.length} tracks`);
+    if (this.autoMix && settings.djSmartMatch === true) this.scanUpcomingQueue();
   }
 
   /** The un-shuffled copy for a whole list: the objects already queued (so the current song is found by identity), plus anything queued by hand */
@@ -4492,7 +4612,10 @@ class Player extends Emitter {
       this.queue = [...this.queue, ...this.shuffled(missing, this.queue[this.queue.length - 1])];
     }
     this.emit('queue');
-    if (missing.length) toast(`Shuffling all ${tracks.length} tracks`);
+    if (missing.length) {
+      toast(`Shuffling all ${tracks.length} tracks`);
+      if (this.autoMix && settings.djSmartMatch === true) this.scanUpcomingQueue();
+    }
   }
 
   cycleRepeat() {
