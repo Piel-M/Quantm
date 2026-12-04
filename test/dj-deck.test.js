@@ -309,18 +309,24 @@ test('DJ Booth Up next crate displays live and pre-analyzed BPMs and refreshes w
   assert.deepEqual(bpmCells(), ['124 BPM', '134 BPM'], 'refreshes Up next row with Deck B pre-analyzed BPM');
 });
 
-test('djWaveStyle persists valid styles and drawDualWaveforms renders all 4 styles with past + future kicks', () => {
+test('djWaveStyle and djWaveSmooth persist and drawDualWaveforms renders all 4 styles in Smooth and Bars modes', () => {
   for (const st of WAVE_STYLES) {
     saveSettings({ djWaveStyle: st.id });
     assert.equal(settings.djWaveStyle, st.id);
   }
   saveSettings({ djWaveStyle: 'invalid-style' });
   assert.equal(settings.djWaveStyle, 'serato');
+  saveSettings({ djWaveSmooth: false });
+  assert.equal(settings.djWaveSmooth, false);
+  saveSettings({ djWaveSmooth: true });
+  assert.equal(settings.djWaveSmooth, true);
 
   let draws = 0;
+  let curves = 0;
+  let clips = 0;
   const fakeCtx = {
-    save() {}, restore() {}, scale() {}, fillRect() { draws++; },
-    beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+    save() {}, restore() {}, scale() {}, fillRect() { draws++; }, rect() {}, clip() { clips++; },
+    beginPath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() { curves++; }, closePath() {},
     stroke() { draws++; }, fill() { draws++; }, arc() {}, fillText() {},
     createLinearGradient() { return { addColorStop() {} }; }
   };
@@ -329,11 +335,24 @@ test('djWaveStyle persists valid styles and drawDualWaveforms renders all 4 styl
     getBoundingClientRect: () => ({ width: 640, height: 120 }),
     getContext: () => fakeCtx
   };
+  // Deck A uses 100 Hz decoded bands; Deck B uses SoundCloud waveform fallback — exercises both paths
+  const mkBands100 = (dur = 200) => {
+    const rate = 100;
+    const len = dur * rate;
+    const low = new Uint8Array(len).fill(30);
+    const mid = new Uint8Array(len).fill(110);
+    const high = new Uint8Array(len).fill(90);
+    const peak = new Uint8Array(len).fill(150);
+    const rms = new Uint8Array(len).fill(100);
+    for (let i = 0; i < len; i += 47) { low[i] = 240; peak[i] = 245; }
+    return { rate, duration: dur, low, mid, high, peak, rms };
+  };
   const snap = {
     state: 'mixing', progress: 0.3, seconds: 24, bassSwapCenter: 0.5, audioPhaseBiasSec: -0.02,
     kickTrace: Array.from({ length: 120 }, (_, i) => ({ dt: -3 + i * 0.025, a: (i % 20 === 0) ? 0.9 : 0.05, b: (i % 20 === 0) ? 0.85 : 0.05 })),
     deckA: {
       track: { id: 1 }, time: 80, duration: 200, rate: 1,
+      bands: mkBands100(200),
       grid: { bpm: 128, period: 60 / 128, offset: 0, downbeat: 0, phrase: true },
       waveform: Array.from({ length: 400 }, () => 0.7),
       telemetry: { fade: 1, bass: 0, mid: 0, high: 0, vu: 0.6 }
@@ -341,20 +360,36 @@ test('djWaveStyle persists valid styles and drawDualWaveforms renders all 4 styl
     deckB: {
       track: { id: 2 }, time: 2, duration: 190, rate: 1,
       grid: { bpm: 128, period: 60 / 128, offset: 0, downbeat: 0, phrase: true },
-      waveform: Array.from({ length: 400 }, () => 0.65),
+      waveform: Array.from({ length: 400 }, (_, i) => 0.45 + 0.35 * Math.sin(i * 0.3)),
       kickSamples: Array.from({ length: 160 }, (_, i) => ({ t: i * 0.05, v: (i % 10 === 0) ? 0.9 : 0.04 })),
       telemetry: { fade: 0.5, bass: -26, mid: -4, high: 0, vu: 0.5 }
     }
   };
+  // Smooth mode (default)
+  saveSettings({ djWaveSmooth: true });
+  for (const st of WAVE_STYLES) {
+    const before = draws;
+    const beforeCurves = curves;
+    drawDualWaveforms(canvas, snap, st.id);
+    assert.ok(draws > before + 20, `smooth ${st.id} rendered waveform and kicks (${draws - before} draw calls)`);
+    assert.ok(curves > beforeCurves + 20, `smooth ${st.id} drew quadratic Bezier curves (${curves - beforeCurves})`);
+  }
+  assert.ok(clips >= 6, 'smooth mode clips lanes cleanly');
+
+  // Bars mode
+  saveSettings({ djWaveSmooth: false });
+  const curvesBeforeBars = curves;
   for (const st of WAVE_STYLES) {
     const before = draws;
     drawDualWaveforms(canvas, snap, st.id);
-    assert.ok(draws > before + 20, `${st.id} rendered waveform and kicks (${draws - before} draw calls)`);
+    assert.ok(draws > before + 20, `bars ${st.id} rendered waveform and kicks (${draws - before} draw calls)`);
   }
+  assert.equal(curves, curvesBeforeBars, 'bars mode renders crisp rectangles/polylines without Bezier curves');
+  saveSettings({ djWaveSmooth: true });
 });
 
-test('snapToNearestKick snaps onto <200 Hz kick attacks and falls back to beatgrid lines', () => {
-  const rate = 40; // 40 Hz (25 ms per sample), matching track-analyzer.js
+test('snapToNearestKick snaps onto <200 Hz kick attacks at 40 Hz and 100 Hz and falls back to beatgrid lines', () => {
+  const rate = 40; // 40 Hz (25 ms per sample)
   const low = new Uint8Array(400).fill(12);
   // Put a strong kick spike at t = 4.00 s (index 160), slightly asymmetric to test sub-sample ms precision
   low[159] = 90;
@@ -365,6 +400,17 @@ test('snapToNearestKick snaps onto <200 Hz kick attacks and falls back to beatgr
   const snapped = snapToNearestKick(4.06, deckWithBands);
   near(snapped, 4.003, 0.005);
   near(snapToNearestKick(3.94, deckWithBands), snapped, 0.001);
+
+  // Also verify at 100 Hz (BAND_RATE = 100, 10 ms per sample) with realistic 30 ms attack ramp
+  const low100 = new Uint8Array(1000).fill(15);
+  low100[397] = 30;
+  low100[398] = 85;
+  low100[399] = 175;
+  low100[400] = 245;
+  low100[401] = 200;
+  low100[402] = 120;
+  const deck100 = { bands: { low: low100, rate: 100, duration: 10 }, grid: null };
+  near(snapToNearestKick(4.05, deck100), 4.001, 0.004);
 
   // Without bands, falls back to the beatgrid (120 BPM => beats every 0.5 s)
   const deckGridOnly = { bands: null, grid: { bpm: 120, period: 0.5, offset: 0 } };

@@ -7,7 +7,7 @@
 
 import * as beats from './beats.js';
 
-export const BAND_RATE = 50;           // 50 Hz (20 ms bins) for 3-band & Peak/RMS waveform rendering
+export const BAND_RATE = 100;          // 100 Hz (10 ms bins) for ultra-smooth 3-band & Peak/RMS waveform rendering
 const KICK_RATE = beats.FRAME_RATE;    // 100 Hz (10 ms bins) for beat & kick analysis
 const MAX_FULL_BYTES = 24 * 1024 * 1024;   // 24 MB safety cap (covers 10-15 min tracks through their final drop)
 const MAX_QUICK_BYTES = 2.5 * 1024 * 1024; // 2.5 MB (~50-70 s) for background queue BPM scanning
@@ -34,7 +34,7 @@ function biquadCoeffs(type, fc, sampleRate) {
 /**
  * Pure DSP analysis of mono PCM Float32 samples:
  *  - Single-pass 3-band split (LOW < 200 Hz, HIGH > 3500 Hz, MID = residual)
- *  - Compact 50 Hz 3-band + Peak/RMS Uint8 arrays for authentic Serato RGB / Rekordbox 3Band / MiniMeters
+ *  - Compact 100 Hz 3-band + Peak/RMS Uint8 arrays for authentic Serato RGB / Rekordbox 3Band / MiniMeters
  *  - Compact 100 Hz kick envelope for past & future kick alignment spikes
  *  - Multi-window beat grid (analyzes up to 4 windows across the track so intros/breakdowns never lose BPM)
  */

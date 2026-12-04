@@ -277,8 +277,8 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   width: 100%;
   height: 142px;
 }
-.dj-mode-booth .dj-scope { height: clamp(230px, 36vh, 360px); }
-.dj-mode-booth.drops-open .dj-scope { height: clamp(135px, 19vh, 190px); }
+.dj-mode-booth .dj-scope { height: clamp(220px, 34vh, 340px); }
+.dj-mode-booth.drops-open .dj-scope { height: clamp(130px, 18vh, 185px); }
 .dj-mode-dock.drops-open .dj-scope { height: 104px; }
 .dj-scope-tags {
   position: absolute;
@@ -330,6 +330,16 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
 .dj-wave-pill.active {
   color: #fff;
   background: color-mix(in srgb, var(--accent) 48%, rgba(255, 255, 255, .14));
+}
+.dj-wave-sep {
+  width: 1px;
+  align-self: stretch;
+  margin: 2px 3px;
+  background: rgba(255, 255, 255, .16);
+}
+.dj-wave-pill.dj-wave-smooth.active {
+  background: rgba(56, 189, 248, .28);
+  color: #e0f2fe;
 }
 
 /* ---- Manual Drop Editor (Inline, Zero-Scroll Precision Kick Placement) ---- */
@@ -469,9 +479,22 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   padding: 6px 8px 2px;
 }
 .dj-mode-booth .dj-mixer {
-  grid-template-columns: auto auto auto auto minmax(180px, 1fr) auto auto auto auto;
+  --dj-platter-w: 214px;
+  --dj-platter-h: 214px;
+  --dj-platter: min(var(--dj-platter-w), var(--dj-platter-h));
+  --dj-knob-w: 60px;
+  --dj-knob-h: 60px;
+  --dj-knob: min(var(--dj-knob-w), var(--dj-knob-h));
+  --dj-rail-w: 164px;
+  --dj-rail-h: 164px;
+  --dj-rail: min(var(--dj-rail-w), var(--dj-rail-h));
+  --dj-vu-w: 12px;
+  --dj-vu-h-w: 11px;
+  --dj-vu-h-h: 11px;
+  --dj-vu-h: min(var(--dj-vu-h-w), var(--dj-vu-h-h));
+  grid-template-columns: auto auto auto auto minmax(190px, 1fr) auto auto auto auto;
   gap: 14px;
-  padding: 14px 16px;
+  padding: 10px 14px;
 }
 
 /* ---- Rotary EQ & Filter Knobs ---- */
@@ -486,8 +509,9 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
 }
 .dj-mode-booth .dj-eq-col {
   grid-template-columns: repeat(2, 1fr);
-  gap: 8px 10px;
-  padding: 8px 10px;
+  gap: 10px 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
 }
 .dj-knob {
   display: flex;
@@ -495,8 +519,9 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   align-items: center;
   gap: 2px;
 }
+.dj-mode-booth .dj-knob { gap: 4px; }
 .dj-knob-svg { width: 38px; height: 38px; overflow: visible; }
-.dj-mode-booth .dj-knob-svg { width: 48px; height: 48px; }
+.dj-mode-booth .dj-knob-svg { width: var(--dj-knob); height: var(--dj-knob); }
 .dj-knob-track {
   fill: none;
   stroke: color-mix(in srgb, var(--text) 16%, transparent);
@@ -528,6 +553,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   color: var(--muted);
   letter-spacing: .04em;
 }
+.dj-mode-booth .dj-knob-label { font-size: 11px; }
 .dj-knob.killed .dj-knob-label { color: var(--dj-bad); }
 
 /* ---- Vertical Pitch & Channel Volume Faders + VU Meters ---- */
@@ -536,6 +562,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   align-items: center;
   gap: 6px;
 }
+.dj-mode-booth .dj-fader-pair { gap: 10px; }
 .dj-vfader {
   display: flex;
   flex-direction: column;
@@ -543,12 +570,14 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   gap: 4px;
   width: 40px;
 }
+.dj-mode-booth .dj-vfader { width: 48px; gap: 6px; }
 .dj-vfader-label {
   font-size: 9px;
   font-weight: 600;
   color: var(--muted);
   white-space: nowrap;
 }
+.dj-mode-booth .dj-vfader-label { font-size: 11px; }
 .dj-vfader-rail {
   position: relative;
   width: 6px;
@@ -557,7 +586,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   background: var(--dj-well);
   border: 1px solid rgba(255, 255, 255, .12);
 }
-.dj-mode-booth .dj-vfader-rail { height: 112px; }
+.dj-mode-booth .dj-vfader-rail { width: 8px; height: var(--dj-rail); border-radius: 4px; }
 .dj-vfader-zero {
   position: absolute;
   left: -5px;
@@ -586,6 +615,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   border: 1px solid rgba(255, 255, 255, .28);
   box-shadow: 0 2px 5px rgba(0, 0, 0, .45);
 }
+.dj-mode-booth .dj-vfader-cap { width: 26px; height: 12px; border-radius: 3px; }
 .dj-vfader-pitch .dj-vfader-cap { transform: translate(-50%, -50%); }
 .dj-vfader-cap::after {
   content: "";
@@ -603,6 +633,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   font-variant-numeric: tabular-nums;
   color: var(--text);
 }
+.dj-mode-booth .dj-vfader-val { font-size: 12px; }
 
 /* Segmented LED VU Meter */
 .dj-vu {
@@ -614,13 +645,14 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   background: var(--dj-well);
   border: 1px solid rgba(255, 255, 255, .08);
 }
+.dj-mode-booth .dj-vu { gap: 3px; padding: 4px; border-radius: 5px; }
 .dj-vu-led {
   width: 6px;
   height: 4px;
   border-radius: 1px;
   background: rgba(255, 255, 255, .08);
 }
-.dj-mode-booth .dj-vu-led { width: 9px; height: 7px; }
+.dj-mode-booth .dj-vu-led { width: var(--dj-vu-w); height: var(--dj-vu-h); border-radius: 2px; }
 .dj-vu-led.green.on { background: var(--dj-good); box-shadow: 0 0 5px rgba(34, 197, 94, .65); }
 .dj-vu-led.amber.on { background: var(--dj-warn); box-shadow: 0 0 5px rgba(245, 158, 11, .65); }
 .dj-vu-led.red.on { background: var(--dj-bad); box-shadow: 0 0 5px rgba(239, 68, 68, .75); }
@@ -633,18 +665,21 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   align-items: center;
   gap: 5px;
 }
+.dj-mode-booth .dj-center-col { gap: 10px; }
 .dj-style-badge {
   font-size: 11px;
   font-weight: 700;
   color: var(--accent);
   white-space: nowrap;
 }
+.dj-mode-booth .dj-style-badge { font-size: 15px; }
 .dj-countdown {
   font-size: 11px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.dj-mode-booth .dj-countdown { font-size: 13px; }
 .dj-xfade-wrap {
   width: 100%;
   max-width: 240px;
@@ -652,6 +687,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   flex-direction: column;
   gap: 5px;
 }
+.dj-mode-booth .dj-xfade-wrap { max-width: 320px; gap: 8px; }
 .dj-xfade-labels {
   display: flex;
   justify-content: space-between;
@@ -659,6 +695,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   font-weight: 700;
   color: var(--muted);
 }
+.dj-mode-booth .dj-xfade-labels { font-size: 12px; }
 .dj-xfade-labels .deck-a { color: var(--dj-a); }
 .dj-xfade-labels .deck-b { color: var(--dj-b); }
 .dj-xfade-track {
@@ -667,6 +704,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   display: flex;
   align-items: center;
 }
+.dj-mode-booth .dj-xfade-track { height: 30px; }
 .dj-xfade-ticks {
   width: 100%;
   height: 5px;
@@ -674,6 +712,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   background: var(--dj-well);
   border: 1px solid rgba(255, 255, 255, .12);
 }
+.dj-mode-booth .dj-xfade-ticks { height: 8px; border-radius: 4px; }
 .dj-xfade-handle {
   position: absolute;
   top: 50%;
@@ -686,6 +725,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   border: 1px solid rgba(255, 255, 255, .32);
   box-shadow: 0 2px 6px rgba(0, 0, 0, .5);
 }
+.dj-mode-booth .dj-xfade-handle { width: 20px; height: 30px; border-radius: 4px; }
 .dj-xfade-handle::after {
   content: "";
   position: absolute;
@@ -709,6 +749,7 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   color: var(--text);
   cursor: pointer;
 }
+.dj-mode-booth .dj-rate-btn { width: 34px; height: 30px; }
 .dj-rate-btn:hover { border-color: var(--accent); color: var(--accent); }
 
 /* ---- Full Booth Spinning Jog Platters ---- */
@@ -719,22 +760,22 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   gap: 8px;
 }
 .dj-platter-ring {
-  width: 162px;
-  height: 162px;
-  padding: 6px;
+  width: var(--dj-platter, 214px);
+  height: var(--dj-platter, 214px);
+  padding: 8px;
   border-radius: 50%;
   background: var(--dj-well);
-  border: 2px solid rgba(255, 255, 255, .12);
-  box-shadow: inset 0 0 14px rgba(0, 0, 0, .75);
+  border: 3px solid rgba(255, 255, 255, .12);
+  box-shadow: inset 0 0 16px rgba(0, 0, 0, .75);
   transition: border-color .2s ease, box-shadow .2s ease;
 }
 .dj-platter-wrap.deck-a.active .dj-platter-ring {
   border-color: var(--dj-a);
-  box-shadow: 0 0 18px rgba(56, 189, 248, .28), inset 0 0 12px rgba(0, 0, 0, .75);
+  box-shadow: 0 0 22px rgba(56, 189, 248, .32), inset 0 0 14px rgba(0, 0, 0, .75);
 }
 .dj-platter-wrap.deck-b.active .dj-platter-ring {
   border-color: var(--dj-b);
-  box-shadow: 0 0 18px rgba(255, 107, 43, .28), inset 0 0 12px rgba(0, 0, 0, .75);
+  box-shadow: 0 0 22px rgba(255, 107, 43, .32), inset 0 0 14px rgba(0, 0, 0, .75);
 }
 .dj-platter-disc {
   position: relative;
@@ -748,16 +789,16 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
 }
 .dj-platter-grooves {
   position: absolute;
-  inset: 7px;
+  inset: 9px;
   border-radius: 50%;
   border: 1px dashed rgba(255, 255, 255, .14);
 }
 .dj-platter-marker {
   position: absolute;
-  top: 7px;
+  top: 8px;
   left: 50%;
-  width: 4px;
-  height: 14px;
+  width: 5px;
+  height: 18px;
   transform: translateX(-50%);
   border-radius: 2px;
   background: #ffffff;
@@ -765,8 +806,8 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
 }
 .dj-platter-center {
   position: relative;
-  width: 56px;
-  height: 56px;
+  width: 40%;
+  height: 40%;
   border-radius: 50%;
   overflow: hidden;
   display: grid;
@@ -775,11 +816,11 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   border: 2px solid rgba(255, 255, 255, .18);
 }
 .dj-platter-img { width: 100%; height: 100%; object-fit: cover; }
-.dj-platter-letter { font-size: 18px; font-weight: 800; color: rgba(255, 255, 255, .5); }
+.dj-platter-letter { font-size: 22px; font-weight: 800; color: rgba(255, 255, 255, .5); }
 .dj-platter-spindle {
   position: absolute;
-  width: 8px;
-  height: 8px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
   background: #e5e7eb;
   border: 2px solid #090d14;
@@ -789,15 +830,15 @@ html[data-perf] .dj-dock, html[data-hidden] .dj-dock { display: none; }
   align-items: center;
   gap: 8px;
 }
-.dj-platter-role { font-size: 11px; font-weight: 600; color: var(--muted); }
-.dj-phrase-leds { display: flex; gap: 3px; }
+.dj-platter-role { font-size: 12px; font-weight: 700; color: var(--muted); }
+.dj-phrase-leds { display: flex; gap: 4px; }
 .dj-phrase-leds span {
-  width: 16px;
-  height: 16px;
+  width: 20px;
+  height: 20px;
   display: grid;
   place-items: center;
-  border-radius: 4px;
-  font-size: 9px;
+  border-radius: 5px;
+  font-size: 10px;
   font-weight: 700;
   background: var(--hover);
   color: var(--muted);
@@ -862,7 +903,7 @@ html[data-dj-booth] .page {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(320px, 24vw, 430px);
+  grid-template-columns: minmax(0, 1fr) clamp(310px, 22vw, 410px);
   gap: 12px;
   align-items: stretch;
 }
@@ -875,15 +916,13 @@ html[data-dj-booth] .page {
   background: color-mix(in srgb, var(--bg) 42%, var(--surface));
   border: 1px solid var(--border);
 }
-.dj-booth-lower .dj-mixer {
-  padding: 12px 14px;
-}
 .dj-xfade-dir {
   font-size: 11px;
   font-weight: 800;
   letter-spacing: .06em;
   color: var(--dj-a);
 }
+.dj-mode-booth .dj-xfade-dir { font-size: 13px; }
 .dj-xfade-dir[data-dir="B->A"] { color: var(--dj-b); }
 
 /* Live Crate / Queue beside mixer */
@@ -938,20 +977,43 @@ html[data-dj-booth] .page {
   background: rgba(250, 204, 21, .2);
   color: #fde047;
 }
+/* Height-aware scaling when Drops editor is open (never collides with width @container tiers!) */
+.dj-mode-booth.drops-open .dj-mixer {
+  --dj-platter-h: 162px;
+  --dj-knob-h: 46px;
+  --dj-rail-h: 120px;
+  --dj-vu-h-h: 8px;
+  padding: 6px 12px;
+}
+.dj-mode-booth.drops-open .dj-platter-wrap { gap: 5px; }
+.dj-mode-booth.drops-open .dj-eq-col { gap: 7px 10px; padding: 7px 9px; }
+.dj-mode-booth.drops-open .dj-vu { gap: 2px; padding: 3px; }
+.dj-mode-booth.drops-open .dj-center-col { gap: 6px; }
 @media (max-height: 860px) {
   .dj-mode-booth .dj-scope { height: clamp(180px, 31vh, 260px); }
+  .dj-mode-booth .dj-mixer {
+    --dj-platter-h: 152px;
+    --dj-knob-h: 48px;
+    --dj-rail-h: 116px;
+    --dj-vu-h-h: 8px;
+    padding: 8px 10px;
+  }
+  .dj-mode-booth .dj-eq-col { gap: 6px 8px; padding: 7px 9px; }
+  .dj-mode-booth .dj-vu { gap: 2px; padding: 3px; }
   .dj-mode-booth.drops-open .dj-scope { height: clamp(104px, 15vh, 140px); }
   .dj-mode-booth.drops-open .dj-drop-editor { padding: 6px 8px; gap: 4px; }
   .dj-mode-booth.drops-open .dj-drop-overview { height: 20px; }
   .dj-mode-booth.drops-open .dj-drop-zoom { height: 60px; }
-  .dj-mode-booth.drops-open .dj-platter-ring { width: 92px; height: 92px; padding: 4px; }
-  .dj-mode-booth.drops-open .dj-platter-center { width: 36px; height: 36px; }
+  .dj-mode-booth.drops-open .dj-mixer {
+    --dj-platter-h: 92px;
+    --dj-knob-h: 34px;
+    --dj-rail-h: 68px;
+    --dj-vu-h-h: 4px;
+    padding: 5px 8px;
+  }
+  .dj-mode-booth.drops-open .dj-platter-ring { padding: 4px; border-width: 2px; }
   .dj-mode-booth.drops-open .dj-platter-wrap { gap: 4px; }
-  .dj-mode-booth.drops-open .dj-knob-svg { width: 34px; height: 34px; }
   .dj-mode-booth.drops-open .dj-eq-col { gap: 4px; padding: 5px; }
-  .dj-mode-booth.drops-open .dj-vfader-rail { height: 68px; }
-  .dj-mode-booth.drops-open .dj-vu-led { width: 7px; height: 4px; }
-  .dj-mode-booth.drops-open .dj-mixer { padding: 6px 8px; }
 }
 @media (max-width: 1180px), (max-height: 620px) {
   html[data-dj-booth] #view { overflow-y: auto; }
@@ -1011,26 +1073,72 @@ html[data-dj-booth] .page {
 }
 
 /* ---- Container-Responsive Mixer Scaling (guarantees zero overlap at any width) ---- */
-@container dj-mixer (max-width: 1120px) {
-  .dj-mode-booth .dj-mixer { gap: 9px; padding: 10px 8px; grid-template-columns: auto auto auto auto minmax(145px, 1fr) auto auto auto auto; }
-  .dj-platter-ring { width: 126px; height: 126px; padding: 5px; }
-  .dj-platter-center { width: 48px; height: 48px; }
-  .dj-mode-booth .dj-knob-svg { width: 40px; height: 40px; }
-  .dj-mode-booth .dj-eq-col { gap: 6px; padding: 6px 7px; }
-  .dj-mode-booth .dj-vfader-rail { height: 92px; }
-  .dj-vfader { width: 34px; }
-  .dj-mode-booth .dj-vu-led { width: 7px; height: 5px; }
+@container dj-mixer (max-width: 1340px) {
+  .dj-mode-booth .dj-mixer {
+    --dj-platter-w: 176px;
+    --dj-knob-w: 52px;
+    --dj-rail-w: 136px;
+    --dj-vu-w: 10px;
+    --dj-vu-h-w: 9px;
+    gap: 11px;
+    padding: 8px 10px;
+    grid-template-columns: auto auto auto auto minmax(160px, 1fr) auto auto auto auto;
+  }
+  .dj-platter-ring { padding: 6px; }
+  .dj-platter-marker { width: 4px; height: 15px; top: 7px; }
+  .dj-phrase-leds span { width: 18px; height: 18px; font-size: 9px; }
+  .dj-mode-booth .dj-eq-col { gap: 8px 10px; padding: 8px 10px; }
+  .dj-mode-booth .dj-vfader { width: 42px; }
+  .dj-mode-booth .dj-vfader-cap { width: 22px; height: 10px; }
+  .dj-mode-booth .dj-style-badge { font-size: 13px; }
+  .dj-mode-booth .dj-xfade-wrap { max-width: 260px; }
 }
-@container dj-mixer (max-width: 900px) {
-  .dj-mode-booth .dj-mixer { gap: 6px; padding: 8px 6px; grid-template-columns: auto auto auto auto minmax(120px, 1fr) auto auto auto auto; }
-  .dj-platter-ring { width: 96px; height: 96px; padding: 4px; }
-  .dj-platter-center { width: 38px; height: 38px; }
+@container dj-mixer (max-width: 1120px) {
+  .dj-mode-booth .dj-mixer {
+    --dj-platter-w: 138px;
+    --dj-knob-w: 44px;
+    --dj-rail-w: 106px;
+    --dj-vu-w: 8px;
+    --dj-vu-h-w: 7px;
+    gap: 8px;
+    padding: 8px;
+    grid-template-columns: auto auto auto auto minmax(140px, 1fr) auto auto auto auto;
+  }
+  .dj-platter-ring { padding: 5px; border-width: 2px; }
+  .dj-platter-role { font-size: 11px; }
+  .dj-phrase-leds span { width: 16px; height: 16px; font-size: 9px; }
+  .dj-mode-booth .dj-eq-col { gap: 6px 8px; padding: 6px 8px; }
+  .dj-mode-booth .dj-knob-label { font-size: 9.5px; }
+  .dj-mode-booth .dj-vfader { width: 36px; gap: 4px; }
+  .dj-mode-booth .dj-vfader-label { font-size: 9.5px; }
+  .dj-mode-booth .dj-vfader-val { font-size: 10.5px; }
+  .dj-mode-booth .dj-vfader-rail { width: 6px; }
+  .dj-mode-booth .dj-vfader-cap { width: 20px; height: 9px; }
+  .dj-mode-booth .dj-fader-pair { gap: 6px; }
+  .dj-mode-booth .dj-vu { gap: 2px; padding: 3px; }
+  .dj-mode-booth .dj-center-col { gap: 6px; }
+  .dj-mode-booth .dj-style-badge { font-size: 12px; }
+  .dj-mode-booth .dj-countdown { font-size: 11px; }
+  .dj-mode-booth .dj-xfade-handle { width: 16px; height: 24px; }
+  .dj-mode-booth .dj-xfade-track { height: 24px; }
+  .dj-mode-booth .dj-xfade-ticks { height: 6px; }
+}
+@container dj-mixer (max-width: 920px) {
+  .dj-mode-booth .dj-mixer {
+    --dj-platter-w: 100px;
+    --dj-knob-w: 36px;
+    --dj-rail-w: 80px;
+    --dj-vu-w: 7px;
+    --dj-vu-h-w: 5px;
+    gap: 6px;
+    padding: 6px;
+    grid-template-columns: auto auto auto auto minmax(120px, 1fr) auto auto auto auto;
+  }
+  .dj-platter-ring { padding: 4px; }
   .dj-platter-foot { gap: 4px; }
   .dj-phrase-leds span { width: 13px; height: 13px; font-size: 8px; }
-  .dj-mode-booth .dj-knob-svg { width: 34px; height: 34px; }
   .dj-mode-booth .dj-eq-col { gap: 4px; padding: 5px; }
-  .dj-vfader { width: 30px; }
-  .dj-mode-booth .dj-vfader-rail { height: 76px; }
+  .dj-mode-booth .dj-vfader { width: 30px; }
 }
 @container dj-mixer (max-width: 720px) {
   .dj-mode-booth .dj-platter-wrap { display: none; }

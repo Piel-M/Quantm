@@ -130,12 +130,14 @@ export function snapToNearestKick(t, deck, windowSec = 0.12) {
   if (!Number.isFinite(t) || t < 0) return 0;
   const b = deck?.bands;
   if (b?.low?.length > 4 && b.rate > 0) {
-    const i0 = Math.max(2, Math.floor((t - windowSec) * b.rate));
+    const look = Math.max(2, Math.round(0.045 * b.rate));
+    const i0 = Math.max(look, Math.floor((t - windowSec) * b.rate));
     const i1 = Math.min(b.low.length - 2, Math.ceil((t + windowSec) * b.rate));
     let bestIdx = -1, bestScore = 0;
     for (let i = i0; i <= i1; i++) {
       const curr = b.low[i];
-      const prev = Math.min(b.low[i - 1], b.low[i - 2]);
+      let prev = b.low[i - 1];
+      for (let k = 2; k <= look; k++) if (b.low[i - k] < prev) prev = b.low[i - k];
       const rise = curr - prev;
       if (curr >= 50 && rise >= 16 && curr >= b.low[i - 1] && curr >= b.low[i + 1]) {
         const dist = Math.abs(i / b.rate - t);
@@ -390,8 +392,45 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   };
 
   // --- Style 1: Serato DJ Pro RGB | Style 2: Pioneer Rekordbox 3Band | Style 3: MiniMeters Peak+RMS ---
-  // Media-time-anchored bin rendering: each bar corresponds to a fixed sample bin sliding smoothly in sub-pixels,
-  // completely eliminating screen-grid aliasing, shimmer, and flicker!
+  // Media-time-anchored bin rendering:
+  //  - Smooth mode (default, `settings.djWaveSmooth !== false`): organic quadratic Bezier envelopes + continuous RGB gradients (0% flicker, 0% blocky steps!)
+  //  - Bars mode (`djWaveSmooth === false`): crisp media-anchored bars
+  const waveSmooth = settings.djWaveSmooth !== false && typeof ctx.clip === 'function' && typeof ctx.quadraticCurveTo === 'function';
+
+  const traceSmoothEnvelope = (pts, centerY, getH) => {
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, centerY - getH(pts[0]));
+    for (let i = 1; i < pts.length - 1; i++) {
+      const xc = (pts[i].x + pts[i + 1].x) * 0.5;
+      const yc = centerY - (getH(pts[i]) + getH(pts[i + 1])) * 0.5;
+      ctx.quadraticCurveTo(pts[i].x, centerY - getH(pts[i]), xc, yc);
+    }
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last.x, centerY - getH(last));
+    ctx.lineTo(last.x, centerY + getH(last));
+    for (let i = pts.length - 2; i >= 1; i--) {
+      const xc = (pts[i].x + pts[i - 1].x) * 0.5;
+      const yc = centerY + (getH(pts[i]) + getH(pts[i - 1])) * 0.5;
+      ctx.quadraticCurveTo(pts[i].x, centerY + getH(pts[i]), xc, yc);
+    }
+    ctx.lineTo(pts[0].x, centerY + getH(pts[0]));
+    ctx.closePath();
+  };
+
+  const makeSpectrumGradient = (pts, colorOf) => {
+    const x0 = pts[0].x;
+    const x1 = pts[pts.length - 1].x;
+    const span = Math.max(1, x1 - x0);
+    const grad = ctx.createLinearGradient(x0, 0, x1, 0);
+    // Up to ~120 evenly-spaced color stops across the visible span for velvety horizontal RGB flow
+    const step = Math.max(1, Math.floor(pts.length / 120));
+    for (let i = 0; i < pts.length; i += step) {
+      grad.addColorStop(clamp((pts[i].x - x0) / span, 0, 1), colorOf(pts[i]));
+    }
+    grad.addColorStop(1, colorOf(pts[pts.length - 1]));
+    return grad;
+  };
+
   const drawLaneBar = (x, barW, centerY, maxAmp, a, low, mid, high, peak, rms, bassGain, midGain, highGain) => {
     if (mode === 'rekordbox') {
       const hHigh = Math.max(1.2, Math.max(peak * 0.55, high) * (0.35 + 0.65 * highGain) * maxAmp);
@@ -425,6 +464,56 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     }
   };
 
+  const drawSmoothLane = (pts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain) => {
+    if (pts.length < 3) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, topY, cssW, laneH);
+    ctx.clip();
+
+    if (mode === 'rekordbox') {
+      // Smooth CDJ-3000 3Band: layered White High -> Amber Mid -> Blue Low Bezier envelopes
+      ctx.globalAlpha = alpha * 0.9;
+      ctx.fillStyle = '#f8fafc';
+      traceSmoothEnvelope(pts, centerY, p => Math.max(1.2, Math.max(p.peak * 0.55, p.high) * (0.35 + 0.65 * highGain) * maxAmp));
+      ctx.fill();
+
+      ctx.globalAlpha = alpha * 0.95;
+      ctx.fillStyle = '#f59e0b';
+      traceSmoothEnvelope(pts, centerY, p => Math.max(1.2, p.mid * (0.3 + 0.7 * midGain) * maxAmp * 0.94));
+      ctx.fill();
+
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = '#2563eb';
+      traceSmoothEnvelope(pts, centerY, p => p.low * (0.08 + 0.92 * bassGain) * maxAmp * 0.92);
+      ctx.fill();
+    } else if (mode === 'minimeters') {
+      const grad = makeSpectrumGradient(pts, p =>
+        miniMetersSpectral(p.low * (0.15 + 0.85 * bassGain), p.mid * (0.3 + 0.7 * midGain), p.high * (0.35 + 0.65 * highGain)));
+      ctx.fillStyle = grad;
+      ctx.globalAlpha = alpha * 0.36;
+      traceSmoothEnvelope(pts, centerY, p => Math.max(1.5, p.peak * maxAmp));
+      ctx.fill();
+      ctx.globalAlpha = alpha * 0.96;
+      traceSmoothEnvelope(pts, centerY, p => Math.max(1, Math.min(p.peak * maxAmp, p.rms * maxAmp * 1.15)));
+      ctx.fill();
+    } else {
+      // Smooth Serato DJ Pro RGB: clipped Bezier envelope filled with continuous spectral RGB gradient
+      const grad = makeSpectrumGradient(pts, p =>
+        seratoRgbColor(p.low * (0.12 + 0.88 * bassGain), p.mid * (0.28 + 0.72 * midGain), p.high * (0.35 + 0.65 * highGain)));
+      ctx.globalAlpha = alpha;
+      traceSmoothEnvelope(pts, centerY, p => Math.max(2, p.peak * maxAmp));
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
+
+    // Dim the already-played left half uniformly so the transition across playhead stays seamless
+    ctx.globalAlpha = 0.36;
+    ctx.fillStyle = mode === 'rekordbox' ? '#000000' : mode === 'minimeters' ? '#07070b' : '#0b0c10';
+    ctx.fillRect(0, topY, playheadX, laneH);
+    ctx.restore();
+  };
+
   const drawOfficialLane = (deck, topY, laneH, isDeckB) => {
     const centerY = topY + laneH / 2;
     const maxAmp = laneH * 0.44;
@@ -445,71 +534,137 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
       const endMedia = nowTime + (halfWin + shift) * rate;
 
       if (bands?.low?.length && bands.rate > 0) {
-        // Fixed 50 Hz media-anchored bins: zero shimmer or moiré while scrolling!
-        const i0 = Math.max(0, Math.floor(startMedia * bands.rate) - 1);
-        const i1 = Math.min(bands.low.length - 1, Math.ceil(endMedia * bands.rate) + 1);
+        const i0 = Math.max(0, Math.floor(startMedia * bands.rate) - 2);
+        const i1 = Math.min(bands.low.length - 1, Math.ceil(endMedia * bands.rate) + 2);
         const binPx = pxPerSec / (bands.rate * rate);
         const stride = binPx < 1.3 ? Math.max(1, Math.round(1.6 / binPx)) : 1;
         const firstIdx = Math.max(0, i0 - (i0 % stride));
-        const barW = Math.max(1.4, binPx * stride + 0.35);
-        for (let i = firstIdx; i <= i1; i += stride) {
-          const mediaT = i / bands.rate;
-          const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
-          if (x + barW < 0 || x > cssW) continue;
-          const a = x < playheadX ? alpha * 0.62 : alpha;
-          drawLaneBar(
-            x, barW, centerY, maxAmp, a,
-            bands.low[i] / 255, bands.mid[i] / 255, bands.high[i] / 255,
-            bands.peak[i] / 255, bands.rms[i] / 255,
-            bassGain, midGain, highGain
-          );
+        if (waveSmooth) {
+          const pts = [];
+          for (let i = firstIdx; i <= i1; i += stride) {
+            const x = playheadX + ((i / bands.rate - nowTime) / rate - shift) * pxPerSec;
+            pts.push({
+              x,
+              low: bands.low[i] / 255,
+              mid: bands.mid[i] / 255,
+              high: bands.high[i] / 255,
+              peak: bands.peak[i] / 255,
+              rms: bands.rms[i] / 255
+            });
+          }
+          // Gentle [0.25, 0.5, 0.25] visual smoothing on dense 100 Hz bins so waveforms flow organically without square steps
+          const smoothPts = pts.length >= 3 ? pts.map((p, idx) => {
+            const a = pts[Math.max(0, idx - 1)];
+            const c = pts[Math.min(pts.length - 1, idx + 1)];
+            return {
+              x: p.x,
+              low: a.low * 0.25 + p.low * 0.5 + c.low * 0.25,
+              mid: a.mid * 0.25 + p.mid * 0.5 + c.mid * 0.25,
+              high: a.high * 0.25 + p.high * 0.5 + c.high * 0.25,
+              peak: a.peak * 0.25 + p.peak * 0.5 + c.peak * 0.25,
+              rms: a.rms * 0.25 + p.rms * 0.5 + c.rms * 0.25
+            };
+          }) : pts;
+          drawSmoothLane(smoothPts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain);
+        } else {
+          const barW = Math.max(1.4, binPx * stride + 0.35);
+          for (let i = firstIdx; i <= i1; i += stride) {
+            const mediaT = i / bands.rate;
+            const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
+            if (x + barW < 0 || x > cssW) continue;
+            const a = x < playheadX ? alpha * 0.62 : alpha;
+            drawLaneBar(
+              x, barW, centerY, maxAmp, a,
+              bands.low[i] / 255, bands.mid[i] / 255, bands.high[i] / 255,
+              bands.peak[i] / 255, bands.rms[i] / 255,
+              bassGain, midGain, highGain
+            );
+          }
         }
       } else if (Array.isArray(deck.waveform) && deck.waveform.length > 1 && deck.duration > 0) {
-        // Fixed media-anchored SoundCloud waveform bars (while offline decode finishes)
+        // SoundCloud waveform fallback: in Smooth mode renders organic curves instead of wide 26px blocks!
         const wave = deck.waveform;
         const dur = deck.duration;
         const preInfo = isDeckB ? preB : preA;
         const secPerIdx = dur / (wave.length - 1);
-        const i0 = Math.max(0, Math.floor(startMedia / secPerIdx) - 1);
-        const i1 = Math.min(wave.length - 1, Math.ceil(endMedia / secPerIdx) + 1);
-        const barW = Math.max(1.6, (secPerIdx / rate) * pxPerSec + 0.35);
+        const i0 = Math.max(0, Math.floor(startMedia / secPerIdx) - 2);
+        const i1 = Math.min(wave.length - 1, Math.ceil(endMedia / secPerIdx) + 2);
         const period = deck.grid?.period || 0;
         const origin = finite(deck.grid?.downbeat) ? deck.grid.downbeat : (deck.grid?.offset || 0);
-        for (let i = i0; i <= i1; i++) {
-          const mediaT = i * secPerIdx;
-          const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
-          if (x + barW < 0 || x > cssW) continue;
-          const raw = clamp(wave[i] ?? 0, 0, 1);
-          let kickBoost = 0.48;
-          if (preInfo.max > 1e-7) {
-            const pk = sampleKickEnv(preInfo.samples, mediaT, preInfo.max);
-            if (pk != null) kickBoost = 0.15 + pk * 0.85;
-          } else if (period > 0) {
-            const ph = (((mediaT - origin) / period) % 1 + 1) % 1;
-            kickBoost = 0.25 + Math.exp(-ph * 8) * 0.72;
+        if (waveSmooth) {
+          const pts = [];
+          for (let i = i0; i <= i1; i++) {
+            const mediaT = i * secPerIdx;
+            const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
+            const raw = clamp(wave[i] ?? 0, 0, 1);
+            let kickBoost = 0.48;
+            if (preInfo.max > 1e-7) {
+              const pk = sampleKickEnv(preInfo.samples, mediaT, preInfo.max);
+              if (pk != null) kickBoost = 0.15 + pk * 0.85;
+            } else if (period > 0) {
+              const ph = (((mediaT - origin) / period) % 1 + 1) % 1;
+              kickBoost = 0.25 + Math.exp(-ph * 8) * 0.72;
+            }
+            pts.push({
+              x,
+              low: clamp(raw * kickBoost, 0, 1),
+              mid: clamp(raw * 0.72, 0, 1),
+              high: clamp(raw * (0.35 + (1 - kickBoost) * 0.45), 0, 1),
+              peak: raw,
+              rms: raw * 0.62
+            });
           }
-          const a = x < playheadX ? alpha * 0.62 : alpha;
-          drawLaneBar(
-            x, barW, centerY, maxAmp, a,
-            clamp(raw * kickBoost, 0, 1), clamp(raw * 0.72, 0, 1), clamp(raw * (0.35 + (1 - kickBoost) * 0.45), 0, 1),
-            raw, raw * 0.62,
-            bassGain, midGain, highGain
-          );
+          drawSmoothLane(pts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain);
+        } else {
+          const barW = Math.max(1.6, (secPerIdx / rate) * pxPerSec + 0.35);
+          for (let i = i0; i <= i1; i++) {
+            const mediaT = i * secPerIdx;
+            const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
+            if (x + barW < 0 || x > cssW) continue;
+            const raw = clamp(wave[i] ?? 0, 0, 1);
+            let kickBoost = 0.48;
+            if (preInfo.max > 1e-7) {
+              const pk = sampleKickEnv(preInfo.samples, mediaT, preInfo.max);
+              if (pk != null) kickBoost = 0.15 + pk * 0.85;
+            } else if (period > 0) {
+              const ph = (((mediaT - origin) / period) % 1 + 1) % 1;
+              kickBoost = 0.25 + Math.exp(-ph * 8) * 0.72;
+            }
+            const a = x < playheadX ? alpha * 0.62 : alpha;
+            drawLaneBar(
+              x, barW, centerY, maxAmp, a,
+              clamp(raw * kickBoost, 0, 1), clamp(raw * 0.72, 0, 1), clamp(raw * (0.35 + (1 - kickBoost) * 0.45), 0, 1),
+              raw, raw * 0.62,
+              bassGain, midGain, highGain
+            );
+          }
         }
       } else {
         // Synthetic rhythmic pulse fallback when neither bands nor waveform exist yet
         const stepSec = 0.04;
         const k0 = Math.floor(startMedia / stepSec);
         const k1 = Math.ceil(endMedia / stepSec);
-        const barW = Math.max(1.6, (stepSec / rate) * pxPerSec + 0.35);
-        for (let k = k0; k <= k1; k++) {
-          const mediaT = k * stepSec;
-          if (mediaT < 0 || (deck.duration > 0 && mediaT > deck.duration)) continue;
-          const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
-          if (x + barW < 0 || x > cssW) continue;
-          const raw = fallbackWaveAt(deck.grid, mediaT, deck.telemetry?.vu || 0.45);
-          const a = x < playheadX ? alpha * 0.62 : alpha;
-          drawLaneBar(x, barW, centerY, maxAmp, a, raw * 0.6, raw * 0.72, raw * 0.5, raw, raw * 0.62, bassGain, midGain, highGain);
+        if (waveSmooth) {
+          const pts = [];
+          for (let k = k0; k <= k1; k++) {
+            const mediaT = k * stepSec;
+            if (mediaT < 0 || (deck.duration > 0 && mediaT > deck.duration)) continue;
+            const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
+            const raw = fallbackWaveAt(deck.grid, mediaT, deck.telemetry?.vu || 0.45);
+            pts.push({ x, low: raw * 0.6, mid: raw * 0.72, high: raw * 0.5, peak: raw, rms: raw * 0.62 });
+          }
+          drawSmoothLane(pts, topY, laneH, centerY, maxAmp, alpha, bassGain, midGain, highGain);
+        } else {
+          const barW = Math.max(1.6, (stepSec / rate) * pxPerSec + 0.35);
+          for (let k = k0; k <= k1; k++) {
+            const mediaT = k * stepSec;
+            if (mediaT < 0 || (deck.duration > 0 && mediaT > deck.duration)) continue;
+            const x = playheadX + ((mediaT - nowTime) / rate - shift) * pxPerSec;
+            if (x + barW < 0 || x > cssW) continue;
+            const raw = fallbackWaveAt(deck.grid, mediaT, deck.telemetry?.vu || 0.45);
+            const a = x < playheadX ? alpha * 0.62 : alpha;
+            drawLaneBar(x, barW, centerY, maxAmp, a, raw * 0.6, raw * 0.72, raw * 0.5, raw, raw * 0.62, bassGain, midGain, highGain);
+          }
         }
       }
       ctx.globalAlpha = 1;
@@ -559,20 +714,19 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     if (pts.length < 2) return;
     ctx.save();
     ctx.globalAlpha = fullAlpha;
-    ctx.beginPath();
-    ctx.moveTo(pts[0].x, midY - pts[0].h);
-    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, midY - pts[i].h);
-    for (let i = pts.length - 1; i >= 0; i--) ctx.lineTo(pts[i].x, midY + pts[i].h);
-    ctx.closePath();
+    if (waveSmooth && pts.length >= 3) {
+      traceSmoothEnvelope(pts, midY, p => p.h);
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, midY - pts[0].h);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, midY - pts[i].h);
+      for (let i = pts.length - 1; i >= 0; i--) ctx.lineTo(pts[i].x, midY + pts[i].h);
+      ctx.closePath();
+    }
     ctx.fillStyle = fillCol;
     ctx.fill();
     ctx.strokeStyle = strokeCol;
     ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    for (let i = 0; i < pts.length; i++) (i === 0 ? ctx.moveTo(pts[i].x, midY - pts[i].h) : ctx.lineTo(pts[i].x, midY - pts[i].h));
-    ctx.stroke();
-    ctx.beginPath();
-    for (let i = 0; i < pts.length; i++) (i === 0 ? ctx.moveTo(pts[i].x, midY + pts[i].h) : ctx.lineTo(pts[i].x, midY + pts[i].h));
     ctx.stroke();
     ctx.restore();
   };
@@ -599,40 +753,48 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   }
 
   // --- Center Kick Alignment Strip (Flicker-Free Global-Scale Offline Bands + Smooth Live Fallback) ---
-  const maxKickH = Math.max(11, midY * 0.42);
+  const maxKickH = Math.min(42, Math.max(11, midY * 0.28));
+  const traceKickContour = (pts, closeToMid) => {
+    ctx.beginPath();
+    if (closeToMid) {
+      ctx.moveTo(pts[0].x, midY);
+      ctx.lineTo(pts[0].x, pts[0].y);
+    } else {
+      ctx.moveTo(pts[0].x, pts[0].y);
+    }
+    if (waveSmooth && pts.length >= 3) {
+      for (let i = 1; i < pts.length - 1; i++) {
+        const xc = (pts[i].x + pts[i + 1].x) * 0.5;
+        const yc = (pts[i].y + pts[i + 1].y) * 0.5;
+        ctx.quadraticCurveTo(pts[i].x, pts[i].y, xc, yc);
+      }
+      ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+    } else {
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    }
+    if (closeToMid) {
+      ctx.lineTo(pts[pts.length - 1].x, midY);
+      ctx.closePath();
+    }
+  };
   const drawKickPeaks = (series, maxVal, dir, fillCol, strokeCol, tickCol, minX, maxX) => {
     if (!series || series.length < 3 || !(maxVal > 1e-7)) return;
     const scale = 1 / Math.sqrt(maxVal);
-    ctx.beginPath();
-    let started = false;
-    let lastX = minX;
+    const pts = [];
     for (let i = 0; i < series.length; i++) {
       const x = playheadX + series[i].dt * pxPerSec;
       if (x < minX - 4 || x > maxX + 4) continue;
       const amp = Math.min(1, Math.sqrt(Math.max(0, series[i].v)) * scale);
-      const y = midY + dir * (1 + amp * maxKickH);
-      if (!started) { ctx.moveTo(x, midY); ctx.lineTo(x, y); started = true; }
-      else ctx.lineTo(x, y);
-      lastX = x;
+      pts.push({ x, y: midY + dir * (1 + amp * maxKickH) });
     }
-    if (!started) return;
-    ctx.lineTo(lastX, midY);
-    ctx.closePath();
+    if (pts.length < 2) return;
+    traceKickContour(pts, true);
     ctx.fillStyle = fillCol;
     ctx.fill();
 
     ctx.strokeStyle = strokeCol;
     ctx.lineWidth = 1.25;
-    ctx.beginPath();
-    let prevDrawn = false;
-    for (let i = 0; i < series.length; i++) {
-      const x = playheadX + series[i].dt * pxPerSec;
-      if (x < minX - 4 || x > maxX + 4) continue;
-      const amp = Math.min(1, Math.sqrt(Math.max(0, series[i].v)) * scale);
-      const y = midY + dir * (1 + amp * maxKickH);
-      if (!prevDrawn) { ctx.moveTo(x, y); prevDrawn = true; }
-      else ctx.lineTo(x, y);
-    }
+    traceKickContour(pts, false);
     ctx.stroke();
 
     // Sharp vertical spike + dot at each real kick attack
@@ -677,48 +839,37 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     if (i1 - i0 < 4) return false;
 
     ctx.save();
-    ctx.beginPath();
-    let started = false;
-    let lastX = 0;
+    const pts = [];
     for (let i = i0; i <= i1; i++) {
       const dt = (i / b.rate - nowT) / rate - shiftRealSec;
       const x = playheadX + dt * pxPerSec;
       const amp = b.low[i] / 255; // Globally normalized (98.5th pct) -> 100% rock-steady vertical scale
-      const y = midY + dir * (1 + amp * maxKickH);
-      if (!started) { ctx.moveTo(x, midY); ctx.lineTo(x, y); started = true; }
-      else ctx.lineTo(x, y);
-      lastX = x;
+      pts.push({ x, y: midY + dir * (1 + amp * maxKickH) });
     }
-    if (started) {
-      ctx.lineTo(lastX, midY);
-      ctx.closePath();
+    if (pts.length >= 2) {
+      traceKickContour(pts, true);
       ctx.fillStyle = fillCol;
       ctx.fill();
 
       ctx.strokeStyle = strokeCol;
       ctx.lineWidth = 1.25;
-      ctx.beginPath();
-      for (let i = i0; i <= i1; i++) {
-        const dt = (i / b.rate - nowT) / rate - shiftRealSec;
-        const x = playheadX + dt * pxPerSec;
-        const amp = b.low[i] / 255;
-        const y = midY + dir * (1 + amp * maxKickH);
-        if (i === i0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-      }
+      traceKickContour(pts, false);
       ctx.stroke();
 
       // Pure shift-invariant symmetric local-maximum kick peaks (never flicker as window scrolls!)
       const rad = Math.max(2, Math.round(0.15 * b.rate));
+      const look = Math.max(2, Math.round(0.045 * b.rate));
       ctx.strokeStyle = tickCol;
       ctx.fillStyle = tickCol;
       ctx.lineWidth = 1.85;
-      const p0 = Math.max(2, i0);
+      const p0 = Math.max(look, i0);
       const p1 = Math.min(b.low.length - 2, i1);
       for (let i = p0; i <= p1; i++) {
         const v = b.low[i];
         if (v < 105) continue;
-        const rise = v - Math.min(b.low[i - 1], b.low[i - 2]);
-        if (rise < 32) continue;
+        let prev = b.low[i - 1];
+        for (let k = 2; k <= look; k++) if (b.low[i - k] < prev) prev = b.low[i - k];
+        if (v - prev < 32) continue;
         let isMax = true;
         const lo = Math.max(0, i - rad);
         const hi = Math.min(b.low.length - 1, i + rad);
@@ -1346,7 +1497,8 @@ function makeDropEditor(player) {
         // Crisp < 200 Hz kick attack markers (vertical bright ticks + dots) so user sees every exact kick!
         if (deck.bands?.low?.length > 4) {
           const b = deck.bands;
-          const i0 = Math.max(2, Math.floor(Math.max(0, tStart) * b.rate));
+          const look = Math.max(2, Math.round(0.045 * b.rate));
+          const i0 = Math.max(look, Math.floor(Math.max(0, tStart) * b.rate));
           const i1 = Math.min(b.low.length - 2, Math.ceil(Math.min(dur, tStart + win) * b.rate));
           let lastKt = -99;
           ctx.strokeStyle = '#ff3355';
@@ -1354,7 +1506,8 @@ function makeDropEditor(player) {
           ctx.lineWidth = 1.8;
           for (let i = i0; i <= i1; i++) {
             const curr = b.low[i];
-            const prev = Math.min(b.low[i - 1], b.low[i - 2]);
+            let prev = b.low[i - 1];
+            for (let k = 2; k <= look; k++) if (b.low[i - k] < prev) prev = b.low[i - k];
             const mt = i / b.rate;
             if (curr >= 60 && curr - prev >= 18 && curr >= b.low[i - 1] && curr >= b.low[i + 1] && mt - lastKt >= 0.18) {
               lastKt = mt;
@@ -1511,6 +1664,11 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
     title: `Waveform style: ${st.label}`,
     onclick: () => saveSettings({ djWaveStyle: st.id })
   }, st.label));
+  const waveSmoothBtn = h('button.dj-wave-pill.dj-wave-smooth', {
+    type: 'button',
+    title: 'Lisser les courbes des ondes (courbes organiques vs barres nettes)',
+    onclick: () => saveSettings({ djWaveSmooth: settings.djWaveSmooth === false })
+  }, 'Lisse');
   const syncWaveStyle = () => {
     const activeStyle = settings.djWaveStyle || 'serato';
     waveStyleBtns.forEach(btn => {
@@ -1518,10 +1676,13 @@ export function createDjConsole(player, { mode = 'dock', onExpand = null, onClos
       btn.classList.toggle('active', on);
       btn.setAttribute('aria-pressed', String(on));
     });
+    const smoothOn = settings.djWaveSmooth !== false;
+    waveSmoothBtn.classList.toggle('active', smoothOn);
+    waveSmoothBtn.setAttribute('aria-pressed', String(smoothOn));
   };
   syncWaveStyle();
   cleanups.push(store.on('settings', syncWaveStyle));
-  const scopeStyleBar = h('div.dj-scope-styles', { role: 'group', 'aria-label': 'Waveform style' }, waveStyleBtns);
+  const scopeStyleBar = h('div.dj-scope-styles', { role: 'group', 'aria-label': 'Waveform style' }, ...waveStyleBtns, h('span.dj-wave-sep', { 'aria-hidden': 'true' }), waveSmoothBtn);
   const scopeWrap = h('div.dj-scope-wrap', scopeCanvas, scopeOverlay, scopeStyleBar);
 
   // --- Hardware Mixer & Deck Strips ---
