@@ -23,7 +23,7 @@ import * as lab from './lab.js';
 import { genreTransition, mellowHint, doubleDropPlan, quickCutOptions, QUICK_CUT_BEATS, FILTER_MAX_SECONDS, FILTER_OPEN, lowpassHz, styleName } from './transitions.js';
 import { licenseXhrSetup } from './drm.js';
 import { isExternal, isAudius, isBandcamp, sourceLabel, audiusStreamUrl } from './sources.js';
-import { analyzeStream, refineGridOffsetToKicks } from './track-analyzer.js';
+import { analyzeStream, refineGridOffsetToKicks, detectDropsFromBands } from './track-analyzer.js';
 import { getCachedAnalysis, getCachedAnalyses, putCachedAnalysis } from './analysis-cache.js';
 
 /** The name of a transition style as the feed and the thumbs messages say it (learning keys: blend, dropcut and the genre styles) */
@@ -2959,9 +2959,13 @@ class Player extends Emitter {
     const merged = (prev?.full && prev.bands?.low?.length && !profile.full)
       ? { ...profile, ...prev, key: prev.key || profile.key, essentia: prev.essentia || profile.essentia }
       : profile;
+    // Refresh drop anchors strictly onto Bar 1 whenever 100 Hz bands are present (upgrades older IndexedDB cache in < 0.5 ms!)
+    const refinedMerged = (merged.bands?.low?.length && merged.grid && merged.duration >= 24)
+      ? { ...merged, ...detectDropsFromBands(merged.grid, merged.bands, merged.duration, merged.drumsIn) }
+      : merged;
     // Refresh insertion order so recently touched / active decks stay at the warm end of the Map
     this.trackAnalyses.delete(track.id);
-    this.trackAnalyses.set(track.id, merged);
+    this.trackAnalyses.set(track.id, refinedMerged);
 
     // Protect active/upcoming decks while keeping metadata for up to 2500 tracks (covers 800+ Likes!) and heavy 100 Hz bands for 36 tracks
     const keep = this.protectedAnalysisIds();
@@ -2983,19 +2987,19 @@ class Player extends Emitter {
       }
     }
 
-    if (persist) putCachedAnalysis(track.id, merged).catch(() => {});
-    if (merged.grid?.bpm > 0 || merged.key) {
-      if (merged.grid?.bpm > 0) this.liveGridCache.set(track.id, merged.grid);
+    if (persist) putCachedAnalysis(track.id, refinedMerged).catch(() => {});
+    if (refinedMerged.grid?.bpm > 0 || refinedMerged.key) {
+      if (refinedMerged.grid?.bpm > 0) this.liveGridCache.set(track.id, refinedMerged.grid);
       mixmemory.learn(track.id, {
-        grid: merged.grid,
-        drumsIn: merged.drumsIn,
-        outroStart: merged.outroStart,
-        beatToEnd: merged.beatToEnd,
-        key: merged.key ? { key: { tonic: merged.key.tonic, mode: merged.key.mode }, confidence: merged.key.confidence } : undefined
+        grid: refinedMerged.grid,
+        drumsIn: refinedMerged.drumsIn,
+        outroStart: refinedMerged.outroStart,
+        beatToEnd: refinedMerged.beatToEnd,
+        key: refinedMerged.key ? { key: { tonic: refinedMerged.key.tonic, mode: refinedMerged.key.mode }, confidence: refinedMerged.key.confidence } : undefined
       }, tempoOptions(track));
       this.mixFeatureCache.delete(track.id);
-      if (merged.grid?.bpm > 0 && this.prepared?.track?.id === track.id && this.prepared.preroll) {
-        this.prepared.preroll.grid = merged.grid;
+      if (refinedMerged.grid?.bpm > 0 && this.prepared?.track?.id === track.id && this.prepared.preroll) {
+        this.prepared.preroll.grid = refinedMerged.grid;
       }
       if (track.id === this.current?.id) {
         this.updateSmartMasterBpm({ apply: false });
@@ -3011,7 +3015,7 @@ class Player extends Emitter {
       this.applySmartMatch();
     }
     this.emit('automix');
-    return merged;
+    return refinedMerged;
   }
 
   /**
@@ -3783,6 +3787,8 @@ class Player extends Emitter {
     //  3) If A is past its last drop, ignore A bass-returns; bring B's lows in early if A is already bassless.
     //  4) Keep the outgoing track audible longer according to settings.beatmatchOutHold (default 'long').
     let bmBassCenter = null;
+    let targetSwapInTime = null;
+    let targetSwapOutTime = null;
     let manualDropPair = false;
     const bmHold = selected.beatmatch ? outHoldProfile(settings.beatmatchOutHold) : null;
     if (bass && selected.beatmatch && match && !labBlend && !ddBlend && !transition.custom) {
@@ -3806,30 +3812,37 @@ class Player extends Emitter {
         const targetStartB = Math.max(0, rawStartB);
         if (dropB - targetStartB >= 1.5) {
           startAt = targetStartB;
+          targetSwapInTime = dropB;
+          targetSwapOutTime = rawStartB >= 0 ? nextDropA.time : null;
           // If targetStartB was clamped to 0 (dropB is closer to start than dropOffsetSec), place the bass swap
           // where B's drop actually arrives rather than leaving it desynchronized.
           const actualSwapSec = rawStartB < 0 ? (dropB / (rate * match.ratio)) : dropOffsetSec;
           bmBassCenter = Math.max(0.15, Math.min(0.85, actualSwapSec / seconds));
           manualDropPair = !!(manualDropIn != null && nextDropA.manual && rawStartB >= 0);
-          if (bar > 0) bassWidth = Math.min(bassWidth, bar / 4 / seconds);
+          if (bar > 0) bassWidth = Math.min(bassWidth, bar / 6 / seconds);
           selected.reason = (selected.reason ? `${selected.reason} · ` : '') +
             (manualDropIn != null || nextDropA.manual ? 'manual drop-swap' : "drop-swap on B's 1st drop");
         }
       } else if (nextDropA?.manual) {
         const dropOffsetSec = (nextDropA.time - audio.currentTime) / rate;
+        targetSwapOutTime = nextDropA.time;
         bmBassCenter = Math.max(0.15, Math.min(0.85, dropOffsetSec / seconds));
-        if (bar > 0) bassWidth = Math.min(bassWidth, bar / 4 / seconds);
+        if (bar > 0) bassWidth = Math.min(bassWidth, bar / 6 / seconds);
         selected.reason = (selected.reason ? `${selected.reason} · ` : '') + 'manual drop-out swap';
       } else {
         // Past A's last drop: ignore bass-return hunting; avoid a bassless gap if A already dropped its lows
         const aAlreadyBassless = outStruct?.outroStart != null && audio.currentTime >= outStruct.outroStart - 1;
         if (dropB != null && dropB >= startAt + 1.5 && dropB <= startAt + seconds * rate * match.ratio * 0.85) {
+          targetSwapInTime = dropB;
           bmBassCenter = Math.max(0.18, Math.min(0.8, (dropB - startAt) / (seconds * rate * match.ratio)));
+          if (bar > 0) bassWidth = Math.min(bassWidth, bar / 6 / seconds);
         } else if (manualDropIn != null && manualDropIn > seconds * rate * match.ratio * 0.5) {
           // Manual dropIn deeper in B: jump into B ahead of its manual drop so the drop lands cleanly at the swap!
           const swapTarget = Math.min(0.55, bmHold?.outStart ? bmHold.outStart * 0.72 : 0.45);
           startAt = Math.max(0, manualDropIn - swapTarget * seconds * rate * match.ratio);
+          targetSwapInTime = manualDropIn;
           bmBassCenter = swapTarget;
+          if (bar > 0) bassWidth = Math.min(bassWidth, bar / 6 / seconds);
           selected.reason = (selected.reason ? `${selected.reason} · ` : '') + 'manual drop-in cue';
         } else if (aAlreadyBassless) {
           bmBassCenter = 0.14;
@@ -3850,6 +3863,10 @@ class Player extends Emitter {
     const fading = this.fading = { from, to: track, outgoing, incoming, seconds, bass, bassWidth, shapeIn: null, shapeOut: null,
       inKickSamples: pre?.kickSamples || null,
       fixedBassSwap: bmBassCenter != null,
+      outStartAt: audio.currentTime,
+      targetSwapInTime,
+      targetSwapOutTime,
+      bmHold,
       barSec: bar || 0,
       bassOpts: labBlend ? { center: labBlend.center, corner: labBlend.corner, keepBoth: true } :
         ddBlend ? { center: ddBlend.center, corner: 90, keepBoth: true } :
@@ -3903,7 +3920,9 @@ class Player extends Emitter {
     const outDelaySec = norm.getPhaseDelay?.(audio) || 0;
     const speakerOutNow = Math.max(0, audio.currentTime - outDelaySec * (audio.playbackRate || 1));
     const alignedLaunch = !dropcut && match && !manualDropPair
-      ? alignedStart(match, speakerOutNow, dd ? startAt - 0.5 * (match.bars ? 4 : 1) * match.gridIn.period : startAt)
+      ? alignedStart(match, speakerOutNow, dd ? startAt - 0.5 * (match.bars ? 4 : 1) * match.gridIn.period : startAt, {
+        nearest: !!(selected.beatmatch && bmBassCenter != null)
+      })
       : startAt;
     // Arm 180 ms neutral DelayNode headroom on the incoming deck (while muted!) so BeatLock has +/-180 ms of
     // instant sub-millisecond (0.02 ms) bi-directional kick alignment with ZERO MP3/AAC frame seek jitter!
@@ -4032,6 +4051,50 @@ class Player extends Emitter {
     // Only run raw grid-only silent resnap when acoustic pre-lock hasn't already calibrated & snapped the DelayNode!
     if (f.progress === 0 && this.lock?.incoming === f.incoming.audio && !this.lock.audioCalibrated && !this.lock.audioResnapCount) {
       this.lock.resnapIfSilent();
+    }
+    // Live drop-exact bass-swap retiming: subtract the ~2 s silent pre-lock elapsed time and any alignedStart()
+    // shift using both decks' ACTUAL speaker positions right now, so B's lows hit 100% ON BEAT 1 OF THE DROP!
+    if (f.progress === 0 && f.bass && f.fixedBassSwap && (f.targetSwapInTime != null || f.targetSwapOutTime != null)) {
+      const outA = f.outgoing.audio;
+      const inB = f.incoming.audio;
+      const outRate = outA.playbackRate || f.swapRate || 1;
+      const inRate = inB.playbackRate || this.lock?.target || outRate;
+      const spkOut = typeof this.lock?.speakerTime === 'function' ? this.lock.speakerTime(outA) : (outA.currentTime || 0);
+      const spkIn = typeof this.lock?.speakerTime === 'function' ? this.lock.speakerTime(inB) : (inB.currentTime || 0);
+      const prelockElapsed = Number.isFinite(f.outStartAt) ? Math.max(0, (spkOut - f.outStartAt) / outRate) : 0;
+      if (!f.delayed && prelockElapsed > 0.15 && prelockElapsed < left * 0.40) {
+        left = Math.max(4, left - prelockElapsed);
+        f.seconds = left;
+      }
+      const secToDrop = f.targetSwapInTime != null
+        ? (f.targetSwapInTime - spkIn) / inRate
+        : (f.targetSwapOutTime - spkOut) / outRate;
+      if (Number.isFinite(secToDrop) && secToDrop > 0.3 && secToDrop < left * 0.92) {
+        const width = f.barSec > 0 ? Math.min(f.bassWidth, (f.barSec / 6) / left) : f.bassWidth;
+        f.bassWidth = width;
+        // Lead center by 0.4 * width (~100 ms) so the quick crossover finishes right ON Beat 1 of the drop!
+        const newCenter = Math.max(0.06, Math.min(0.86, (secToDrop / left) - width * 0.4));
+        const newOutStart = f.bmHold ? computeOutStart(newCenter, left, f.bmHold) : (f.bassOpts?.outStart ?? null);
+        const newRecalls = f.genre === 'beatmatch' && f.barSec > 0
+          ? planBassRecalls({
+            seconds: left,
+            barSec: f.barSec,
+            bassCenter: newCenter,
+            outStart: newOutStart ?? 0.78,
+            enabled: settings.beatmatchRecalls !== false
+          })
+          : [];
+        f.bassOpts = {
+          ...(f.bassOpts || {}),
+          bassCenter: newCenter,
+          center: newCenter,
+          ...(newOutStart != null ? { outStart: newOutStart } : {}),
+          recalls: newRecalls
+        };
+        if (f.shapeIn) f.shapeIn = { ...f.shapeIn, center: newCenter };
+        if (f.shapeOut) f.shapeOut = { ...f.shapeOut, center: newCenter, ...(newOutStart != null ? { outStart: newOutStart } : {}) };
+        this.writeDjLog(`SWAP armed | dropIn=${secToDrop.toFixed(2)}s center=${Math.round(newCenter * 100)}% prelock=${prelockElapsed.toFixed(2)}s left=${left.toFixed(1)}s`);
+      }
     }
     if (!f.announced) { f.announced = true; this.emit('transition', { phase: 'start', from: f.from, to: f.to }); }
     f.startedAt = norm.ctx.currentTime;

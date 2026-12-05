@@ -262,18 +262,30 @@ const wrap1 = (x) => x - Math.floor(x);
  * on the same beat, and on the same beat of the bar when both songs' downbeats are known (match.bars),
  * so bar 1 meets bar 1 and the phrases line up.
  */
-export function alignedStart(match, outgoingTime, from) {
+export function alignedStart(match, outgoingTime, from, { nearest = false } = {}) {
   if (match.bars) {
     const barOut = 4 * match.gridOut.period, barIn = 4 * match.gridIn.period;
     const want = wrap1((outgoingTime - match.gridOut.downbeat) / barOut);
     const have = wrap1((from - match.gridIn.downbeat) / barIn);
     let shift = want - have;
+    if (nearest) {
+      if (shift >= 0.5) shift -= 1;
+      else if (shift < -0.5) shift += 1;
+      const cand = from + shift * barIn;
+      return cand >= 0 ? cand : cand + barIn;
+    }
     if (shift < 0) shift += 1;
     return from + (shift > 1 - 1e-6 ? 0 : shift) * barIn;
   }
   const want = beats.beatPhase(match.gridOut, outgoingTime);
   const have = beats.beatPhase(match.gridIn, from);
   let shift = want - have;
+  if (nearest) {
+    if (shift >= 0.5) shift -= 1;
+    else if (shift < -0.5) shift += 1;
+    const cand = from + shift * match.gridIn.period;
+    return cand >= 0 ? cand : cand + match.gridIn.period;
+  }
   if (shift < 0) shift += 1;
   return from + shift * match.gridIn.period;
 }

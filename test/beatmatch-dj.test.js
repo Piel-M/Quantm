@@ -27,7 +27,7 @@ import {
 } from '../src/js/beatmatch.js';
 import { BeatLock, alignedStart } from '../src/js/automix.js';
 import { phaseError, measureKickLead } from '../src/js/beats.js';
-import { fuseBpmConsensus, refineGridOffsetToKicks } from '../src/js/track-analyzer.js';
+import { fuseBpmConsensus, refineGridOffsetToKicks, detectDropsFromBands } from '../src/js/track-analyzer.js';
 
 installBrowser();
 const startup = mock.method(globalThis, 'setInterval', () => 0);
@@ -1618,4 +1618,69 @@ test('seamless21: resnapIfSilent never undoes acoustic prelock, livePhaseMs drop
   near(afterPlan.at ?? (360 - afterPlan.span), firstMixAt, 0.05);
   assert.equal(p.jumpToTransition(), true);
   near(p.audio.currentTime, firstPos, 0.05); // 2nd click lands at the EXACT same second!
+});
+
+test('seamless22: drop-exact bass swap subtracts 2 s prelock + alignedStart shift and anchors bassReturns strictly on Bar 1', (t) => {
+  // 1) detectDropsFromBands anchors strictly on Bar 1 even when sub-bass swells even louder on Bar 2-3!
+  const bpm = 180;
+  const period = 60 / bpm; // 0.3333 s
+  const bar = 4 * period;  // 1.3333 s
+  const rate = 100;
+  const dur = 40;
+  const len = dur * rate;
+  const low = new Uint8Array(len);
+  const peak = new Uint8Array(len);
+  // Bars 0..11: strong bass (160), Bars 12..14 (t=16..20s): breakdown silence (15),
+  // Bar 15 (t=20.0s): REAL DROP Bar 1 (kick 165), Bars 16..29 (t=21.33..40s): sub swells louder (220)!
+  const dropSec = 15 * bar; // 20.0 s
+  for (let i = 0; i < len; i++) {
+    const s = i / rate;
+    let v = 160;
+    if (s >= 12 * bar && s < dropSec) v = 15;
+    else if (s >= dropSec && s < 16 * bar) v = 165;
+    else if (s >= 16 * bar) v = 220;
+    low[i] = v;
+    peak[i] = v;
+  }
+  const g180 = makeGrid(bpm, { downbeat: 0, offset: 0 });
+  const drops = detectDropsFromBands(g180, { rate, low, peak }, dur, 0);
+  assert.ok(drops.bassReturns.length >= 1, 'detected drop');
+  near(drops.bassReturns[0].time, dropSec, 0.05); // Strictly Bar 1 (20.0 s), NEVER shifted +1..3 bars to 21.33-24.0 s!
+
+  // 2) alignedStart({ nearest: true }) shifts within +/-0.5 bar instead of jumping +0.9 bar forward (12 = 9 exact bars at 180 BPM)
+  const nearLaunch = alignedStart({ ratio: 1, gridOut: g180, gridIn: g180, bars: true }, 100 + 0.1 * bar, 12 + 0.2 * bar, { nearest: true });
+  assert.ok(Math.abs(nearLaunch - (12 + 0.1 * bar)) < 0.02, `nearest bar shift stays within +/-0.5 bar (got ${nearLaunch})`);
+
+  // 3) beginFade() live drop-exact retiming subtracts 2.0 s silent pre-lock elapsed time so B's lows hit 100% ON BEAT 1 of dropB!
+  const { p, from, to, outgoing, incoming } = playerFixture(t);
+  const gA = makeGrid(180, { downbeat: 0, offset: 0 });
+  const gB = makeGrid(180, { downbeat: 0, offset: 0 });
+  mixmemory.learn(from.id, { grid: gA });
+  mixmemory.learn(to.id, { grid: gB });
+  p.trackAnalyses.set(from.id, { grid: gA, bpm: 180, bassReturns: [{ time: 200, contrast: 3 }], firstDrop: 20, bands: null });
+  p.trackAnalyses.set(to.id, { grid: gB, bpm: 180, bassReturns: [{ time: 32, contrast: 3 }], firstDrop: 32, bands: null });
+  outgoing.audio.currentTime = 184; // 16.0 s before A's drop at 200 s
+  p.mixPlan = {
+    loadId: p.loadId, setting: BEATMATCH_STYLE, nextId: to.id, clashKey: '', grid: gA,
+    span: 40, at: 184, bars: 30, choice: { bucket: '150+:tekno', style: 'beatmatch', params: { dj: 1, stretch: 1, length: 1 } }
+  };
+  p.prepared = {
+    loadId: p.loadId, from: 0, auto: true, track: to, stream: { track: {} },
+    preroll: { deck: incoming, track: to, done: true, grid: gB, startAt: 0 }
+  };
+  p.startCrossfade();
+  assert.ok(p.fading && p.fading.targetSwapInTime === 32);
+
+  // Simulate 2.0 s of silent pre-lock advancing both decks before beginFade() opens the fader!
+  outgoing.audio.currentTime = 186.0;
+  incoming.audio.currentTime = 18.0; // 14.0 s left until dropB = 32.0 s (was 16.0 s before pre-lock!)
+  if (p.lock) p.lock.prelockDone = true;
+  p.beginFade();
+
+  const swapOffsetSec = p.fading.bassOpts.bassCenter * p.fading.seconds;
+  // Swap center should sit right at ~13.9 s (just ~100 ms before dropB = 14.0 s so B hits 100% ON Beat 1, NEVER 16.0 s = +2 s late!)
+  assert.ok(swapOffsetSec >= 13.4 && swapOffsetSec <= 14.1,
+    `expected bass swap right on dropB (13.4..14.1 s from beginFade), got ${swapOffsetSec.toFixed(2)} s (left=${p.fading.seconds.toFixed(1)} s)`);
+  p.cutFade();
+  p.stopLock();
 });

@@ -32,6 +32,83 @@ function biquadCoeffs(type, fc, sampleRate) {
 }
 
 /**
+ * Multi-tier drop detection from a track's 100 Hz LOW & Peak bands, anchored strictly to Bar 1 of each drop
+ * (requires the bar immediately preceding `t` to be reduced so Bar +2/+3/+4 can never overwrite Bar 1!).
+ */
+export function detectDropsFromBands(bestGrid, bands, duration, drumsIn = null) {
+  const bassReturns = [];
+  const softDrops = [];
+  const phraseDrops = [];
+  const rawLow = bands?.low;
+  const rawPeak = bands?.peak;
+  const rate = bands?.rate || BAND_RATE;
+  if (bestGrid && rawLow?.length && rawPeak?.length && duration >= 24) {
+    let overallLow = 0, overallPeak = 0;
+    for (let i = 0; i < rawLow.length; i++) {
+      overallLow += rawLow[i];
+      overallPeak += rawPeak[i];
+    }
+    overallLow /= Math.max(1, rawLow.length);
+    overallPeak /= Math.max(1, rawPeak.length);
+    const bar = 4 * bestGrid.period;
+    const origin = bestGrid.downbeat ?? bestGrid.offset;
+    const meanBand = (arr, fromSec, toSec) => {
+      const a = Math.max(0, Math.floor(fromSec * rate));
+      const b = Math.min(arr.length, Math.ceil(toSec * rate));
+      if (b - a < 6) return null;
+      let sum = 0;
+      for (let i = a; i < b; i++) sum += arr[i];
+      return sum / (b - a);
+    };
+    const firstK = Math.ceil((Math.max(4, origin) - origin) / bar);
+    const lastK = Math.floor((duration - 6 - origin) / bar);
+    for (let k = firstK; k <= lastK; k++) {
+      const t = origin + k * bar;
+      // Check the single bar IMMEDIATELY before `t` (`b1`) and the 2-bar window (`b2`):
+      // requiring `b1` itself to be quiet guarantees we anchor on BAR 1 of the drop, never 2-4 bars later!
+      const b1 = meanBand(rawLow, t - Math.min(2.5, bar), t - 0.08);
+      const b2 = meanBand(rawLow, t - Math.min(5, 2 * bar), t - 0.12);
+      const before = b1 != null && b2 != null ? Math.min(b1, b2) : (b1 ?? b2);
+      const after = meanBand(rawLow, t, t + Math.min(5.5, 2 * bar));
+      const punch = meanBand(rawLow, t, t + bestGrid.period);
+      if (b1 == null || before == null || after == null || punch == null) continue;
+      const contrast = before > 1e-6 ? after / before : 4;
+      const strongKick = after >= overallLow * 0.58 && punch >= after * 0.65;
+      if (strongKick && contrast >= 1.48 && before < after * 0.68 && b1 < after * 0.74) {
+        if (!bassReturns.length || t - bassReturns.at(-1).time >= 6) {
+          bassReturns.push({ time: t, contrast, kind: 'breakdown' });
+        } else if (t - bassReturns.at(-1).time <= bar * 1.1 && b1 < after * 0.65 && contrast > bassReturns.at(-1).contrast * 1.15) {
+          bassReturns[bassReturns.length - 1] = { time: t, contrast, kind: 'breakdown' };
+        }
+      } else if (strongKick && contrast >= 1.24 && before < after * 0.81 && b1 < after * 0.84) {
+        if (!softDrops.length || t - softDrops.at(-1).time >= 6) {
+          softDrops.push({ time: t, contrast, kind: 'soft' });
+        }
+      }
+      // Track 8-bar phrase lifts (useful for hypnotic/continuous-kick tracks with no bass dropout)
+      if (((k % 8) + 8) % 8 === 0 && after >= overallLow * 0.65 && punch >= after * 0.62) {
+        const pBefore = meanBand(rawPeak, t - Math.min(6, 4 * bar), t - 0.1);
+        const pAfter = meanBand(rawPeak, t, t + Math.min(6, 4 * bar));
+        if (pBefore != null && pAfter != null && pAfter >= overallPeak * 0.72) {
+          const lift = (pAfter / Math.max(pBefore, 1e-5)) * 0.55 + (after / Math.max(b2 ?? before, 1e-5)) * 0.45;
+          phraseDrops.push({ time: t, contrast: lift, kind: 'phrase' });
+        }
+      }
+    }
+  }
+  const earlyBreakdown = bassReturns.find(d => d.time <= duration * 0.55);
+  const earlySoft = softDrops.find(d => d.time <= duration * 0.50);
+  const earlyPhrase = phraseDrops.find(d => d.time >= 6 && d.time <= duration * 0.38 && d.contrast >= 1.06);
+  const firstDrop = earlyBreakdown?.time ??
+    bassReturns[0]?.time ??
+    earlySoft?.time ??
+    (drumsIn != null && drumsIn >= 4 && bestGrid ? bestGrid.downbeat : null) ??
+    earlyPhrase?.time ??
+    null;
+  return { firstDrop, bassReturns, softDrops, phraseDrops };
+}
+
+/**
  * Pure DSP analysis of mono PCM Float32 samples:
  *  - Single-pass 3-band split (LOW < 200 Hz, HIGH > 3500 Hz, MID = residual)
  *  - Compact 100 Hz 3-band + Peak/RMS Uint8 arrays for authentic Serato RGB / Rekordbox 3Band / MiniMeters
@@ -218,77 +295,8 @@ export function extractTrackProfile(mono, sampleRate, opts = {}) {
     bestGrid = refineGridOffsetToKicks(bestGrid, bands);
   }
 
-  // Multi-tier drop detection across the decoded LOW (< 200 Hz) & Peak envelopes:
-  //  1) `bassReturns` (kind: 'breakdown'): clear bass cut (1 bar or 2 bars) followed by strong sustained bass + kick punch
-  //  2) `softDrops` (kind: 'soft'): shorter or partial bass dip / filtered break followed by a clean low-end lift
-  //  3) `phraseDrops` (kind: 'phrase'): 8/16-bar phrase lifts when a track keeps kicks running with no silent breakdown
-  const bassReturns = [];
-  const softDrops = [];
-  const phraseDrops = [];
-  if (bestGrid && duration >= 24) {
-    let overallLow = 0, overallPeak = 0;
-    for (let i = 0; i < rawLow.length; i++) {
-      overallLow += rawLow[i];
-      overallPeak += rawPeak[i];
-    }
-    overallLow /= Math.max(1, rawLow.length);
-    overallPeak /= Math.max(1, rawPeak.length);
-    const bar = 4 * bestGrid.period;
-    const origin = bestGrid.downbeat ?? bestGrid.offset;
-    const meanBand = (arr, fromSec, toSec) => {
-      const a = Math.max(0, Math.floor(fromSec * BAND_RATE));
-      const b = Math.min(arr.length, Math.ceil(toSec * BAND_RATE));
-      if (b - a < 6) return null;
-      let sum = 0;
-      for (let i = a; i < b; i++) sum += arr[i];
-      return sum / (b - a);
-    };
-    const firstK = Math.ceil((Math.max(4, origin) - origin) / bar);
-    const lastK = Math.floor((duration - 6 - origin) / bar);
-    for (let k = firstK; k <= lastK; k++) {
-      const t = origin + k * bar;
-      // Check both a short 1-bar break (common in tekno/hardtek/DnB) and a 2-bar breakdown
-      const b1 = meanBand(rawLow, t - Math.min(2.5, bar), t - 0.08);
-      const b2 = meanBand(rawLow, t - Math.min(5, 2 * bar), t - 0.12);
-      const before = b1 != null && b2 != null ? Math.min(b1, b2) : (b1 ?? b2);
-      const after = meanBand(rawLow, t, t + Math.min(5.5, 2 * bar));
-      const punch = meanBand(rawLow, t, t + bestGrid.period);
-      if (before == null || after == null || punch == null) continue;
-      const contrast = before > 1e-6 ? after / before : 4;
-      const strongKick = after >= overallLow * 0.58 && punch >= after * 0.65;
-      if (strongKick && contrast >= 1.48 && before < after * 0.68) {
-        if (!bassReturns.length || t - bassReturns.at(-1).time >= 6) {
-          bassReturns.push({ time: t, contrast, kind: 'breakdown' });
-        } else if (contrast > bassReturns.at(-1).contrast) {
-          bassReturns[bassReturns.length - 1] = { time: t, contrast, kind: 'breakdown' };
-        }
-      } else if (strongKick && contrast >= 1.24 && before < after * 0.81) {
-        if (!softDrops.length || t - softDrops.at(-1).time >= 6) {
-          softDrops.push({ time: t, contrast, kind: 'soft' });
-        }
-      }
-      // Track 8-bar phrase lifts (useful for hypnotic/continuous-kick tracks with no bass dropout)
-      if (((k % 8) + 8) % 8 === 0 && after >= overallLow * 0.65 && punch >= after * 0.62) {
-        const pBefore = meanBand(rawPeak, t - Math.min(6, 4 * bar), t - 0.1);
-        const pAfter = meanBand(rawPeak, t, t + Math.min(6, 4 * bar));
-        if (pBefore != null && pAfter != null && pAfter >= overallPeak * 0.72) {
-          const lift = (pAfter / Math.max(pBefore, 1e-5)) * 0.55 + (after / Math.max(b2 ?? before, 1e-5)) * 0.45;
-          phraseDrops.push({ time: t, contrast: lift, kind: 'phrase' });
-        }
-      }
-    }
-  }
-  // First real drop of the track (for incoming Deck B):
-  // Prefer earliest breakdown drop in the first 55%, else earliest soft drop, else drumsIn, else strong early phrase lift.
-  const earlyBreakdown = bassReturns.find(d => d.time <= duration * 0.55);
-  const earlySoft = softDrops.find(d => d.time <= duration * 0.50);
-  const earlyPhrase = phraseDrops.find(d => d.time >= 6 && d.time <= duration * 0.38 && d.contrast >= 1.06);
-  const firstDrop = earlyBreakdown?.time ??
-    bassReturns[0]?.time ??
-    earlySoft?.time ??
-    (drumsIn != null && drumsIn >= 4 && bestGrid ? bestGrid.downbeat : null) ??
-    earlyPhrase?.time ??
-    null;
+  // Multi-tier drop detection across the decoded LOW (< 200 Hz) & Peak envelopes (anchored strictly to Bar 1 of each drop)
+  const { firstDrop, bassReturns, softDrops, phraseDrops } = detectDropsFromBands(bestGrid, bands, duration, drumsIn);
 
   return {
     grid: bestGrid,
