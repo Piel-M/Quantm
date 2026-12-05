@@ -26,8 +26,8 @@ import {
   BEATMATCH_STYLE
 } from '../src/js/beatmatch.js';
 import { BeatLock, alignedStart } from '../src/js/automix.js';
-import { phaseError, measureKickLead } from '../src/js/beats.js';
-import { fuseBpmConsensus, refineGridOffsetToKicks, detectDropsFromBands } from '../src/js/track-analyzer.js';
+import { phaseError, measureKickLead, analyze as analyzeBeats, tempoOptions } from '../src/js/beats.js';
+import { fuseBpmConsensus, refineGridOffsetToKicks, detectDropsFromBands, alignTransitionKicks } from '../src/js/track-analyzer.js';
 
 installBrowser();
 const startup = mock.method(globalThis, 'setInterval', () => 0);
@@ -1794,4 +1794,112 @@ test('seamless23: blocks half-beat off-beat snaps (>32% beat), freezes audio obs
   now += 30;
   lock.tick();
   assert.equal(lock.integral, 0, 'large >= 32 ms transient error does not wind up integral');
+});
+
+test('seamless24: 16-32 bar kick-to-kick aligner recovers true BPM ratio & phase across drumless intro, >180 BPM Tekno stays full-time, and initial drumless-intro snap unlocks', (t) => {
+  // 1) Predictive 16-32 bar kick-to-kick alignment on 100 Hz bands.low:
+  // Track A = 175.0 BPM (period 0.34286 s), Track B nominally 175.0 BPM (ratio=1.0) but REAL kicks are
+  // at 171.8 BPM (true ratio = 175.0 / 171.8 = 1.01863, +1.86% stretch!) AND shifted +65 ms AND silent for 10 s!
+  const rate = 100;
+  const dur = 60;
+  const makeBands = (bpm, offsetSec, drumsInSec = 0) => {
+    const low = new Uint8Array(dur * rate);
+    const period = 60 / bpm;
+    for (let i = 0; i < low.length; i++) {
+      const sec = i / rate;
+      if (sec < drumsInSec) { low[i] = 10; continue; }
+      const ph = (((sec - offsetSec) % period) + period) % period;
+      low[i] = ph < 0.055 ? Math.round(235 * Math.exp(-ph * 28)) : 12;
+    }
+    return { rate, duration: dur, low };
+  };
+  const startOut = 10.0;
+  const startIn = 0.0;
+  const trueRatio = 175.0 / 171.8; // 1.018626
+  const trueShiftIn = 0.065;       // +65 ms offset in Deck B's media timeline
+  const bandsOut = makeBands(175.0, startOut, 0);
+  const bandsIn = makeBands(171.8, startIn + trueShiftIn, 10.0); // 10-second drumless intro on Deck B!
+
+  const t0 = performance.now();
+  const res = alignTransitionKicks(bandsOut, bandsIn, {
+    startOut,
+    startIn,
+    spanSec: 32,
+    nominalRatio: 1.0,
+    beatPeriodOut: 60 / 175.0,
+    maxRatioDelta: 0.035
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.ok(res, 'alignTransitionKicks succeeds even with a 10 s drumless intro on Deck B');
+  assert.ok(Math.abs(res.ratio - trueRatio) < 0.0012, `ratio ${res.ratio.toFixed(4)} matches true ${trueRatio.toFixed(4)} within 0.12%`);
+  assert.ok(Math.abs(res.shiftInSec - trueShiftIn) < 0.010, `shiftIn ${(res.shiftInSec * 1000).toFixed(1)} ms matches true +65 ms within 10 ms`);
+  assert.ok(res.contrast >= 1.5, `strong contrast (${res.contrast.toFixed(2)})`);
+  assert.ok(elapsedMs < 80, `fast predictive alignment (${elapsedMs.toFixed(1)} ms)`);
+
+  // 2) >180 BPM Tekno / Hardtek (183 BPM like "Vers l'est") is detected at full-time 183 BPM (never 91.5 half-time!)
+  const optsTekno = tempoOptions({ genre: 'Tekno', title: "Vers l'est" });
+  assert.ok(optsTekno.preferred && optsTekno.preferred[1] >= 200, 'Tekno genre gets high-BPM octave range');
+  const p183 = 60 / 183;
+  const samples183 = Array.from({ length: 1600 }, (_, i) => {
+    const sec = i / 100;
+    const mod = sec % p183;
+    return { t: sec, v: mod < 0.03 ? 180 : 4, h: 2 };
+  });
+  const grid183 = analyzeBeats(samples183);
+  assert.ok(grid183 && Math.abs(grid183.bpm - 183) < 0.5, `183 BPM detected at full-time (got ${grid183?.bpm?.toFixed(1)})`);
+
+  // 3) Initial acoustic lock after drumless intro allows ±48% beat snap (never stuck 15 s in red),
+  //    post-bass-swap confirmed <= 32% snap works before outro, and outro freeze clears stale audioLeadAt!
+  let now = 300000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', () => 101);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  const delays = new Map();
+  const outEl = { currentTime: 60, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  const inEl = { currentTime: 60.18, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  delays.set(outEl, 0);
+  delays.set(inEl, 0.18);
+  let prog = 0.28;
+  const norm = {
+    beatEnergy: () => ({ low: 5 }),
+    hasPhaseDelay: (el) => delays.has(el),
+    getPhaseDelay: (el) => delays.get(el) || 0,
+    setPhaseDelay: (el, sec) => { delays.set(el, sec); return sec; }
+  };
+  const g = makeGrid(170.7);
+  const lock = new BeatLock(outEl, inEl, { ratio: 1, gridOut: g, gridIn: g }, 1, true, {
+    prelock: false,
+    normalizer: norm,
+    progress: () => prog,
+    bassCenter: () => 0.35,
+    outStart: () => 0.74
+  });
+  t.after(() => lock.stop());
+
+  // 3a) Initial acoustic lock after drumless intro snaps -161 ms immediately!
+  assert.equal(lock.hardSnapAudible(-0.161, 0.80, { initialLock: true }), true, 'initial acoustic lock after drumless intro snaps -161 ms immediately');
+  assert.equal(lock.firstAudioLocked, true);
+
+  // 3b) Once locked, +148 ms off-beat snap is STILL strictly refused!
+  now += 2500;
+  assert.equal(lock.hardSnapAudible(0.148, 0.90), false, 'once locked, +148 ms off-beat snap is still strictly refused');
+
+  // 3c) Post-bass-swap confirmed drift (+60 ms, 2 independent windows >= 1.6 s apart) snaps cleanly before outro!
+  prog = 0.52;
+  assert.equal(lock.hardSnapAudible(0.060, 0.70), false, '1st post-bass-swap reading arms pending confirmation');
+  now += 1700;
+  assert.equal(lock.hardSnapAudible(0.060, 0.70), true, '2nd independent post-bass-swap reading snaps cleanly before outro');
+
+  // 3d) Outro freeze clears stale audioLeadAt so livePhaseMs shows fresh rawMs (no frozen red bar!)
+  prog = 0.78;
+  lock.audioCalibrated = true;
+  lock.audioLeadMs = 109;
+  lock.audioLeadAt = now;
+  lock.audioPhaseBias = 0;
+  outEl.currentTime = 60.0;
+  inEl.currentTime = 60.0 + (delays.get(inEl) || 0);
+  now += 50;
+  lock.tick();
+  assert.equal(lock.audioLeadAt, 0, 'outro freeze clears stale audioLeadAt');
+  assert.ok(Math.abs(lock.livePhaseMs()) < 5, `outro meter shows fresh aligned rawMs (got ${lock.livePhaseMs().toFixed(1)} ms)`);
 });

@@ -524,6 +524,193 @@ export function refineGridOffsetToKicks(grid, bands, { centerSec = null, spanSec
 }
 
 /**
+ * Predictive 16-32 bar kick-to-kick aligner operating directly on both tracks' decoded 100 Hz `< 200 Hz` bands.
+ * Jointly optimizes playback tempo ratio (`±3.5%`, fine step `0.025%` ≈ 0.04 BPM) and initial phase shift
+ * (`±0.5 beat`, fine step `2 ms`) so Deck B's kicks land maximally on top of Deck A's kicks across the
+ * entire transition window — even when Deck B starts with a long drumless intro or drifts slightly in BPM.
+ */
+export function alignTransitionKicks(bandsOut, bandsIn, {
+  startOut = 0,
+  startIn = 0,
+  spanSec = 28,
+  nominalRatio = 1,
+  beatPeriodOut = 0.36,
+  maxRatioDelta = 0.035
+} = {}) {
+  if (!bandsOut?.low?.length || !bandsIn?.low?.length) return null;
+  if (!(bandsOut.rate > 0) || !(bandsIn.rate > 0)) return null;
+  if (!Number.isFinite(startOut) || !Number.isFinite(startIn) || startOut < 0 || startIn < 0) return null;
+  if (!(nominalRatio > 0.5 && nominalRatio < 2.0) || !(beatPeriodOut > 0.15)) return null;
+
+  const rateOut = bandsOut.rate;
+  const rateIn = bandsIn.rate;
+  const durOut = bandsOut.duration || bandsOut.low.length / rateOut;
+  const durIn = bandsIn.duration || bandsIn.low.length / rateIn;
+  const halfBeat = Math.min(0.32, beatPeriodOut * 0.5);
+  const maxD = clamp(maxRatioDelta, 0.005, 0.06);
+
+  const availOut = durOut - startOut;
+  const availIn = (durIn - startIn - halfBeat * nominalRatio - 0.15) / (nominalRatio * (1 + maxD));
+  const effSpan = Math.min(Math.max(spanSec, 22), 44, availOut, availIn);
+  if (!(effSpan >= 8)) return null;
+
+  // 1) Extract sparse < 200 Hz kick attack peaks on Deck A over [startOut, startOut + effSpan]
+  const lowA = bandsOut.low;
+  const a0 = Math.max(3, Math.floor(startOut * rateOut));
+  const a1 = Math.min(lowA.length - 2, Math.ceil((startOut + effSpan) * rateOut));
+  if (a1 - a0 < 200) return null;
+
+  const onsetA = new Float32Array(a1 - a0 + 1);
+  for (let i = a0; i <= a1; i++) {
+    const v = lowA[i];
+    if (v < 36) continue;
+    const prevMin = Math.min(lowA[i - 1], lowA[i - 2], lowA[i - 3]);
+    const rise = v - prevMin;
+    if (rise >= 10) onsetA[i - a0] = rise * (0.35 + 0.65 * (v / 255));
+  }
+  const radA = Math.max(2, Math.round(0.045 * rateOut));
+  const peaksA = [];
+  for (let k = 0; k < onsetA.length; k++) {
+    const w = onsetA[k];
+    if (!(w > 0)) continue;
+    let isMax = true;
+    const lo = Math.max(0, k - radA);
+    const hi = Math.min(onsetA.length - 1, k + radA);
+    for (let j = lo; j <= hi; j++) {
+      if (j < k && onsetA[j] > w) { isMax = false; break; }
+      if (j > k && onsetA[j] >= w) { isMax = false; break; }
+    }
+    if (!isMax) continue;
+    const dt = (a0 + k - 0.35) / rateOut - startOut;
+    if (dt >= 0 && dt <= effSpan) peaksA.push({ dt, w });
+  }
+  if (peaksA.length < 8) return null;
+
+  // 2) Extract Deck B kick attack curve over the full candidate region + coarse (±20 ms) & fine (±10 ms) kernels
+  const lowB = bandsIn.low;
+  const bStartSec = Math.max(0, startIn - halfBeat * nominalRatio * (1 + maxD) - 0.12);
+  const bEndSec = Math.min(durIn, startIn + effSpan * nominalRatio * (1 + maxD) + halfBeat * nominalRatio * (1 + maxD) + 0.12);
+  const b0 = Math.max(3, Math.floor(bStartSec * rateIn));
+  const b1 = Math.min(lowB.length - 2, Math.ceil(bEndSec * rateIn));
+  const lenB = b1 - b0 + 1;
+  if (lenB < 200) return null;
+
+  const rawB = new Float32Array(lenB);
+  let maxRawB = 0;
+  for (let i = b0; i <= b1; i++) {
+    const v = lowB[i];
+    if (v < 36) continue;
+    const prevMin = Math.min(lowB[i - 1], lowB[i - 2], lowB[i - 3]);
+    const rise = v - prevMin;
+    if (rise >= 10) {
+      const val = rise * (0.35 + 0.65 * (v / 255));
+      rawB[i - b0] = val;
+      if (val > maxRawB) maxRawB = val;
+    }
+  }
+  if (!(maxRawB > 0)) return null;
+
+  const coarseB = new Float32Array(lenB);
+  const fineB = new Float32Array(lenB);
+  for (let k = 0; k < lenB; k++) {
+    const c = rawB[k];
+    const l1 = k > 0 ? rawB[k - 1] : 0;
+    const r1 = k + 1 < lenB ? rawB[k + 1] : 0;
+    const l2 = k > 1 ? rawB[k - 2] : 0;
+    const r2 = k + 2 < lenB ? rawB[k + 2] : 0;
+    fineB[k] = c + 0.5 * (l1 + r1);
+    coarseB[k] = c + 0.67 * (l1 + r1) + 0.33 * (l2 + r2);
+  }
+
+  const hitThresh = maxRawB * 0.14;
+  const evalPair = (arr, ratio, lagOut) => {
+    const shiftIn = lagOut * ratio;
+    let sum = 0;
+    let hits = 0;
+    for (let p = 0; p < peaksA.length; p++) {
+      const pk = peaksA[p];
+      const pos = (startIn + shiftIn + pk.dt * ratio) * rateIn - b0 + 0.35;
+      const idx = Math.floor(pos);
+      if (idx < 0 || idx >= lenB - 1) continue;
+      const f = pos - idx;
+      const v = arr[idx] * (1 - f) + arr[idx + 1] * f;
+      if (v >= hitThresh) hits++;
+      sum += pk.w * v;
+    }
+    return { raw: sum, hits };
+  };
+
+  // 3) Pass 1: coarse 2D search (0.25% ratio step x 10 ms lag step)
+  const coarseRStep = 0.0025;
+  const coarseLStep = 0.010;
+  let bestCoarse = { score: -1, raw: 0, hits: 0, dRatio: 0, lagOut: 0 };
+  let sumCoarse = 0;
+  let countCoarse = 0;
+  for (let dRatio = -maxD; dRatio <= maxD + 1e-9; dRatio += coarseRStep) {
+    const ratio = nominalRatio * (1 + dRatio);
+    const reg = 1 - 0.012 * (Math.abs(dRatio) / maxD);
+    for (let lagOut = -halfBeat; lagOut <= halfBeat + 1e-9; lagOut += coarseLStep) {
+      const r = evalPair(coarseB, ratio, lagOut);
+      sumCoarse += r.raw;
+      countCoarse++;
+      const sc = r.raw * reg;
+      if (sc > bestCoarse.score) {
+        bestCoarse = { score: sc, raw: r.raw, hits: r.hits, dRatio, lagOut };
+      }
+    }
+  }
+  const meanCoarse = countCoarse > 0 ? sumCoarse / countCoarse : 0;
+  const contrast = meanCoarse > 1e-9 ? bestCoarse.raw / meanCoarse : 0;
+  if (!(contrast >= 1.50)) return null;
+
+  // 4) Pass 2: fine 2D refinement (0.025% ≈ 0.04 BPM ratio step x 2 ms lag step)
+  const fineRMin = Math.max(-maxD, bestCoarse.dRatio - 0.0032);
+  const fineRMax = Math.min(maxD, bestCoarse.dRatio + 0.0032);
+  const fineLMin = Math.max(-halfBeat, bestCoarse.lagOut - 0.018);
+  const fineLMax = Math.min(halfBeat, bestCoarse.lagOut + 0.018);
+  let bestFine = { score: -1, raw: 0, hits: 0, dRatio: bestCoarse.dRatio, lagOut: bestCoarse.lagOut };
+  for (let dRatio = fineRMin; dRatio <= fineRMax + 1e-9; dRatio += 0.00025) {
+    const ratio = nominalRatio * (1 + dRatio);
+    const reg = 1 - 0.010 * (Math.abs(dRatio) / maxD);
+    for (let lagOut = fineLMin; lagOut <= fineLMax + 1e-9; lagOut += 0.002) {
+      const r = evalPair(fineB, ratio, lagOut);
+      const sc = r.raw * reg;
+      if (sc > bestFine.score) {
+        bestFine = { score: sc, raw: r.raw, hits: r.hits, dRatio, lagOut };
+      }
+    }
+  }
+
+  // Anti-half-beat tie-break: only pick an extreme ±half-beat lag if it clearly beats near-zero lag (> 18%)
+  if (Math.abs(bestFine.lagOut) > beatPeriodOut * 0.38) {
+    const ratio = nominalRatio * (1 + bestFine.dRatio);
+    let bestZero = { raw: -1, hits: 0, lagOut: 0 };
+    for (let lagOut = -0.032; lagOut <= 0.032 + 1e-9; lagOut += 0.004) {
+      const r = evalPair(fineB, ratio, lagOut);
+      if (r.raw > bestZero.raw) bestZero = { raw: r.raw, hits: r.hits, lagOut };
+    }
+    if (bestZero.raw > 0 && bestFine.raw < bestZero.raw * 1.18) {
+      bestFine = { ...bestFine, raw: bestZero.raw, hits: bestZero.hits, lagOut: bestZero.lagOut };
+    }
+  }
+
+  const minHits = Math.max(6, Math.min(10, Math.floor(peaksA.length * 0.30)));
+  if (bestFine.hits < minHits) return null;
+
+  const ratio = nominalRatio * (1 + bestFine.dRatio);
+  return {
+    ratio,
+    ratioDelta: bestFine.dRatio,
+    lagOutSec: bestFine.lagOut,
+    shiftInSec: bestFine.lagOut * ratio,
+    contrast,
+    matchedKicks: bestFine.hits,
+    totalKicks: peaksA.length,
+    spanSec: effSpan
+  };
+}
+
+/**
  * Fuse our < 180 Hz kick-autocorrelation grid with Essentia.js WASM (`PercivalBpmEstimator` + `RhythmExtractor2013`).
  * Eliminates 2:3 metric sub-harmonics at high Tekno BPMs (170-200 BPM), resolves half/double-time cleanly,
  * and preserves sub-millisecond kick-aligned phase/downbeat.

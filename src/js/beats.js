@@ -11,10 +11,10 @@ export function tempoOptions(track, bpm = null) {
   const meta = [track?.genre, track?.tag_list, ...(track?.tags || [])].join(' ');
   const title = String(track?.title || '');
   const text = meta + ' ' + title;
-  const preferred = DNB_NAME.test(text) || DNB_STYLE.test(meta) ? [160, 190] :
-    /breakcore/i.test(meta) ? [160, 200] :
-      /footwork|\bjuke\b/i.test(meta) ? [150, 170] :
-        /hardstyle|hardcore/i.test(text) ? [140, 200] :
+  const preferred = DNB_NAME.test(text) || DNB_STYLE.test(meta) ? [160, 195] :
+    /breakcore/i.test(meta) ? [160, 205] :
+      /footwork|\bjuke\b/i.test(meta) ? [150, 175] :
+        /hardstyle|hardcore|hardtek|tekno|frenchcore|acidcore|raggatek|tribe|uptempo|gabber/i.test(text) ? [140, 205] :
           /dubstep|ridd?im|riddm/i.test(text) ? [130, 160] :
             /house|techno|trance|disco|\bedm\b/i.test(text) ? [110, 160] : null;
   // A tempo the uploader wrote in the title is deliberate: "174 bpm" always, a bare "[174]" or "(174)"
@@ -33,7 +33,7 @@ export function tempoOptions(track, bpm = null) {
     if (Math.abs(ratio - 2) < 0.16) reference = bpm / 2;
     else if (Math.abs(ratio - 0.5) < 0.04) reference = bpm * 2;
   }
-  const options = preferred ? { preferred, maxBpm: 200 } : {};
+  const options = preferred ? { preferred, maxBpm: Math.max(205, preferred[1]) } : {};
   if (reference > 0) options.bpm = orientGrid({ period: 60 / reference, offset: 0 }, options).bpm;
   return options;
 }
@@ -193,10 +193,10 @@ export function onsetStrength(values, frameRate = FRAME_RATE) {
 export function estimateTempo(onsets, frameRate = FRAME_RATE, opts = {}) {
   if (!series(onsets) || !positive(frameRate) || onsets.length / frameRate < 4 || onsets.length > 1000000) return null;
   opts = opts && typeof opts === 'object' ? opts : {};
-  const minBpm = opts.minBpm ?? 70, maxBpm = opts.maxBpm ?? 180;
+  const minBpm = opts.minBpm ?? 70, maxBpm = opts.maxBpm ?? 205;
   if (!positive(minBpm) || !positive(maxBpm) || minBpm > maxBpm) return null;
   const preferred = Array.isArray(opts.preferred) && positive(opts.preferred[0]) &&
-    positive(opts.preferred[1]) && opts.preferred[0] <= opts.preferred[1] ? opts.preferred : [85, 180];
+    positive(opts.preferred[1]) && opts.preferred[0] <= opts.preferred[1] ? opts.preferred : [85, 200];
   const length = onsets.length;
   const low = Math.max(2, Math.floor(60 * frameRate / maxBpm));
   const high = Math.min(Math.ceil(60 * frameRate / minBpm), Math.floor(length / 2) - 1);

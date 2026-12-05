@@ -322,10 +322,10 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   const topB = mode === 'overlay' ? 0 : midY + 1, hB = mode === 'overlay' ? cssH : midY - 1;
   const outDropA = snap.deckA && !snap.deckA.isIncoming ? (snap.deckA.dropOut ?? (snap.deckA.autoDropKind ? snap.deckA.autoDropOut : null)) : null;
   const outDropB = snap.deckB && !snap.deckB.isIncoming ? (snap.deckB.dropOut ?? (snap.deckB.autoDropKind ? snap.deckB.autoDropOut : null)) : null;
-  if (finite(outDropA)) drawDropPin(snap.deckA, false, outDropA, snap.deckA.dropOut != null ? 'DROP OUT' : 'AUTO DROP OUT', snap.deckA.dropOut != null ? '#fb7185' : 'rgba(251, 113, 133, 0.78)', topA, hA, biasA);
-  if (finite(outDropB)) drawDropPin(snap.deckB, true, outDropB, snap.deckB.dropOut != null ? 'DROP OUT' : 'AUTO DROP OUT', snap.deckB.dropOut != null ? '#fb7185' : 'rgba(251, 113, 133, 0.78)', topB, hB, biasB);
-  if (snap.deckA?.isIncoming && finite(snap.deckA.firstDrop)) drawDropPin(snap.deckA, false, snap.deckA.firstDrop, snap.deckA.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topA, hA, biasA);
-  if (snap.deckB?.isIncoming && finite(snap.deckB.firstDrop)) drawDropPin(snap.deckB, true, snap.deckB.firstDrop, snap.deckB.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topB, hB, biasB);
+  if (finite(outDropA)) drawDropPin(snap.deckA, false, outDropA, snap.deckA.dropOut != null ? 'DROP OUT' : 'AUTO DROP OUT', snap.deckA.dropOut != null ? '#fb7185' : 'rgba(251, 113, 133, 0.78)', topA, hA, 0);
+  if (finite(outDropB)) drawDropPin(snap.deckB, true, outDropB, snap.deckB.dropOut != null ? 'DROP OUT' : 'AUTO DROP OUT', snap.deckB.dropOut != null ? '#fb7185' : 'rgba(251, 113, 133, 0.78)', topB, hB, 0);
+  if (snap.deckA?.isIncoming && finite(snap.deckA.firstDrop)) drawDropPin(snap.deckA, false, snap.deckA.firstDrop, snap.deckA.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topA, hA, 0);
+  if (snap.deckB?.isIncoming && finite(snap.deckB.firstDrop)) drawDropPin(snap.deckB, true, snap.deckB.firstDrop, snap.deckB.dropIn != null ? 'DROP IN' : 'AUTO DROP', '#facc15', topB, hB, 0);
 
   // Sample pre-rolled kick envelope (media-time indexed) at mediaTime for fallback
   const sampleKickEnv = (samples, mediaTime, maxVal) => {
@@ -556,11 +556,14 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     const maxAmp = laneH * 0.44;
     const active = !!deck.track;
     const alpha = !active ? 0.15 : deck.preCue ? 0.86 : deck.isIncoming && snap.state === 'standby' ? 0.62 : 0.52 + 0.48 * clamp(deck.telemetry?.fade ?? 1, 0, 1);
-    const shift = isDeckB ? biasB : biasA;
+    const gridShift = isDeckB ? biasB : biasA;
+    // Decoded 100 Hz bands & SoundCloud waveforms are already in real media time at speakerTime (which includes
+    // DelayNode phase steps); never subtract beatgrid error (`audioPhaseBias`) from real audio waveforms!
+    const shift = 0;
     const rate = deck.rate || 1;
     const nowTime = timeOf(deck, isDeckB);
 
-    drawBeatgrid(deck, isDeckB, topY, laneH, shift);
+    drawBeatgrid(deck, isDeckB, topY, laneH, gridShift);
 
     if (active) {
       const bassGain = Math.pow(10, clamp(deck.telemetry?.bass ?? 0, -26, 0) / 20);
@@ -724,7 +727,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   // --- Style 4: Overlay (Deck A cyan + Deck B orange superposed on one center axis, media-anchored) ---
   const drawOverlayWave = (deck, strokeCol, fillCol, isDeckB, fullAlpha) => {
     if (!deck.track) return;
-    const shift = isDeckB ? biasB : biasA;
+    const shift = 0;
     const rate = deck.rate || 1;
     const nowTime = timeOf(deck, isDeckB);
     const maxAmp = cssH * 0.42;
@@ -977,10 +980,10 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     ctx.restore();
   };
 
-  // Primary flicker-free continuous kicks across [-6 s .. +6 s] when decoded bands exist;
-  // falls back to live Web Audio kickTrace (smoothed peak-hold) + preroll / grid kicks when bands aren't ready yet.
-  const bandsDoneA = drawStableBandKicks(snap.deckA, false, -1, biasA, 'rgba(56, 189, 248, 0.20)', 'rgba(186, 230, 253, 0.78)', '#e0f2fe');
-  const bandsDoneB = drawStableBandKicks(snap.deckB, true, +1, biasB, 'rgba(251, 146, 60, 0.22)', 'rgba(254, 240, 138, 0.82)', '#fde047');
+  // Primary flicker-free continuous kicks across [-6 s .. +6 s] when decoded bands exist:
+  // rendered at true speakerTime (shift = 0) so Deck A blue & Deck B yellow kicks reflect exact speaker alignment!
+  const bandsDoneA = drawStableBandKicks(snap.deckA, false, -1, 0, 'rgba(56, 189, 248, 0.20)', 'rgba(186, 230, 253, 0.78)', '#e0f2fe');
+  const bandsDoneB = drawStableBandKicks(snap.deckB, true, +1, 0, 'rgba(251, 146, 60, 0.22)', 'rgba(254, 240, 138, 0.82)', '#fde047');
 
   const kicks = snap.kickTrace;
   let hasLiveA = false, hasLiveB = false;
@@ -1025,11 +1028,11 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     return covered;
   };
   if (!bandsDoneA) {
-    futureCoveredA = drawPreKicksFallback(snap.deckA, false, preA, -1, biasA, 'rgba(56, 189, 248, 0.18)', 'rgba(186, 230, 253, 0.72)', '#bae6fd');
+    futureCoveredA = drawPreKicksFallback(snap.deckA, false, preA, -1, 0, 'rgba(56, 189, 248, 0.18)', 'rgba(186, 230, 253, 0.72)', '#bae6fd');
     drawFutureProjectedKicks(snap.deckA, false, -1, '#7dd3fc', biasA, futureCoveredA);
   }
   if (!bandsDoneB) {
-    futureCoveredB = drawPreKicksFallback(snap.deckB, true, preB, +1, biasB, 'rgba(251, 146, 60, 0.20)', 'rgba(254, 240, 138, 0.78)', '#fde047');
+    futureCoveredB = drawPreKicksFallback(snap.deckB, true, preB, +1, 0, 'rgba(251, 146, 60, 0.20)', 'rgba(254, 240, 138, 0.78)', '#fde047');
     drawFutureProjectedKicks(snap.deckB, true, +1, '#fde047', biasB, futureCoveredB);
   }
 

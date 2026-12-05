@@ -23,7 +23,7 @@ import * as lab from './lab.js';
 import { genreTransition, mellowHint, doubleDropPlan, quickCutOptions, QUICK_CUT_BEATS, FILTER_MAX_SECONDS, FILTER_OPEN, lowpassHz, styleName } from './transitions.js';
 import { licenseXhrSetup } from './drm.js';
 import { isExternal, isAudius, isBandcamp, sourceLabel, audiusStreamUrl } from './sources.js';
-import { analyzeStream, refineGridOffsetToKicks, detectDropsFromBands } from './track-analyzer.js';
+import { analyzeStream, refineGridOffsetToKicks, detectDropsFromBands, alignTransitionKicks } from './track-analyzer.js';
 import { getCachedAnalysis, getCachedAnalyses, putCachedAnalysis } from './analysis-cache.js';
 
 /** The name of a transition style as the feed and the thumbs messages say it (learning keys: blend, dropcut and the genre styles) */
@@ -3714,11 +3714,25 @@ class Player extends Emitter {
       if (gridIn && analysisIn?.bands?.low?.length) {
         gridIn = refineGridOffsetToKicks(gridIn, analysisIn.bands, { centerSec: startAt + Math.min(16, seconds * 0.5), spanSec: 36 });
       }
+      // Normalize half-time cached grids (e.g. 91.4 BPM Tekno cached under old 180 BPM ceiling) onto the
+      // true fast-kick octave when the partner track is clearly at double-time (~180 BPM), so BeatLock
+      // never wraps on a 656 ms double-kick period!
+      if (gridOut?.bpm > 0 && gridIn?.bpm > 0) {
+        if (gridOut.bpm < 105 && gridIn.bpm >= 145 && Math.abs(gridIn.bpm / (gridOut.bpm * 2) - 1) < 0.14) {
+          gridOut = { ...gridOut, bpm: gridOut.bpm * 2, period: gridOut.period * 0.5 };
+        } else if (gridIn.bpm < 105 && gridOut.bpm >= 145 && Math.abs(gridOut.bpm / (gridIn.bpm * 2) - 1) < 0.14) {
+          gridIn = { ...gridIn, bpm: gridIn.bpm * 2, period: gridIn.period * 0.5 };
+        }
+      }
+      const rawMaster = this.effectiveMasterBpm();
+      const effectiveMaster = rawMaster && gridOut?.bpm >= 145 && rawMaster < 105 && Math.abs(gridOut.bpm / (rawMaster * 2) - 1) < 0.14
+        ? rawMaster * 2
+        : rawMaster;
       if (selected.beatmatch) {
         const bridge = planTempoBridge(gridOut, gridIn, {
           maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
           dualRamp: settings.beatmatchDualRamp === true,
-          masterBpm: this.effectiveMasterBpm()
+          masterBpm: effectiveMaster
         });
         match = bridge;
         selected.bridge = bridge;
@@ -3919,11 +3933,62 @@ class Player extends Emitter {
     else if (match) audio.playbackRate = outRateStart;
     const outDelaySec = norm.getPhaseDelay?.(audio) || 0;
     const speakerOutNow = Math.max(0, audio.currentTime - outDelaySec * (audio.playbackRate || 1));
-    const alignedLaunch = !dropcut && match && !manualDropPair
+    let alignedLaunch = !dropcut && match && !manualDropPair
       ? alignedStart(match, speakerOutNow, dd ? startAt - 0.5 * (match.bars ? 4 : 1) * match.gridIn.period : startAt, {
         nearest: !!(selected.beatmatch && bmBassCenter != null)
       })
       : startAt;
+    // Predictive 16-32 bar kick-to-kick alignment directly on both tracks' 100 Hz `< 200 Hz` envelopes:
+    // jointly optimizes stretch ratio (±3.5%, 0.04 BPM precision) and initial phase (±2 ms) across the entire
+    // upcoming transition BEFORE audio starts, eliminating mid-mix BPM drift and drumless-intro misalignment!
+    if (selected.beatmatch && match && !dropcut && !manualDropPair) {
+      const bandsOut = this.trackAnalyses.get(from.id)?.bands;
+      const bandsIn = this.trackAnalyses.get(track.id)?.bands;
+      if (bandsOut?.low?.length && bandsIn?.low?.length && match.gridOut?.period > 0 && match.gridIn?.period > 0) {
+        const ka = alignTransitionKicks(bandsOut, bandsIn, {
+          startOut: speakerOutNow,
+          startIn: alignedLaunch,
+          spanSec: seconds * outRateStart,
+          nominalRatio: match.ratio,
+          beatPeriodOut: match.gridOut.period,
+          maxRatioDelta: 0.035
+        });
+        if (ka) {
+          const tBMatch = Math.max(0, alignedLaunch + ka.shiftInSec);
+          const newPeriodEff = match.gridOut.period * ka.ratio;
+          const phOut = (((speakerOutNow - match.gridOut.offset) / match.gridOut.period) % 1 + 1) % 1;
+          let newOffset = tBMatch - phOut * newPeriodEff;
+          if (newOffset < 0) newOffset += Math.ceil(-newOffset / newPeriodEff) * newPeriodEff;
+          const newBpmIn = match.gridOut.bpm / ka.ratio;
+          const newGridIn = {
+            ...match.gridIn,
+            bpm: newBpmIn,
+            period: newPeriodEff,
+            offset: newOffset
+          };
+          if (Number.isFinite(match.gridIn.downbeat)) {
+            const kBar = Math.round((match.gridIn.downbeat - newOffset) / newPeriodEff);
+            let newDownbeat = newOffset + kBar * newPeriodEff;
+            if (newDownbeat < 0) newDownbeat += Math.ceil(-newDownbeat / newPeriodEff) * newPeriodEff;
+            newGridIn.downbeat = newDownbeat;
+          }
+          const refinedBridge = planTempoBridge(match.gridOut, newGridIn, {
+            maxStretch: normalizeBridgeStretch(settings.beatmatchMaxStretch),
+            dualRamp: settings.beatmatchDualRamp === true,
+            masterBpm: match.lockedMaster || this.effectiveMasterBpm()
+          });
+          if (refinedBridge) {
+            match = refinedBridge;
+            fading.bridge = refinedBridge;
+            alignedLaunch = tBMatch;
+            const bars = Math.round(ka.spanSec / (4 * match.gridOut.period));
+            const pct = (ka.ratioDelta * 100).toFixed(2);
+            const ms = Math.round(ka.shiftInSec * 1000);
+            this.writeDjLog(`KICK-ALIGN ${bars} bars | ratio=${ka.ratio.toFixed(4)} (${ka.ratioDelta >= 0 ? '+' : ''}${pct}% vs grid) shift=${ms >= 0 ? '+' : ''}${ms}ms contrast=${ka.contrast.toFixed(2)} kicks=${ka.matchedKicks}/${ka.totalKicks}`);
+          }
+        }
+      }
+    }
     // Arm 180 ms neutral DelayNode headroom on the incoming deck (while muted!) so BeatLock has +/-180 ms of
     // instant sub-millisecond (0.02 ms) bi-directional kick alignment with ZERO MP3/AAC frame seek jitter!
     const inRateStart = match ? (match.lockedMaster ? this.rate * match.inStart : outRateStart * match.ratio) : this.rate;
