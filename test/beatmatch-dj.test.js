@@ -1532,3 +1532,90 @@ test('Pure vinyl varispeed (no WSOLA <=6%), exact 0.1-BPM Smart Master BPM, and 
   assert.equal(p.jumpToTransition(), true);
   near(p.audio.currentTime, 191, 0.01);
 });
+
+test('seamless21: resnapIfSilent never undoes acoustic prelock, livePhaseMs drops stale reads, BPM dominates Smart Match, and real planMix works at t=20s', (t) => {
+  let now = 100000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', () => 99);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+
+  // 1) resnapIfSilent() MUST NOT undo resnapAudioSilent() when beginFade() fires!
+  const delays = new Map();
+  const outEl = { currentTime: 60, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 300, readyState: 4 };
+  const inEl = { currentTime: 20.43, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 300, readyState: 4 };
+  delays.set(outEl, 0);
+  delays.set(inEl, 0.18);
+  const norm = {
+    beatEnergy: () => ({ low: 0 }),
+    hasPhaseDelay: (el) => delays.has(el),
+    getPhaseDelay: (el) => delays.get(el) || 0,
+    setPhaseDelay: (el, sec) => { delays.set(el, sec); return sec; }
+  };
+  const gA = makeGrid(160);
+  const gB = makeGrid(160);
+  const lock = new BeatLock(outEl, inEl, { ratio: 1, gridOut: gA, gridIn: gB }, 1, true, {
+    prelock: true,
+    normalizer: norm
+  });
+  t.after(() => lock.stop());
+  // Acoustic pre-lock detects +74 ms and snaps DelayNode 180 -> 254 ms
+  lock.audioCalibrated = true;
+  lock.audioPhaseBias = 0.074;
+  assert.equal(lock.resnapAudioSilent(0.074), true);
+  near(delays.get(inEl), 0.254, 1e-6);
+  // beginFade() calls resnapIfSilent() 8 ms later -> MUST return null and keep delayIn = 254 ms (never undo to 180 ms!)
+  now += 8;
+  assert.equal(lock.resnapIfSilent(), null, 'resnapIfSilent refuses to undo acoustic pre-lock');
+  near(delays.get(inEl), 0.254, 1e-6);
+
+  // 2) livePhaseMs() returns wrapped live rawMs once audioLeadMs is stale (> 1.5 s) or already pulled by PLL
+  lock.audioLeadMs = 93;
+  lock.audioLeadAt = now;
+  // rawMs is currently ~0 ms (gridRaw = -74 ms, bias = +74 ms) -> even while fresh, livePhaseMs shows 0 ms (not stale 93 ms!)
+  assert.ok(Math.abs(lock.livePhaseMs()) < 5, `livePhaseMs reflects PLL-locked rawMs instead of frozen 93 ms (got ${lock.livePhaseMs()})`);
+  now += 2000;
+  assert.ok(Math.abs(lock.livePhaseMs()) < 5, 'livePhaseMs falls back cleanly after 1.5 s staleness window');
+
+  // 3) BPM dominates Camelot key in Smart Match: 150 BPM (+2.9 BPM, key clash) MUST beat 140 BPM (-7.1 BPM, neighbor key)!
+  const cur147 = { id: 1, bpm: 147.1, bpmConfidence: 0.9, key: { tonic: 10, mode: 'major', confidence: 0.9 } }; // 6B
+  const cand150 = { id: 2, bpm: 150.0, bpmConfidence: 0.9, key: { tonic: 6, mode: 'major', confidence: 0.9 } };  // 2B (clash)
+  const cand140 = { id: 3, bpm: 140.0, bpmConfidence: 0.9, key: { tonic: 5, mode: 'major', confidence: 0.9 } };  // 7B (neighbor)
+  const s150 = scoreSmartMatch(cur147, cand150, { maxStretch: 0.12, analyzed: true });
+  const s140 = scoreSmartMatch(cur147, cand140, { maxStretch: 0.12, analyzed: true });
+  assert.ok(s150.score > s140.score + 10, `150 BPM (${s150.score}) crushes 140 BPM (${s140.score}) despite key clash`);
+
+  // 4) Real planMix({ forceNow: true }) from t=20s on a 6-minute track produces the EXACT same mixAt on click 1 and click 2!
+  const p = new player.constructor();
+  t.after(() => {
+    p.stopLock();
+    p.fading = null;
+    saveSettings({ autoMix: false, transitionStyle: 'blend', djSmartMatch: false });
+  });
+  cues._reset(); mixmemory.reset(); mixlearn.reset();
+  saveSettings({ autoMix: true, transitionStyle: 'beatmatch', djSmartMatch: true });
+  const trackA = { id: 99201, title: 'Six Minute Track', duration: 360000 };
+  const trackB = { id: 99202, title: 'Matching Track', duration: 360000 };
+  p.queue = [trackA, trackB]; p.index = 0; p.active = 0; p.loadId = 55;
+  p.decks[0].track = trackA;
+  Object.assign(p.decks[0].audio, {
+    readyState: 4, paused: false, seeking: false, duration: 360, playbackRate: 1, currentTime: 20,
+    pause() { this.paused = true; }, play() { this.paused = false; return Promise.resolve(); }
+  });
+  p.normalizer = { ctx: { currentTime: 10 }, addDeck: () => true, setEqualizer() {} };
+  t.mock.method(p, 'prepareNext', () => {});
+  t.mock.method(p, 'checkCrossfade', () => {});
+  p.ingestAnalysis(trackA, { grid: makeGrid(160), bpm: 160, confidence: 0.95, duration: 360, full: true }, { persist: false, replan: false });
+  p.ingestAnalysis(trackB, { grid: makeGrid(160), bpm: 160, confidence: 0.95, duration: 360, full: false }, { persist: false, replan: false });
+  p.mixAt = null;
+  p.mixPlan = null;
+
+  assert.equal(p.jumpToTransition(), true);
+  const firstPos = p.audio.currentTime;
+  const firstMixAt = p.mixAt?.at;
+  assert.ok(p.mixPlan?.loadId === p.loadId && p.mixPlan.span > 0, '1st click computed real planMix from t=20s (bypassed soon() guard)');
+  // Calling planMix normally now that we seeked near the end MUST keep the exact same mixAt!
+  const afterPlan = p.planMix(p.audio, 360);
+  near(afterPlan.at ?? (360 - afterPlan.span), firstMixAt, 0.05);
+  assert.equal(p.jumpToTransition(), true);
+  near(p.audio.currentTime, firstPos, 0.05); // 2nd click lands at the EXACT same second!
+});

@@ -431,6 +431,7 @@ function setupShortcuts(searchInput) {
     else if (e.key.toLowerCase() === 'r') player.cycleRepeat();
     else if (!ctrl && !e.altKey && e.key.toLowerCase() === 'd') { e.preventDefault(); getDjDock()?.toggle(); }
     else if (!ctrl && !e.altKey && e.key.toLowerCase() === 't') {
+      if (e.repeat) { e.preventDefault(); return; }
       if (player.jumpToTransition()) e.preventDefault();
     }
     else if (e.key === '>') player.nudgeSpeed(0.05);

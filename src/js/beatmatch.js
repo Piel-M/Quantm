@@ -620,29 +620,30 @@ export function scoreSmartMatch(currentFeat, candFeat, {
   if (fit) {
     stretchPct = Math.round(fit.stretch * 1000) / 10;
     ok = fit.ok && fit.stretch <= cleanLimit + 1e-9;
-    // Sharp BPM curve: exact BPM match (+/-1.5%) dominates key bonus so a +/-10 BPM track
-    // never beats a +/-1 BPM match just because it shares a key.
-    if (fit.stretch <= 0.015) score += 70;
-    else if (fit.stretch <= 0.035) score += 70 - ((fit.stretch - 0.015) / 0.02) * 16;
-    else if (fit.stretch <= 0.065) score += 54 - ((fit.stretch - 0.035) / 0.03) * 26;
-    else if (fit.stretch <= rawLimit) score += 28 - ((fit.stretch - 0.065) / Math.max(0.01, rawLimit - 0.065)) * 16;
-    else score += Math.max(0, 10 - (fit.stretch - rawLimit) * 120);
-    if (halfOrDouble) score -= 6;
+    // BPM-dominant curve (0..82 pts): BPM proximity ALWAYS outranks harmonic key so a +/-7 BPM track
+    // NEVER beats a +/-2.5 BPM track just because of Camelot key! Key cleanly breaks ties at close BPM.
+    if (fit.stretch <= 0.015) score += 82;
+    else if (fit.stretch <= 0.03) score += 82 - ((fit.stretch - 0.015) / 0.015) * 14;   // 82 -> 68
+    else if (fit.stretch <= 0.05) score += 68 - ((fit.stretch - 0.03) / 0.02) * 26;    // 68 -> 42
+    else if (fit.stretch <= 0.08) score += 42 - ((fit.stretch - 0.05) / 0.03) * 24;    // 42 -> 18
+    else if (fit.stretch <= rawLimit) score += 18 - ((fit.stretch - 0.08) / Math.max(0.01, rawLimit - 0.08)) * 10; // 18 -> 8
+    else score += Math.max(0, 8 - (fit.stretch - rawLimit) * 100);
+    if (halfOrDouble) score -= 5;
   } else {
-    score += 10;
+    score += 8;
   }
 
-  // Camelot harmonic compatibility (-12 .. +25 pts)
+  // Camelot harmonic tie-breaker (-6 .. +10 pts — never overrides a large BPM gap!)
   const keyRel = currentFeat && candFeat ? keyRelation(currentFeat, candFeat) : { relation: 'unknown', confidence: 0 };
   if (keyRel.relation !== 'unknown') {
     const w = clamp((keyRel.confidence || 0) / 0.35, 0.25, 1);
-    if (keyRel.relation === 'same') score += 25 * w;
-    else if (keyRel.relation === 'relative') score += 22 * w;
-    else if (keyRel.relation === 'neighbor') score += 18 * w;
-    else if (keyRel.relation === 'energy-boost') score += 10 * w;
-    else if (keyRel.relation === 'clash') score -= 12 * w;
+    if (keyRel.relation === 'same') score += 10 * w;
+    else if (keyRel.relation === 'relative') score += 9 * w;
+    else if (keyRel.relation === 'neighbor') score += 7 * w;
+    else if (keyRel.relation === 'energy-boost') score += 4 * w;
+    else if (keyRel.relation === 'clash') score -= 6 * w;
   } else {
-    score += 8;
+    score += 3;
   }
 
   // Reliability & structure bonuses (real analyzed beatgrid + detected drop/drums)
@@ -711,7 +712,7 @@ export function pickBestSmartCandidate(currentFeat, candidates, {
   const shouldPromote = best !== currentNext && best.match.ok && (
     !currentNext.match.ok ||
     (!currentNext.analyzed && best.analyzed) ||
-    (currentNext.match.score < 78 && best.match.score > currentNext.match.score) ||
+    (currentNext.match.score < 88 && best.match.score > currentNext.match.score) ||
     best.match.score >= currentNext.match.score + minGain
   );
   return { best, currentNext, shouldPromote, scored };

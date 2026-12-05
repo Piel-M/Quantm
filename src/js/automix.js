@@ -519,6 +519,7 @@ export class BeatLock {
     this.lastHardSnap = null;
     this.snapSeekTimer = null;
     this.audioLeadMs = null;
+    this.audioLeadAt = 0;
     this.lastAudioCheckAt = 0;
     this.outTarget = baseRate * (this.bridge?.outStart ?? 1);
     this.target = baseRate * (this.bridge?.inStart ?? match.ratio);
@@ -599,6 +600,28 @@ export class BeatLock {
     }
   }
 
+  /**
+   * Current wrapped live kick phase error in ms for the DJ Deck phase meter.
+   * Uses the real acoustic cross-correlation reading only while fresh (<= 1.5 s) and not already
+   * pulled to zero by the PLL, otherwise falls back to wrapped `gridRaw + audioPhaseBias`.
+   */
+  livePhaseMs() {
+    const { outgoing, incoming, match } = this;
+    const ahead = beats.phaseError(match.gridOut, this.speakerTime(outgoing), match.gridIn, this.speakerTime(incoming));
+    if (!Number.isFinite(ahead)) return null;
+    const outRate = outgoing.playbackRate || 1;
+    const beatSec = match.gridOut.period / outRate;
+    const gridRaw = ahead * beatSec;
+    const rawMs = wrapSigned(gridRaw + (this.audioPhaseBias || 0), beatSec) * 1000;
+    const now = performance.now();
+    if (Number.isFinite(this.audioLeadMs) && this.audioLeadAt > 0 && now - this.audioLeadAt <= 1500) {
+      // If the PLL already pulled `rawMs` into lock after a large correlation reading, show live `rawMs` (no stale orange bar!)
+      if (Math.abs(rawMs) < 12 && Math.abs(this.audioLeadMs) > 25) return rawMs;
+      return this.audioLeadMs;
+    }
+    return rawMs;
+  }
+
   /** Recent synchronized real-clock kick samples `{ dt, a, b }` (dt <= 0 seconds from now) for the live DJ waveform. */
   recentKicks(windowSec = 4) {
     const list = this.audioSamples;
@@ -639,6 +662,7 @@ export class BeatLock {
     this.audioSamples.length = 0;
     this.audioBiasHistory.length = 0;
     this.audioLeadMs = 0;
+    this.audioLeadAt = performance.now();
     this.error = 0;
     this.integral = 0;
     this.prelockTicks = 0;
@@ -663,19 +687,21 @@ export class BeatLock {
     if (incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking || outgoing.seeking) return false;
 
     const prog = this.progress ? this.progress() : 0;
-    // Once the bass swap has happened, the incoming deck owns the floor — never glitch or jump either deck!
-    if (prog >= this.bassCenter() + 0.03) {
+    // Never touch the outgoing deck; allow incoming snaps before the bass swap, OR allow the very 1st
+    // acoustic incoming snap up to prog < 0.72 so tracks with a long drumless intro snap immediately when kicks enter!
+    const afterBassSwap = prog >= this.bassCenter() + 0.03;
+    if (afterBassSwap && (this.audioHardSnapCount > 0 || prog >= 0.72)) {
       this.pendingHardSnapLead = null;
       return false;
     }
 
-    // 1st acoustic snap only may fire instantaneously on a super-confident 32..115 ms reading;
+    // 1st acoustic snap may fire instantaneously on a clear 32..115 ms reading (conf >= 0.48);
     // all subsequent snaps or >115 ms jumps require 2 consecutive agreeing readings (immune to 1-bar bass fills!).
     const instantOk = force || (
       this.audioHardSnapCount === 0 &&
       Math.abs(leadSec) >= HARD_SNAP_INSTANT &&
       Math.abs(leadSec) <= 0.115 &&
-      confidence >= 0.60
+      confidence >= 0.48
     );
     const confirmedOk = this.pendingHardSnapLead != null &&
       confidence >= 0.48 &&
@@ -712,6 +738,7 @@ export class BeatLock {
 
     this.audioSamples.length = 0;
     this.audioLeadMs = 0;
+    this.audioLeadAt = now;
     this.error = 0;
     // CRITICAL: NEVER reset `this.integral` on an audible phase snap! `integral` stores the learned
     // residual BPM trim; wiping it makes the deck immediately start re-drifting after a clean snap!
@@ -750,6 +777,9 @@ export class BeatLock {
   resnapIfSilent() {
     const { outgoing, incoming, match } = this;
     const now = performance.now();
+    // CRITICAL: NEVER run a raw grid-only resnap after acoustic kick calibration / resnapAudioSilent()!
+    // Doing so ignores audioPhaseBias and literally undoes the silent acoustic DelayNode snap right as the fader opens!
+    if (this.audioCalibrated || this.audioResnapCount > 0) return null;
     if (!this.timer || this.resnapCount >= 2 || incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking) return null;
     if (this.resnapCount > 0 && now - this.lastResnapAt < 220) return null;
     if ((incoming.readyState ?? 4) < 3) return null;
@@ -854,6 +884,7 @@ export class BeatLock {
           }
           this.pendingJumpLead = null;
           this.audioLeadMs = res.leadSec * 1000;
+          this.audioLeadAt = now;
           if (Math.abs(this.audioLeadMs) > this.maxObservedAudioMs) this.maxObservedAudioMs = Math.abs(this.audioLeadMs);
           const midSample = slice[Math.floor(slice.length / 2)];
           const tMid = midSample.t;
@@ -925,7 +956,13 @@ export class BeatLock {
           if (!inPrelock && Math.abs(res.leadSec) >= HARD_SNAP_THRESHOLD) {
             const prevBias = this.audioPhaseBias;
             this.audioPhaseBias = rawBias;
-            if (this.hardSnapAudible(res.leadSec, res.confidence)) return;
+            if (this.hardSnapAudible(res.leadSec, res.confidence)) {
+              // If bias stepped discontinuously (> 50 ms), clear OLS history so linear regression never fits a bogus tempo slope across the jump!
+              if (Math.abs(wrapSigned(rawBias - prevBias, beatSec)) > 0.05) {
+                this.audioBiasHistory.length = 0;
+              }
+              return;
+            }
             this.audioPhaseBias = prevBias;
           }
           raw = wrapSigned(gridRaw + this.audioPhaseBias, beatSec);
