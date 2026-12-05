@@ -29,10 +29,12 @@ const INTEGRAL_GAIN = 0.65;       // PI integral gain: cancels steady-state BPM 
 const INTEGRAL_LIMIT = 0.020;     // anti-windup cap (+/-2.0% residual tempo trim — cancels real BPM error without wild swings)
 const AUDIBLE_NUDGE_LIMIT = 0.012;// max +/-1.2% transient phase nudge while audible
 const MASTER_LOCK_NUDGE_LIMIT = 0.005; // tight +/-0.5% cap when Master BPM Lock is engaged & aligned
-const PHASE_PULL_NUDGE_LIMIT = 0.022; // temporary +/-2.2% crisp pull when acoustic kick error is 14-22 ms
+const PHASE_PULL_NUDGE_LIMIT = 0.014; // damped +/-1.4% phase pull (prevents overshoot / avance-retard oscillation across the 1.1 s audio lag!)
 const HARD_SNAP_THRESHOLD = 0.024; // >= 24 ms measured kick offset triggers a click-free DelayNode snap on incoming deck
-const HARD_SNAP_INSTANT = 0.032;  // 1st snap only: 32..115 ms with high confidence (>= 0.60) snaps immediately
+const HARD_SNAP_INSTANT = 0.032;  // 1st snap only: 32..115 ms with clear confidence (>= 0.48) snaps immediately
 const HARD_SNAP_COOLDOWN_MS = 1800; // wait for a fresh correlation window after a snap (never ping-pong)
+const HARD_SNAP_CONFIRM_MS = 1600;  // 2nd+ snap confirmation must come from a genuinely non-overlapping window (>= 1.6 s apart)
+const OFFBEAT_CONFIRM_MS = 1800;    // sudden >= 32%-beat jump requires 2 independent windows (>= 1.8 s apart) to reject fills/off-beats!
 const HARD_SNAP_MAX = 3;          // safety cap per mix (only pre-bass-swap incoming snaps)
 const DELAY_MIN_SEC = 0.002;
 const DELAY_MAX_SEC = 0.398;
@@ -508,6 +510,7 @@ export class BeatLock {
     this.prelockDone = !this.prelock;
     this.onPrelockReady = typeof opts.onPrelockReady === 'function' ? opts.onPrelockReady : null;
     this.bassCenter = typeof opts.bassCenter === 'function' ? opts.bassCenter : () => 0.5;
+    this.outStart = typeof opts.outStart === 'function' ? opts.outStart : () => 0.74;
     this.onHardSnap = typeof opts.onHardSnap === 'function' ? opts.onHardSnap : null;
     this.onTelemetry = typeof opts.onTelemetry === 'function' ? opts.onTelemetry : null;
     this.varispeed = !!opts.varispeed;
@@ -523,7 +526,9 @@ export class BeatLock {
     this.audioHardSnapCount = 0;
     this.lastHardSnapAt = 0;
     this.pendingHardSnapLead = null;
+    this.pendingHardSnapAt = 0;
     this.pendingJumpLead = null;
+    this.pendingJumpAt = 0;
     this.gridLagTicks = 0;
     this.ignoreAudioUntil = 0;
     this.lastTelemetryAt = 0;
@@ -695,8 +700,19 @@ export class BeatLock {
     const now = performance.now();
     if (!this.timer || this.hardSnapCount >= HARD_SNAP_MAX || this.snapSeekTimer) return false;
     if (now - this.lastHardSnapAt < HARD_SNAP_COOLDOWN_MS) return false;
-    if (Math.abs(leadSec) < HARD_SNAP_THRESHOLD) { this.pendingHardSnapLead = null; return false; }
+    if (Math.abs(leadSec) < HARD_SNAP_THRESHOLD) { this.pendingHardSnapLead = null; this.pendingHardSnapAt = 0; return false; }
     if (incoming.paused || outgoing.paused || outgoing.ended || incoming.seeking || outgoing.seeking) return false;
+
+    const outRate = outgoing.playbackRate || 1;
+    const beatSec = this.match?.gridOut?.period ? this.match.gridOut.period / outRate : 0.4;
+    // CRITICAL ANTI-OFFBEAT CAP: never execute an audible snap > 32% of a beat (~112 ms at 170 BPM)!
+    // Readings of +/-148..175 ms during a mix are almost always half-beat off-beat basslines / pumping subs.
+    const maxAudibleSnap = Math.min(0.120, beatSec * 0.32);
+    if (!force && Math.abs(leadSec) > maxAudibleSnap) {
+      this.pendingHardSnapLead = null;
+      this.pendingHardSnapAt = 0;
+      return false;
+    }
 
     const prog = this.progress ? this.progress() : 0;
     // Never touch the outgoing deck; allow incoming snaps before the bass swap, OR allow the very 1st
@@ -704,23 +720,35 @@ export class BeatLock {
     const afterBassSwap = prog >= this.bassCenter() + 0.03;
     if (afterBassSwap && (this.audioHardSnapCount > 0 || prog >= 0.72)) {
       this.pendingHardSnapLead = null;
+      this.pendingHardSnapAt = 0;
       return false;
     }
 
     // 1st acoustic snap may fire instantaneously on a clear 32..115 ms reading (conf >= 0.48);
-    // all subsequent snaps or >115 ms jumps require 2 consecutive agreeing readings (immune to 1-bar bass fills!).
+    // all subsequent snaps require 2 genuinely INDEPENDENT readings (>= 1.6 s apart, non-overlapping windows!).
     const instantOk = force || (
       this.audioHardSnapCount === 0 &&
       Math.abs(leadSec) >= HARD_SNAP_INSTANT &&
-      Math.abs(leadSec) <= 0.115 &&
+      Math.abs(leadSec) <= maxAudibleSnap &&
       confidence >= 0.48
     );
+    const snapGap = now - this.pendingHardSnapAt;
     const confirmedOk = this.pendingHardSnapLead != null &&
+      snapGap >= HARD_SNAP_CONFIRM_MS &&
+      snapGap <= 5000 &&
       confidence >= 0.48 &&
       Math.sign(leadSec) === Math.sign(this.pendingHardSnapLead) &&
       Math.abs(leadSec - this.pendingHardSnapLead) <= 0.022;
     if (!instantOk && !confirmedOk) {
-      this.pendingHardSnapLead = leadSec;
+      // Only set/reset the pending anchor if absent, expired (> 5 s), or disagreed — never refresh timestamp every 350 ms!
+      const samePending = this.pendingHardSnapLead != null &&
+        snapGap <= 5000 &&
+        Math.sign(leadSec) === Math.sign(this.pendingHardSnapLead) &&
+        Math.abs(leadSec - this.pendingHardSnapLead) <= 0.022;
+      if (!samePending) {
+        this.pendingHardSnapLead = leadSec;
+        this.pendingHardSnapAt = now;
+      }
       return false;
     }
 
@@ -755,6 +783,7 @@ export class BeatLock {
     // CRITICAL: NEVER reset `this.integral` on an audible phase snap! `integral` stores the learned
     // residual BPM trim; wiping it makes the deck immediately start re-drifting after a clean snap!
     this.pendingHardSnapLead = null;
+    this.pendingHardSnapAt = 0;
     this.gridLagTicks = 0;
     this.ignoreAudioUntil = now + (method === 'seek' ? 75 : 55);
     this.hardSnapCount++;
@@ -865,9 +894,12 @@ export class BeatLock {
 
     // Open-loop audio-to-audio kick observer:
     // trueAudioLead(t_mid) - gridRaw(t_mid) = WSOLA_offset + gridDriftRate * t_mid (independent of PLL control!).
-    // Fitting this line cancels BOTH constant WSOLA/decoder latency AND a genuinely mis-estimated BPM,
-    // while Pearson R^2 >= 0.85 + confidence >= 0.40 guarantees breakdowns/fills NEVER poison tempo!
-    if (this.normalizer && this.audioSamples.length >= 40) {
+    // Once the outgoing track enters its fade-out / outro (prog >= outStart or 0.74) and kicks are already
+    // calibrated, FREEZE the acoustic observer so fading outgoing kicks NEVER destabilize the locked mix!
+    const progNow = this.progress ? this.progress() : 0;
+    const audioFreezeAt = Math.min(0.75, Math.max(0.55, this.outStart()));
+    const outgoingFadingOut = this.prelockDone && this.audioCalibrated && progNow >= audioFreezeAt;
+    if (this.normalizer && !outgoingFadingOut && this.audioSamples.length >= 40) {
       const span = this.audioSamples.at(-1).t - this.audioSamples[0].t;
       const inPrelock = this.prelock && !this.prelockDone;
       const minSpan = inPrelock ? AUDIO_PRELOCK_MIN_SEC : 1.6;
@@ -880,104 +912,116 @@ export class BeatLock {
         const res = beats.measureKickLead(slice, beatSec);
         if (res && res.confidence >= 0.40) {
           // Off-beat / pumping-bass rejection: once kicks are locked (|audioLeadMs| < 25 ms), a sudden
-          // >= 34%-beat jump (~125-180 ms at 160-180 BPM) is almost always an off-beat bassline or 16th fill!
-          // Require 2 consecutive agreeing readings before trusting it (never corrupt bias or snap onto the off-beat).
+          // >= 32%-beat jump (~112-175 ms at 170 BPM) is almost always an off-beat bassline or fill!
+          // Require 2 genuinely INDEPENDENT readings (>= 1.8 s apart, non-overlapping 2.2 s windows!) before trusting it.
           const wasLocked = this.audioCalibrated && !inPrelock && this.audioLeadMs != null && Math.abs(this.audioLeadMs) < 25;
-          const isSuddenOffbeatJump = wasLocked && Math.abs(res.leadSec) >= beatSec * 0.34;
+          const isSuddenOffbeatJump = wasLocked && Math.abs(res.leadSec) >= beatSec * 0.32;
+          let rejectOffbeat = false;
           if (isSuddenOffbeatJump) {
-            const agrees = this.pendingJumpLead != null &&
+            const jumpGap = now - this.pendingJumpAt;
+            const sameDir = this.pendingJumpLead != null &&
+              jumpGap <= 4500 &&
               Math.sign(res.leadSec) === Math.sign(this.pendingJumpLead) &&
-              Math.abs(res.leadSec - this.pendingJumpLead) <= 0.025 &&
-              res.confidence >= 0.60;
-            if (!agrees) {
-              this.pendingJumpLead = res.leadSec;
-              return;
+              Math.abs(res.leadSec - this.pendingJumpLead) <= 0.025;
+            const agreesIndependent = sameDir && jumpGap >= OFFBEAT_CONFIRM_MS && res.confidence >= 0.65;
+            if (!agreesIndependent) {
+              if (!sameDir) {
+                this.pendingJumpLead = res.leadSec;
+                this.pendingJumpAt = now;
+              }
+              rejectOffbeat = true;
             }
           }
-          this.pendingJumpLead = null;
-          this.audioLeadMs = res.leadSec * 1000;
-          this.audioLeadAt = now;
-          if (Math.abs(this.audioLeadMs) > this.maxObservedAudioMs) this.maxObservedAudioMs = Math.abs(this.audioLeadMs);
-          const midSample = slice[Math.floor(slice.length / 2)];
-          const tMid = midSample.t;
-          const rawBias = wrapSigned(res.leadSec - midSample.gridRaw, beatSec);
-          const hist = this.audioBiasHistory;
-          // Unwrap consecutive bias readings so a grid BPM drift crossing +/- half-beat stays continuous
-          const unwrapped = hist.length ? hist.at(-1).bias + wrapSigned(rawBias - hist.at(-1).bias, beatSec) : rawBias;
-          hist.push({ t: tMid, bias: unwrapped });
-          if (hist.length > 10) hist.shift();
+          if (!rejectOffbeat) {
+            this.pendingJumpLead = null;
+            this.pendingJumpAt = 0;
+            this.audioLeadMs = res.leadSec * 1000;
+            this.audioLeadAt = now;
+            if (Math.abs(this.audioLeadMs) > this.maxObservedAudioMs) this.maxObservedAudioMs = Math.abs(this.audioLeadMs);
+            const midSample = slice[Math.floor(slice.length / 2)];
+            const tMid = midSample.t;
+            const rawBias = wrapSigned(res.leadSec - midSample.gridRaw, beatSec);
+            const hist = this.audioBiasHistory;
+            // Reject discontinuous > 55 ms phase jumps from OLS history: a genuine BPM mismatch drifts smoothly
+            // (5-15 ms/s), NEVER 150 ms in one step! Fitting OLS across a discontinuity creates bogus +/-2.4% tempo spikes.
+            const prevStep = hist.length ? Math.abs(wrapSigned(rawBias - hist.at(-1).bias, beatSec)) : 0;
+            if (prevStep > 0.055) hist.length = 0;
+            // Unwrap consecutive bias readings so a grid BPM drift crossing +/- half-beat stays continuous
+            const unwrapped = hist.length ? hist.at(-1).bias + wrapSigned(rawBias - hist.at(-1).bias, beatSec) : rawBias;
+            hist.push({ t: tMid, bias: unwrapped });
+            if (hist.length > 10) hist.shift();
 
-          if (!this.audioCalibrated) {
-            this.audioPhaseBias = Math.max(-maxBias, Math.min(maxBias, rawBias));
-            this.audioCalibrated = true;
-            // While incoming gain is still 0, snap out any acoustic lag > 8 ms directly via sub-ms DelayNode before opening the fader
-            if (inPrelock && Math.abs(res.leadSec) > 0.008 && this.resnapAudioSilent(res.leadSec)) {
-              return;
-            }
-          } else if (hist.length >= 4 && hist.at(-1).t - hist[0].t >= 1.5) {
-            // Ordinary least-squares fit on (t, unwrappedBias) with strict R^2 linearity gate!
-            let meanT = 0, meanB = 0;
-            for (const p of hist) { meanT += p.t; meanB += p.bias; }
-            meanT /= hist.length; meanB /= hist.length;
-            let num = 0, den = 0, ssB = 0;
-            for (const p of hist) {
-              const dtP = p.t - meanT;
-              const dbP = p.bias - meanB;
-              num += dtP * dbP;
-              den += dtP * dtP;
-              ssB += dbP * dbP;
-            }
-            const r2 = den > 1e-6 && ssB > 1e-8 ? (num * num) / (den * ssB) : 0;
-            // Allow up to +/-2.5% acoustic BPM-error compensation even in Master Lock (cancels real BPM estimation
-            // mismatch between track A & B so kicks stop re-drifting; displayed Master BPM stays rock-solid!)
-            const maxSlope = this.bridge?.lockedMaster ? 0.025 : 0.035;
-            const slope = den > 1e-6 ? Math.max(-maxSlope, Math.min(maxSlope, num / den)) : 0;
-            // Only adopt tempo drift slope when readings follow a clean linear drift (R^2 >= 0.85)
-            // and clearly exceed noise (> 0.25% BPM mismatch); noisy fills/breakdowns never poison tempo!
-            if (r2 >= 0.85 || Math.abs(slope) <= 0.0025) {
-              const targetRate = r2 >= 0.85 && Math.abs(slope) > 0.0025 ? slope : 0;
-              const prevRate = this.audioBiasRate;
-              this.audioBiasRate += (targetRate - this.audioBiasRate) * 0.45;
-              // Hand off learned tempo drift cleanly from the PLL integrator to audioBiasRate so they never double-count
-              const dRate = this.audioBiasRate - prevRate;
-              this.integral = Math.max(-INTEGRAL_LIMIT, Math.min(INTEGRAL_LIMIT, this.integral - dRate));
-              const nowSec = now / 1000;
-              const predictedNow = meanB + (r2 >= 0.85 ? slope : this.audioBiasRate) * (nowSec - meanT);
-              const step = wrapSigned(predictedNow - this.audioPhaseBias, beatSec) * 0.5;
-              this.audioPhaseBias = wrapSigned(this.audioPhaseBias + step, beatSec);
-            } else {
-              // Non-linear history (e.g. abrupt decoder shift or breakdown recovery): never freeze audioPhaseBias
-              // or leave a runaway audioBiasRate active! Gently relax stale rate & keep tracking rawBias.
-              if (r2 < 0.50 && Math.abs(this.audioBiasRate) > 0.001) {
+            if (!this.audioCalibrated) {
+              this.audioPhaseBias = Math.max(-maxBias, Math.min(maxBias, rawBias));
+              this.audioCalibrated = true;
+              // While incoming gain is still 0, snap out any acoustic lag > 8 ms directly via sub-ms DelayNode before opening the fader
+              if (inPrelock && Math.abs(res.leadSec) > 0.008 && this.resnapAudioSilent(res.leadSec)) {
+                return;
+              }
+            } else if (hist.length >= 4 && hist.at(-1).t - hist[0].t >= 1.5) {
+              // Ordinary least-squares fit on (t, unwrappedBias) with strict R^2 linearity gate!
+              let meanT = 0, meanB = 0;
+              for (const p of hist) { meanT += p.t; meanB += p.bias; }
+              meanT /= hist.length; meanB /= hist.length;
+              let num = 0, den = 0, ssB = 0;
+              for (const p of hist) {
+                const dtP = p.t - meanT;
+                const dbP = p.bias - meanB;
+                num += dtP * dbP;
+                den += dtP * dtP;
+                ssB += dbP * dbP;
+              }
+              const r2 = den > 1e-6 && ssB > 1e-8 ? (num * num) / (den * ssB) : 0;
+              // Cap acoustic BPM-error compensation cleanly (+/-1.8% in Master Lock, +/-3.2% in free bridge)
+              const maxSlope = this.bridge?.lockedMaster ? 0.018 : 0.032;
+              const slope = den > 1e-6 ? Math.max(-maxSlope, Math.min(maxSlope, num / den)) : 0;
+              // Only adopt tempo drift slope when readings follow a clean linear drift (R^2 >= 0.85)
+              // and clearly exceed noise (> 0.25% BPM mismatch); noisy fills/breakdowns never poison tempo!
+              if (r2 >= 0.85 || Math.abs(slope) <= 0.0025) {
+                const targetRate = r2 >= 0.85 && Math.abs(slope) > 0.0025 ? slope : 0;
                 const prevRate = this.audioBiasRate;
-                this.audioBiasRate *= 0.85;
+                this.audioBiasRate += (targetRate - this.audioBiasRate) * 0.45;
+                // Hand off learned tempo drift cleanly from the PLL integrator to audioBiasRate so they never double-count
                 const dRate = this.audioBiasRate - prevRate;
                 this.integral = Math.max(-INTEGRAL_LIMIT, Math.min(INTEGRAL_LIMIT, this.integral - dRate));
+                const nowSec = now / 1000;
+                const predictedNow = meanB + (r2 >= 0.85 ? slope : this.audioBiasRate) * (nowSec - meanT);
+                const step = wrapSigned(predictedNow - this.audioPhaseBias, beatSec) * 0.5;
+                this.audioPhaseBias = wrapSigned(this.audioPhaseBias + step, beatSec);
+              } else {
+                // Non-linear history (e.g. abrupt decoder shift or breakdown recovery): never freeze audioPhaseBias
+                // or leave a runaway audioBiasRate active! Gently relax stale rate & keep tracking rawBias.
+                if (r2 < 0.50 && Math.abs(this.audioBiasRate) > 0.001) {
+                  const prevRate = this.audioBiasRate;
+                  this.audioBiasRate *= 0.85;
+                  const dRate = this.audioBiasRate - prevRate;
+                  this.integral = Math.max(-INTEGRAL_LIMIT, Math.min(INTEGRAL_LIMIT, this.integral - dRate));
+                }
+                const step = wrapSigned(rawBias - this.audioPhaseBias, beatSec) * 0.35;
+                this.audioPhaseBias = wrapSigned(this.audioPhaseBias + step, beatSec);
               }
-              const step = wrapSigned(rawBias - this.audioPhaseBias, beatSec) * 0.35;
+            } else {
+              const step = wrapSigned(rawBias - this.audioPhaseBias, beatSec) * 0.45;
               this.audioPhaseBias = wrapSigned(this.audioPhaseBias + step, beatSec);
             }
-          } else {
-            const step = wrapSigned(rawBias - this.audioPhaseBias, beatSec) * 0.45;
-            this.audioPhaseBias = wrapSigned(this.audioPhaseBias + step, beatSec);
-          }
-          // CRITICAL FIX FOR POST-SNAP SELF-DESYNC:
-          // Before snapping by res.leadSec, align audioPhaseBias 100% to `rawBias` (= res.leadSec - gridRaw),
-          // so right after DelayNode shifts `gridRaw` by `-res.leadSec`, `gridRaw_new + audioPhaseBias === 0.0 ms`!
-          // Otherwise a partial 35% bias left `-65% * leadSec` ghost error that made the PLL pull the kicks right back out of sync!
-          if (!inPrelock && Math.abs(res.leadSec) >= HARD_SNAP_THRESHOLD) {
-            const prevBias = this.audioPhaseBias;
-            this.audioPhaseBias = rawBias;
-            if (this.hardSnapAudible(res.leadSec, res.confidence)) {
-              // If bias stepped discontinuously (> 50 ms), clear OLS history so linear regression never fits a bogus tempo slope across the jump!
-              if (Math.abs(wrapSigned(rawBias - prevBias, beatSec)) > 0.05) {
-                this.audioBiasHistory.length = 0;
+            // CRITICAL FIX FOR POST-SNAP SELF-DESYNC:
+            // Before snapping by res.leadSec, align audioPhaseBias 100% to `rawBias` (= res.leadSec - gridRaw),
+            // so right after DelayNode shifts `gridRaw` by `-res.leadSec`, `gridRaw_new + audioPhaseBias === 0.0 ms`!
+            // Otherwise a partial 35% bias left `-65% * leadSec` ghost error that made the PLL pull the kicks right back out of sync!
+            if (!inPrelock && Math.abs(res.leadSec) >= HARD_SNAP_THRESHOLD) {
+              const prevBias = this.audioPhaseBias;
+              this.audioPhaseBias = rawBias;
+              if (this.hardSnapAudible(res.leadSec, res.confidence)) {
+                // If bias stepped discontinuously (> 50 ms), clear OLS history so linear regression never fits a bogus tempo slope across the jump!
+                if (Math.abs(wrapSigned(rawBias - prevBias, beatSec)) > 0.05) {
+                  this.audioBiasHistory.length = 0;
+                }
+                return;
               }
-              return;
+              this.audioPhaseBias = prevBias;
             }
-            this.audioPhaseBias = prevBias;
+            raw = wrapSigned(gridRaw + this.audioPhaseBias, beatSec);
           }
-          raw = wrapSigned(gridRaw + this.audioPhaseBias, beatSec);
         }
       }
     }
@@ -1021,14 +1065,17 @@ export class BeatLock {
         : (catchingUp ? Math.max(audibleCap, 0.012) : audibleCap);
     const kp = !this.prelockDone ? 1.4 : needPhasePull ? 1.5 : (catchingUp ? 1.15 : 1.0);
 
-    // Type-2 PLL integral term: integrates the smoothed error directly (zero-mean jitter averages out,
-    // while any real BPM mismatch between grids is learned and driven to ~0 ms steady-state error).
-    if (Math.abs(this.error) < 0.08) {
+    // Type-2 PLL integral term: integrates only while error is modest (< 32 ms) so sudden transient phase
+    // jumps NEVER wind up `integral` to saturation (eliminates avance/retard overshoot oscillations!).
+    if (Math.abs(this.error) < 0.032) {
       const tentative = -kp * seconds - this.integral;
       const saturatedSameDir = (tentative >= limit && this.error < 0) || (tentative <= -limit && this.error > 0);
       if (!saturatedSameDir) {
         this.integral = Math.max(-INTEGRAL_LIMIT, Math.min(INTEGRAL_LIMIT, this.integral + INTEGRAL_GAIN * this.error * dt));
       }
+    } else if (this.error * this.integral < 0) {
+      // If error reversed sign against a wound-up integral, decay integral gently instead of overshooting back
+      this.integral *= 0.92;
     }
 
     const nudge = Math.max(-limit, Math.min(limit, -kp * seconds - this.integral));

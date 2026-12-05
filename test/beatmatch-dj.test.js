@@ -1154,10 +1154,13 @@ test('BeatLock DelayNode sub-ms instant kick-snap cancels +50 ms early and -50 m
   assert.equal(snaps[0].method, 'delay');
   assert.equal(ducks[0].el, inEl);
 
-  // -50 ms late after 2.2 s cooldown -> requires 2 consecutive confirming readings before 2nd snap (anti-ping-pong!)
+  // -50 ms late after 2.2 s cooldown -> requires 2 genuinely independent readings (>= 1.6 s apart) before 2nd snap!
   now += 2300;
-  assert.equal(lock.hardSnapAudible(-0.050, 0.65), false, '2nd snap waits for confirmation reading');
-  assert.equal(lock.hardSnapAudible(-0.050, 0.65), true, '2nd snap fires cleanly once confirmed');
+  assert.equal(lock.hardSnapAudible(-0.050, 0.65), false, '2nd snap waits for independent confirmation window');
+  now += 400; // still overlapping window (< 1.6 s) -> must NOT confirm!
+  assert.equal(lock.hardSnapAudible(-0.050, 0.65), false, 'overlapping 400 ms reading cannot confirm 2nd snap');
+  now += 1300; // total 1.7 s gap (>= 1.6 s independent window) -> confirms cleanly!
+  assert.equal(lock.hardSnapAudible(-0.050, 0.65), true, '2nd snap fires cleanly once confirmed by independent window');
   near(delays.get(inEl), 0.180, 1e-6);
   near(inEl.currentTime, 20.18, 1e-6);
   assert.equal(snaps[1].method, 'delay');
@@ -1683,4 +1686,112 @@ test('seamless22: drop-exact bass swap subtracts 2 s prelock + alignedStart shif
     `expected bass swap right on dropB (13.4..14.1 s from beginFade), got ${swapOffsetSec.toFixed(2)} s (left=${p.fading.seconds.toFixed(1)} s)`);
   p.cutFade();
   p.stopLock();
+});
+
+test('seamless23: blocks half-beat off-beat snaps (>32% beat), freezes audio observer during outro, and prevents OLS/integral windup', (t) => {
+  let now = 200000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', () => 99);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+
+  const bpm = 170.7;
+  const period = 60 / bpm; // 0.3515 s (half-beat = 175.7 ms, 32% cap = 112.5 ms)
+  const delays = new Map();
+  const outEl = { currentTime: 60, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  const inEl = { currentTime: 60.18, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  delays.set(outEl, 0);
+  delays.set(inEl, 0.18);
+
+  let prog = 0.25;
+  let kickOffsetSec = 0;
+  const kickPulse = (sec) => {
+    const mod = ((sec % period) + period) % period;
+    return mod < 0.032 ? 200 * (1 - mod / 0.032) : 5;
+  };
+  const norm = {
+    beatEnergy: (el) => {
+      const spk = el.currentTime - (delays.get(el) || 0);
+      return { low: kickPulse(el === outEl ? spk : spk + kickOffsetSec) };
+    },
+    hasPhaseDelay: (el) => delays.has(el),
+    getPhaseDelay: (el) => delays.get(el) || 0,
+    setPhaseDelay: (el, sec) => { delays.set(el, sec); return sec; }
+  };
+
+  const g = makeGrid(bpm);
+  const snaps = [];
+  const lock = new BeatLock(outEl, inEl, { ratio: 1, gridOut: g, gridIn: g }, 1, true, {
+    prelock: false,
+    normalizer: norm,
+    progress: () => prog,
+    bassCenter: () => 0.42,
+    outStart: () => 0.74,
+    onHardSnap: (info) => snaps.push(info)
+  });
+  t.after(() => lock.stop());
+
+  // 1) Audible half-beat snaps (+148 ms, -160 ms) are strictly REFUSED (above 32% of 351 ms beat = 112 ms!)
+  assert.equal(lock.hardSnapAudible(0.148, 0.90), false, 'refuses +148 ms off-beat snap at 170.7 BPM');
+  assert.equal(lock.hardSnapAudible(-0.160, 0.90), false, 'refuses -160 ms off-beat snap at 170.7 BPM');
+  assert.equal(snaps.length, 0);
+
+  // 2) Once locked, a brief off-beat reading at -150 ms repeated only 400 ms later (overlapping window) is rejected!
+  lock.audioCalibrated = true;
+  lock.audioPhaseBias = 0;
+  lock.audioLeadMs = 0;
+  lock.audioLeadAt = now;
+  kickOffsetSec = -0.150;
+  for (let i = 0; i <= 100; i++) {
+    outEl.currentTime = 60 + i * 0.02;
+    inEl.currentTime = 60.18 + i * 0.02;
+    now = 200000 + i * 20;
+    lock.sampleAudio();
+  }
+  lock.tick(); // 1st off-beat reading -> arms pendingJumpLead & keeps bias untouched
+  assert.equal(lock.audioPhaseBias, 0, '1st off-beat jump does not corrupt audioPhaseBias');
+  now += 400; // overlapping 400 ms later -> MUST still reject!
+  lock.tick();
+  assert.equal(lock.audioPhaseBias, 0, 'overlapping 400 ms reading cannot confirm off-beat jump');
+  assert.equal(lock.audioBiasRate, 0, 'overlapping off-beat jump does not poison OLS rateBias');
+
+  // 2b) A discontinuous > 55 ms bias jump resets OLS history instead of fitting a bogus tempo slope!
+  lock.audioBiasHistory = [
+    { t: 198.0, bias: 0 },
+    { t: 199.0, bias: 0 },
+    { t: 200.0, bias: 0 },
+    { t: 201.0, bias: 0 }
+  ];
+  lock.audioSamples.length = 0;
+  lock.audioHardSnapCount = 1; // prevent instant hard snap so we test OLS reset directly
+  kickOffsetSec = 0.070; // 70 ms step (> 55 ms OLS reset threshold, < 112.5 ms offbeat threshold)
+  const baseT = now;
+  for (let i = 0; i <= 100; i++) {
+    outEl.currentTime = 62 + i * 0.02;
+    inEl.currentTime = 62.18 + i * 0.02;
+    now = baseT + i * 20;
+    lock.sampleAudio();
+  }
+  lock.tick();
+  assert.equal(lock.audioBiasHistory.length, 1, 'discontinuous > 55 ms bias jump clears stale OLS history');
+  assert.equal(lock.audioBiasRate, 0, 'discontinuous > 55 ms bias jump produces zero bogus OLS slope');
+  lock.audioPhaseBias = 0;
+
+  // 3) Outro freeze: when outgoing enters fade-out (prog = 0.78 >= outStart 0.74), acoustic observer freezes completely!
+  prog = 0.78;
+  lock.pendingJumpLead = null;
+  lock.audioLeadMs = 2;
+  now += 3000;
+  lock.tick();
+  assert.equal(lock.audioPhaseBias, 0, 'audio observer frozen during outgoing fade-out (outro kicks ignored)');
+  assert.equal(lock.audioBiasRate, 0, 'OLS rateBias frozen during outgoing fade-out');
+
+  // 4) Integrator anti-windup: large transient error (60 ms >= 32 ms) does NOT wind up integral!
+  lock.integral = 0;
+  lock.audioPhaseBias = -0.060;
+  lock.error = -0.060;
+  outEl.currentTime += 0.03;
+  inEl.currentTime += 0.03;
+  now += 30;
+  lock.tick();
+  assert.equal(lock.integral, 0, 'large >= 32 ms transient error does not wind up integral');
 });

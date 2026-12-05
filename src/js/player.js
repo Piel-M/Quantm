@@ -3947,6 +3947,7 @@ class Player extends Emitter {
         varispeed: settings.speedMode === 'normal' && !!selected.beatmatch,
         normalizer: norm,
         bassCenter: () => fading.bassOpts?.bassCenter ?? fading.bassOpts?.center ?? 0.5,
+        outStart: () => fading.bassOpts?.outStart ?? 0.74,
         onHardSnap: (info) => {
           const sign = info.leadMs > 0 ? '+' : '';
           const via = info.method === 'delay' ? 'sub-ms' : 'seek';
