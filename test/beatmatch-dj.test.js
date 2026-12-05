@@ -27,7 +27,7 @@ import {
 } from '../src/js/beatmatch.js';
 import { BeatLock, alignedStart } from '../src/js/automix.js';
 import { phaseError, measureKickLead, analyze as analyzeBeats, tempoOptions } from '../src/js/beats.js';
-import { fuseBpmConsensus, refineGridOffsetToKicks, detectDropsFromBands, alignTransitionKicks } from '../src/js/track-analyzer.js';
+import { fuseBpmConsensus, refineGridOffsetToKicks, detectDropsFromBands, alignTransitionKicks, measureDecodeOffset } from '../src/js/track-analyzer.js';
 
 installBrowser();
 const startup = mock.method(globalThis, 'setInterval', () => 0);
@@ -1051,17 +1051,19 @@ test('measureKickLead detects 130-160 ms offsets and BeatLock hard-snaps audible
   });
   t.after(() => lock.stop());
 
-  // Instant high-confidence +105 ms double-kick -> ducks incoming and snaps currentTime back by -0.105 s!
-  const didSnap = lock.hardSnapAudible(0.105, 0.85);
+  // Confirmed high-confidence +105 ms double-kick -> ducks incoming and snaps currentTime back by -0.105 s!
+  assert.equal(lock.hardSnapAudible(0.105, 0.85, { initialLock: true }), false);
+  now += 500;
+  const didSnap = lock.hardSnapAudible(0.105, 0.85, { initialLock: true });
   assert.equal(didSnap, true);
   assert.equal(ducks[0], inEl, 'before bass swap, ducks & snaps incoming deck');
   near(inEl.currentTime, 12.0, 1e-4);
   assert.equal(snaps.length, 1);
   assert.equal(snaps[0].deck, 'incoming');
 
-  // After bass swap (progress > bassCenter): NEVER jump or micro-duck the outgoing/dominant deck!
+  // After bass swap / outro (progress >= outStart): NEVER jump or micro-duck the outgoing/dominant deck!
   now += 2500;
-  lock.progress = () => 0.72;
+  lock.progress = () => 0.76;
   const didSnapAfter = lock.hardSnapAudible(-0.085, 0.85);
   assert.equal(didSnapAfter, false, 'after bass swap, never glitches or jumps the outgoing deck');
   near(outEl.currentTime, 60, 1e-4);
@@ -1147,8 +1149,10 @@ test('BeatLock DelayNode sub-ms instant kick-snap cancels +50 ms early and -50 m
   });
   t.after(() => lock.stop());
 
-  // +50 ms early (B arrives 50 ms BEFORE A, high confidence) -> increases incoming DelayNode 0.180 -> 0.230 s instantaneously!
-  assert.equal(lock.hardSnapAudible(0.050, 0.65), true);
+  // +50 ms early (B arrives 50 ms BEFORE A, high confidence) -> confirmed in 450 ms, increases incoming DelayNode 0.180 -> 0.230 s!
+  assert.equal(lock.hardSnapAudible(0.050, 0.65, { initialLock: true }), false);
+  now += 500;
+  assert.equal(lock.hardSnapAudible(0.050, 0.65, { initialLock: true }), true);
   near(delays.get(inEl), 0.230, 1e-6);
   near(inEl.currentTime, 20.18, 1e-6); // <audio>.currentTime NEVER touched (0 seek jitter!)
   assert.equal(snaps[0].method, 'delay');
@@ -1326,9 +1330,12 @@ test('BeatLock post-snap stability: 100% bias sync prevents self-desync, preserv
     lock.sampleAudio();
   }
 
-  // Trigger audio check inside tick(): must detect ~+60 ms early, set 100% bias, and DelayNode-snap!
+  // Trigger audio check inside tick(): 1st reading arms fast 450 ms double-check, 2nd reading confirms & DelayNode-snaps!
   lock.tick();
-  assert.equal(snaps.length, 1, 'instant DelayNode hard snap fired on +60 ms kick lead');
+  assert.equal(snaps.length, 0, '1st boundary reading arms 450 ms fast confirmation before snapping');
+  now += 500;
+  lock.tick();
+  assert.equal(snaps.length, 1, 'confirmed DelayNode hard snap fired on +60 ms kick lead');
   assert.equal(snaps[0].method, 'delay');
   near(delays.get(inEl), 0.240, 0.010);
   near(lock.audioPhaseBias, 0.060, 0.010); // 100% aligned bias (NOT old 35% = 0.021!)
@@ -1355,8 +1362,9 @@ test('BeatLock post-snap stability: 100% bias sync prevents self-desync, preserv
   inEl.currentTime += 5;
   lock.tick();
   assert.ok(telemetry.length >= 1, '5 s lock telemetry emitted');
-  assert.equal(telemetry[0].snaps, 1);
-  assert.ok(Number.isFinite(telemetry[0].delayInMs) && telemetry[0].delayInMs >= 230);
+  const lastTel = telemetry.at(-1);
+  assert.equal(lastTel.snaps, 1);
+  assert.ok(Number.isFinite(lastTel.delayInMs) && lastTel.delayInMs >= 230);
 });
 
 test('BeatLock Master Lock learns a real 1.2% BPM mismatch via OLS while keeping Master BPM display locked', (t) => {
@@ -1876,8 +1884,10 @@ test('seamless24: 16-32 bar kick-to-kick aligner recovers true BPM ratio & phase
   });
   t.after(() => lock.stop());
 
-  // 3a) Initial acoustic lock after drumless intro snaps -161 ms immediately!
-  assert.equal(lock.hardSnapAudible(-0.161, 0.80, { initialLock: true }), true, 'initial acoustic lock after drumless intro snaps -161 ms immediately');
+  // 3a) Initial acoustic lock after drumless intro requires fast 450 ms double-check (blocks 1-frame intro/drop noise!) then snaps -161 ms!
+  assert.equal(lock.hardSnapAudible(-0.161, 0.80, { initialLock: true }), false, '1st boundary reading arms 450 ms fast check');
+  now += 500;
+  assert.equal(lock.hardSnapAudible(-0.161, 0.80, { initialLock: true }), true, 'initial acoustic lock after drumless intro snaps -161 ms in 0.5 s');
   assert.equal(lock.firstAudioLocked, true);
 
   // 3b) Once locked, +148 ms off-beat snap is STILL strictly refused!
@@ -1902,4 +1912,89 @@ test('seamless24: 16-32 bar kick-to-kick aligner recovers true BPM ratio & phase
   lock.tick();
   assert.equal(lock.audioLeadAt, 0, 'outro freeze clears stale audioLeadAt');
   assert.ok(Math.abs(lock.livePhaseMs()) < 5, `outro meter shows fresh aligned rawMs (got ${lock.livePhaseMs().toFixed(1)} ms)`);
+});
+
+test('seamless25: measureDecodeOffset recovers +78 ms HLS offset, alignTransitionKicks filters to 1 kick/beat (ignoring +70 ms sub-tails), and prelocked mixes reject unconfirmed 1-reading snaps', (t) => {
+  // 1) measureDecodeOffset: live HTMLAudioElement has kicks at T = 10.0 + k*period,
+  //    while offline HLS decodeAudioData bands.low has those SAME kicks shifted +78 ms later (10.078 + k*period)!
+  const rate = 100;
+  const bpm = 160.5;
+  const period = 60 / bpm; // 0.37383 s
+  const trueHlsOffset = 0.078; // +78 ms (Vol de Nuit scenario!)
+  const low = new Uint8Array(60 * rate);
+  for (let i = 0; i < low.length; i++) {
+    const sec = i / rate;
+    const ph = (((sec - (10.0 + trueHlsOffset)) % period) + period) % period;
+    // Include a secondary +70 ms sub-tail bump (amp 135) AND +185 ms rolling bass (amp 120) alongside the 240 kick!
+    const kick = ph < 0.04 ? 240 * Math.exp(-ph * 40) : 0;
+    const subTail = ph >= 0.065 && ph < 0.11 ? 135 * Math.exp(-(ph - 0.065) * 35) : 0;
+    const rolling = ph >= 0.175 && ph < 0.22 ? 120 * Math.exp(-(ph - 0.175) * 35) : 0;
+    low[i] = Math.min(255, Math.round(12 + kick + subTail + rolling));
+  }
+  const bands = { rate, duration: 60, low };
+  const liveSamples = [];
+  for (let k = 0; k < 600; k++) {
+    const tSec = 10.0 + k / 100;
+    const ph = (((tSec - 10.0) % period) + period) % period;
+    const amp = ph < 0.04 ? 240 * Math.exp(-ph * 40) : 12;
+    liveSamples.push({ t: tSec, v: amp * amp });
+  }
+  const dec = measureDecodeOffset(liveSamples, bands, { delayMediaSec: 0, beatPeriod: period });
+  assert.ok(dec, 'measureDecodeOffset succeeds on live vs HLS bands');
+  assert.ok(Math.abs(dec.offsetSec - trueHlsOffset) <= 0.004,
+    `measured decodeOffset ${(dec.offsetSec * 1000).toFixed(1)} ms matches true +78 ms within 4 ms`);
+
+  // 2) alignTransitionKicks strictly suppresses +70 ms sub-tails & +185 ms rolling bass to 1 kick per beat!
+  const diag = {};
+  const ka = alignTransitionKicks(bands, bands, {
+    startOut: 10.0 + dec.offsetSec,
+    startIn: 10.0 + dec.offsetSec + 0.030, // 30 ms shifted
+    spanSec: 30,
+    nominalRatio: 1.0,
+    beatPeriodOut: period,
+    diag
+  });
+  assert.ok(ka, 'alignTransitionKicks succeeds with sub-tails & rolling bass present');
+  const expectedBeats = Math.round(30 / period); // ~80 beats
+  assert.ok(ka.totalKicks <= expectedBeats + 4,
+    `strictly 1 kick/beat (${ka.totalKicks} peaks for ~${expectedBeats} beats, NOT 3x sub-tail pollution!)`);
+  assert.ok(Math.abs(ka.shiftInSec - (-0.030)) <= 0.006,
+    `alignTransitionKicks recovers exact -30 ms shift (got ${(ka.shiftInSec * 1000).toFixed(1)} ms)`);
+
+  // 3) Once PRELOCK already locked audio (`firstAudioLocked = true`), a single +70 ms fill reading NEVER fires a snap!
+  let now = 400000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', () => 102);
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  const delays = new Map();
+  const outEl = { currentTime: 60, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  const inEl = { currentTime: 60.18, playbackRate: 1, paused: false, ended: false, seeking: false, duration: 240 };
+  delays.set(outEl, 0);
+  delays.set(inEl, 0.18);
+  const norm = {
+    beatEnergy: () => ({ low: 5 }),
+    hasPhaseDelay: (el) => delays.has(el),
+    getPhaseDelay: (el) => delays.get(el) || 0,
+    setPhaseDelay: (el, sec) => { delays.set(el, sec); return sec; }
+  };
+  const g = makeGrid(178.9);
+  const lock = new BeatLock(outEl, inEl, { ratio: 1, gridOut: g, gridIn: g }, 1, true, {
+    prelock: false,
+    normalizer: norm,
+    progress: () => 0.30,
+    bassCenter: () => 0.48,
+    outStart: () => 0.74
+  });
+  t.after(() => lock.stop());
+
+  // Simulate PRELOCK silent audio snap (sets firstAudioLocked = true while audioHardSnapCount === 0)
+  assert.equal(lock.resnapAudioSilent(-0.005), true);
+  assert.equal(lock.firstAudioLocked, true);
+  assert.equal(lock.audioHardSnapCount, 0);
+  // Now a single transient +70 ms fill reading MUST NOT fire an instant snap (prevents Kaika->Sad Fisherman ping-pong!)
+  assert.equal(lock.hardSnapAudible(0.070, 0.85), false, 'prelocked mix refuses 1-reading +70 ms transient snap');
+  now += 500;
+  assert.equal(lock.hardSnapAudible(0.070, 0.85), false, 'prelocked mix still refuses overlapping 500 ms reading');
+  now += 1200; // total 1.7 s >= 1.6 s independent window -> confirms cleanly!
+  assert.equal(lock.hardSnapAudible(0.070, 0.85), true, 'confirmed independent reading (>= 1.6 s) snaps cleanly');
 });

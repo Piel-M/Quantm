@@ -535,12 +535,17 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   spanSec = 28,
   nominalRatio = 1,
   beatPeriodOut = 0.36,
-  maxRatioDelta = 0.035
+  maxRatioDelta = 0.035,
+  diag = null
 } = {}) {
-  if (!bandsOut?.low?.length || !bandsIn?.low?.length) return null;
-  if (!(bandsOut.rate > 0) || !(bandsIn.rate > 0)) return null;
-  if (!Number.isFinite(startOut) || !Number.isFinite(startIn) || startOut < 0 || startIn < 0) return null;
-  if (!(nominalRatio > 0.5 && nominalRatio < 2.0) || !(beatPeriodOut > 0.15)) return null;
+  const fail = (reason, extra = null) => {
+    if (diag && typeof diag === 'object') Object.assign(diag, { reason, ...(extra || {}) });
+    return null;
+  };
+  if (!bandsOut?.low?.length || !bandsIn?.low?.length) return fail('missing-bands');
+  if (!(bandsOut.rate > 0) || !(bandsIn.rate > 0)) return fail('invalid-rate');
+  if (!Number.isFinite(startOut) || !Number.isFinite(startIn) || startOut < 0 || startIn < 0) return fail('invalid-start');
+  if (!(nominalRatio > 0.5 && nominalRatio < 2.0) || !(beatPeriodOut > 0.15)) return fail('invalid-ratio');
 
   const rateOut = bandsOut.rate;
   const rateIn = bandsIn.rate;
@@ -552,13 +557,14 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   const availOut = durOut - startOut;
   const availIn = (durIn - startIn - halfBeat * nominalRatio - 0.15) / (nominalRatio * (1 + maxD));
   const effSpan = Math.min(Math.max(spanSec, 22), 44, availOut, availIn);
-  if (!(effSpan >= 8)) return null;
+  if (!(effSpan >= 8)) return fail('short-overlap', { effSpan: Math.round(effSpan * 10) / 10 });
 
-  // 1) Extract sparse < 200 Hz kick attack peaks on Deck A over [startOut, startOut + effSpan]
+  // 1) Extract strictly ONE dominant < 200 Hz kick attack peak per beat on Deck A (`radA = 52%` of beatPeriodOut)
+  // so rolling basslines / +70 ms sub tails NEVER pollute kick-to-kick correlation!
   const lowA = bandsOut.low;
   const a0 = Math.max(3, Math.floor(startOut * rateOut));
   const a1 = Math.min(lowA.length - 2, Math.ceil((startOut + effSpan) * rateOut));
-  if (a1 - a0 < 200) return null;
+  if (a1 - a0 < 200) return fail('short-out-window');
 
   const onsetA = new Float32Array(a1 - a0 + 1);
   for (let i = a0; i <= a1; i++) {
@@ -568,7 +574,7 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
     const rise = v - prevMin;
     if (rise >= 10) onsetA[i - a0] = rise * (0.35 + 0.65 * (v / 255));
   }
-  const radA = Math.max(2, Math.round(0.045 * rateOut));
+  const radA = Math.max(8, Math.round(beatPeriodOut * 0.52 * rateOut));
   const peaksA = [];
   for (let k = 0; k < onsetA.length; k++) {
     const w = onsetA[k];
@@ -584,45 +590,58 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
     const dt = (a0 + k - 0.35) / rateOut - startOut;
     if (dt >= 0 && dt <= effSpan) peaksA.push({ dt, w });
   }
-  if (peaksA.length < 8) return null;
+  if (peaksA.length < 8) return fail('few-out-kicks', { peaksA: peaksA.length });
 
-  // 2) Extract Deck B kick attack curve over the full candidate region + coarse (±20 ms) & fine (±10 ms) kernels
+  // 2) Extract strictly ONE dominant kick peak per beat on Deck B too (`radB = 52%` of beatPeriodIn),
+  // then stamp only those clean kick peaks into coarse (±20 ms) & fine (±10 ms) lookup curves.
   const lowB = bandsIn.low;
   const bStartSec = Math.max(0, startIn - halfBeat * nominalRatio * (1 + maxD) - 0.12);
   const bEndSec = Math.min(durIn, startIn + effSpan * nominalRatio * (1 + maxD) + halfBeat * nominalRatio * (1 + maxD) + 0.12);
   const b0 = Math.max(3, Math.floor(bStartSec * rateIn));
   const b1 = Math.min(lowB.length - 2, Math.ceil(bEndSec * rateIn));
   const lenB = b1 - b0 + 1;
-  if (lenB < 200) return null;
+  if (lenB < 200) return fail('short-in-window');
 
   const rawB = new Float32Array(lenB);
-  let maxRawB = 0;
   for (let i = b0; i <= b1; i++) {
     const v = lowB[i];
     if (v < 36) continue;
     const prevMin = Math.min(lowB[i - 1], lowB[i - 2], lowB[i - 3]);
     const rise = v - prevMin;
-    if (rise >= 10) {
-      const val = rise * (0.35 + 0.65 * (v / 255));
-      rawB[i - b0] = val;
-      if (val > maxRawB) maxRawB = val;
-    }
+    if (rise >= 10) rawB[i - b0] = rise * (0.35 + 0.65 * (v / 255));
   }
-  if (!(maxRawB > 0)) return null;
+  const radB = Math.max(8, Math.round(beatPeriodOut * nominalRatio * 0.52 * rateIn));
+  const cleanB = new Float32Array(lenB);
+  let maxCleanB = 0;
+  for (let k = 0; k < lenB; k++) {
+    const w = rawB[k];
+    if (!(w > 0)) continue;
+    let isMax = true;
+    const lo = Math.max(0, k - radB);
+    const hi = Math.min(lenB - 1, k + radB);
+    for (let j = lo; j <= hi; j++) {
+      if (j < k && rawB[j] > w) { isMax = false; break; }
+      if (j > k && rawB[j] >= w) { isMax = false; break; }
+    }
+    if (!isMax) continue;
+    cleanB[k] = w;
+    if (w > maxCleanB) maxCleanB = w;
+  }
+  if (!(maxCleanB > 0)) return fail('no-in-kicks');
 
   const coarseB = new Float32Array(lenB);
   const fineB = new Float32Array(lenB);
   for (let k = 0; k < lenB; k++) {
-    const c = rawB[k];
-    const l1 = k > 0 ? rawB[k - 1] : 0;
-    const r1 = k + 1 < lenB ? rawB[k + 1] : 0;
-    const l2 = k > 1 ? rawB[k - 2] : 0;
-    const r2 = k + 2 < lenB ? rawB[k + 2] : 0;
+    const c = cleanB[k];
+    const l1 = k > 0 ? cleanB[k - 1] : 0;
+    const r1 = k + 1 < lenB ? cleanB[k + 1] : 0;
+    const l2 = k > 1 ? cleanB[k - 2] : 0;
+    const r2 = k + 2 < lenB ? cleanB[k + 2] : 0;
     fineB[k] = c + 0.5 * (l1 + r1);
     coarseB[k] = c + 0.67 * (l1 + r1) + 0.33 * (l2 + r2);
   }
 
-  const hitThresh = maxRawB * 0.14;
+  const hitThresh = maxCleanB * 0.14;
   const evalPair = (arr, ratio, lagOut) => {
     const shiftIn = lagOut * ratio;
     let sum = 0;
@@ -661,7 +680,7 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   }
   const meanCoarse = countCoarse > 0 ? sumCoarse / countCoarse : 0;
   const contrast = meanCoarse > 1e-9 ? bestCoarse.raw / meanCoarse : 0;
-  if (!(contrast >= 1.50)) return null;
+  if (!(contrast >= 1.50)) return fail('low-contrast', { contrast: Math.round(contrast * 100) / 100, peaksA: peaksA.length });
 
   // 4) Pass 2: fine 2D refinement (0.025% ≈ 0.04 BPM ratio step x 2 ms lag step)
   const fineRMin = Math.max(-maxD, bestCoarse.dRatio - 0.0032);
@@ -695,7 +714,7 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   }
 
   const minHits = Math.max(6, Math.min(10, Math.floor(peaksA.length * 0.30)));
-  if (bestFine.hits < minHits) return null;
+  if (bestFine.hits < minHits) return fail('few-matched-kicks', { hits: bestFine.hits, minHits, peaksA: peaksA.length });
 
   const ratio = nominalRatio * (1 + bestFine.dRatio);
   return {
@@ -708,6 +727,127 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
     totalKicks: peaksA.length,
     spanSec: effSpan
   };
+}
+
+/**
+ * Measure the exact timeline offset (`decodeOffsetSec`, ±1 ms precision) between a deck's live
+ * `HTMLAudioElement` (`hls.js` / MP3 decoder) and its offline `decodeAudioData()` 100 Hz `bands.low`.
+ * Convention: audio heard at speaker media time `T` corresponds to `bands.low` at `T + decodeOffsetSec`.
+ * Eliminates the ±40..120 ms HLS segment-priming / PTS offset in both `alignTransitionKicks()` and `dj-deck.js`!
+ */
+export function measureDecodeOffset(liveSamples, bands, {
+  delayMediaSec = 0,
+  beatPeriod = 0.4,
+  maxWindowSec = 10
+} = {}) {
+  if (!Array.isArray(liveSamples) || liveSamples.length < 120 || !bands?.low?.length || !(bands.rate > 0)) return null;
+  const bRate = bands.rate;
+  const bDur = bands.duration || bands.low.length / bRate;
+  const endRaw = liveSamples.at(-1).t - delayMediaSec;
+  const startRaw = Math.max(liveSamples[0].t - delayMediaSec, endRaw - maxWindowSec);
+  const span = endRaw - startRaw;
+  if (!(span >= 2.4) || startRaw < 0 || endRaw > bDur + 0.2) return null;
+
+  const gridRate = 100;
+  const n = Math.floor(span * gridRate);
+  if (n < 220) return null;
+
+  // Resample live Web Audio `< 180 Hz` energy (`sqrt(v)` -> linear amplitude matching `bands.low`) onto 100 Hz grid
+  const liveAmp = new Float32Array(n);
+  let sIdx = 0;
+  let liveMax = 0;
+  for (let k = 0; k < n; k++) {
+    const t = startRaw + k / gridRate;
+    while (sIdx + 1 < liveSamples.length && (liveSamples[sIdx + 1].t - delayMediaSec) <= t) sIdx++;
+    const a = liveSamples[sIdx];
+    const b = liveSamples[Math.min(liveSamples.length - 1, sIdx + 1)];
+    const ta = a.t - delayMediaSec;
+    const tb = b.t - delayMediaSec;
+    const rawV = tb > ta && tb - ta <= 0.12
+      ? a.v + (b.v - a.v) * clamp((t - ta) / (tb - ta), 0, 1)
+      : (Math.abs(t - ta) <= 0.06 ? a.v : 0);
+    const amp = Math.sqrt(Math.max(0, rawV));
+    liveAmp[k] = amp;
+    if (amp > liveMax) liveMax = amp;
+  }
+  if (!(liveMax > 1e-6)) return null;
+
+  // Positive rising-edge kick attack curve for live audio
+  const liveOnset = new Float32Array(n);
+  let liveEnergy = 0;
+  const invMax = 255 / liveMax;
+  for (let k = 3; k < n; k++) {
+    const v = liveAmp[k] * invMax;
+    if (v < 28) continue;
+    const prev = Math.min(liveAmp[k - 1], liveAmp[k - 2], liveAmp[k - 3]) * invMax;
+    const rise = v - prev;
+    if (rise >= 8) {
+      const w = rise * (0.4 + 0.6 * (v / 255));
+      liveOnset[k] = w;
+      liveEnergy += w * w;
+    }
+  }
+  if (!(liveEnergy > 500)) return null;
+
+  // Clamp lag search strictly below half a beat so it can NEVER wrap onto an adjacent beat!
+  const maxLag = Math.min(0.160, Math.max(0.080, (beatPeriod > 0.15 ? beatPeriod : 0.4) * 0.44));
+  const bStartSec = Math.max(0, startRaw - maxLag - 0.05);
+  const bEndSec = Math.min(bDur, endRaw + maxLag + 0.05);
+  const b0 = Math.max(3, Math.floor(bStartSec * bRate));
+  const b1 = Math.min(bands.low.length - 2, Math.ceil(bEndSec * bRate));
+  const lenB = b1 - b0 + 1;
+  if (lenB < 200) return null;
+
+  const lowB = bands.low;
+  const bandOnset = new Float32Array(lenB);
+  for (let i = b0; i <= b1; i++) {
+    const v = lowB[i];
+    if (v < 28) continue;
+    const prev = Math.min(lowB[i - 1], lowB[i - 2], lowB[i - 3]);
+    const rise = v - prev;
+    if (rise >= 8) bandOnset[i - b0] = rise * (0.4 + 0.6 * (v / 255));
+  }
+
+  const corrAt = (deltaSec) => {
+    let dot = 0;
+    let bEnergy = 0;
+    for (let k = 3; k < n; k++) {
+      const pos = (startRaw + k / gridRate + deltaSec) * bRate - b0;
+      const idx = Math.floor(pos);
+      if (idx < 0 || idx >= lenB - 1) continue;
+      const f = pos - idx;
+      const bv = bandOnset[idx] * (1 - f) + bandOnset[idx + 1] * f;
+      dot += liveOnset[k] * bv;
+      bEnergy += bv * bv;
+    }
+    const denom = Math.sqrt(liveEnergy * bEnergy);
+    return denom > 1e-6 ? dot / denom : 0;
+  };
+
+  // Coarse search (4 ms step) across [-maxLag .. +maxLag]
+  let bestDelta = 0;
+  let bestCorr = -1;
+  let sumCorr = 0;
+  let countCorr = 0;
+  for (let d = -maxLag; d <= maxLag + 1e-9; d += 0.004) {
+    const c = corrAt(d);
+    sumCorr += c;
+    countCorr++;
+    if (c > bestCorr) { bestCorr = c; bestDelta = d; }
+  }
+  const meanCorr = countCorr > 0 ? sumCorr / countCorr : 0;
+  const contrast = meanCorr > 1e-6 ? bestCorr / meanCorr : 0;
+  if (bestCorr < 0.35 || contrast < 1.35) return null;
+
+  // Fine search (1 ms step) around bestDelta
+  const fLo = Math.max(-maxLag, bestDelta - 0.008);
+  const fHi = Math.min(maxLag, bestDelta + 0.008);
+  for (let d = fLo; d <= fHi + 1e-9; d += 0.001) {
+    const c = corrAt(d);
+    if (c > bestCorr) { bestCorr = c; bestDelta = d; }
+  }
+
+  return { offsetSec: bestDelta, corr: bestCorr, contrast };
 }
 
 /**

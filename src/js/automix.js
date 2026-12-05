@@ -31,8 +31,8 @@ const AUDIBLE_NUDGE_LIMIT = 0.012;// max +/-1.2% transient phase nudge while aud
 const MASTER_LOCK_NUDGE_LIMIT = 0.005; // tight +/-0.5% cap when Master BPM Lock is engaged & aligned
 const PHASE_PULL_NUDGE_LIMIT = 0.018; // proportional phase pull (integrator stays frozen >= 32 ms so zero overshoot!)
 const HARD_SNAP_THRESHOLD = 0.024; // >= 24 ms measured kick offset triggers a click-free DelayNode snap on incoming deck
-const HARD_SNAP_INSTANT = 0.032;  // 1st snap only: 32..115 ms with clear confidence (>= 0.48) snaps immediately
 const HARD_SNAP_COOLDOWN_MS = 1800; // wait for a fresh correlation window after a snap (never ping-pong)
+const INITIAL_SNAP_CONFIRM_MS = 450; // fast 0.45 s double-check on 1st kick entry after drumless intro (blocks 1-frame boundary noise!)
 const HARD_SNAP_CONFIRM_MS = 1600;  // 2nd+ snap confirmation must come from a genuinely non-overlapping window (>= 1.6 s apart)
 const OFFBEAT_CONFIRM_MS = 1800;    // sudden >= 32%-beat jump requires 2 independent windows (>= 1.8 s apart) to reject fills/off-beats!
 const HARD_SNAP_MAX = 3;          // safety cap per mix (only pre-bass-swap incoming snaps)
@@ -607,15 +607,30 @@ export class BeatLock {
     const t = nowMs / 1000;
     const list = this.audioSamples;
     if (list.length && t <= list.at(-1).t) return;
-    const ahead = beats.phaseError(match.gridOut, this.speakerTime(outgoing), match.gridIn, this.speakerTime(incoming));
+    const spkOut = this.speakerTime(outgoing);
+    const spkIn = this.speakerTime(incoming);
+    const ahead = beats.phaseError(match.gridOut, spkOut, match.gridIn, spkIn);
     const outRate = outgoing.playbackRate || 1;
     const gridRaw = Number.isFinite(ahead) ? ahead * match.gridOut.period / outRate : 0;
-    list.push({ t, a: eA.low, b: eB.low, gridRaw });
+    list.push({ t, a: eA.low, b: eB.low, gridRaw, tA: spkOut, tB: spkIn });
     const cutoff = t - AUDIO_RING_SEC;
     if (list[0].t < cutoff - 0.5) {
       const keep = list.findIndex(s => s.t >= cutoff);
       if (keep > 0) list.splice(0, keep);
     }
+  }
+
+  /** Live speaker-time `< 180 Hz` kick samples `[{ t, v }]` for per-deck HLS/MP3 decode-offset calibration. */
+  liveBandSamples(isIncoming) {
+    const list = this.audioSamples;
+    if (list.length < 120) return null;
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      const t = isIncoming ? s.tB : s.tA;
+      if (Number.isFinite(t)) out.push({ t, v: isIncoming ? s.b : s.a });
+    }
+    return out.length >= 120 ? out : null;
   }
 
   /**
@@ -726,31 +741,30 @@ export class BeatLock {
       return false;
     }
 
-    // 1st acoustic snap (before bass swap or on initial lock after drumless intro) may fire instantaneously
-    // on a clear reading (conf >= 0.48); subsequent snaps — or any snap after bass swap — require 2 genuinely
-    // INDEPENDENT readings (>= 1.6 s apart, non-overlapping windows, conf >= 0.52) so real mid-mix drift
-    // snaps cleanly in 2 s instead of sitting in the red for 10-15 s, while brief fills are ignored!
+    // Never fire an unconfirmed 1-reading audible snap (only `force: true` bypasses confirmation):
+    // - On initial acoustic lock after a drumless intro (`initialLock && !this.firstAudioLocked`), require 2
+    //   agreeing readings spaced >= 450 ms apart (conf >= 0.56) — virtually instant (~0.5 s) while eliminating
+    //   noisy 1-frame intro/drop boundary snaps!
+    // - Once kicks have already been acoustically locked (`this.firstAudioLocked === true`), ALWAYS require 2
+    //   genuinely independent non-overlapping readings (>= 1.6 s apart) before snapping!
     const afterBassSwap = prog >= this.bassCenter() + 0.03;
-    const instantOk = force || (
-      (initialLock || (!afterBassSwap && this.audioHardSnapCount === 0)) &&
-      Math.abs(leadSec) >= HARD_SNAP_INSTANT &&
-      Math.abs(leadSec) <= maxAudibleSnap &&
-      confidence >= 0.48
-    );
+    const isInitialEntry = initialLock && !this.firstAudioLocked;
+    const instantOk = force;
     const snapGap = now - this.pendingHardSnapAt;
-    const minConf = afterBassSwap ? 0.52 : 0.48;
+    const requireGap = isInitialEntry ? INITIAL_SNAP_CONFIRM_MS : HARD_SNAP_CONFIRM_MS;
+    const minConf = isInitialEntry ? 0.48 : (afterBassSwap ? 0.52 : 0.48);
     const confirmedOk = this.pendingHardSnapLead != null &&
-      snapGap >= HARD_SNAP_CONFIRM_MS &&
+      snapGap >= requireGap &&
       snapGap <= 5000 &&
       confidence >= minConf &&
       Math.sign(leadSec) === Math.sign(this.pendingHardSnapLead) &&
-      Math.abs(leadSec - this.pendingHardSnapLead) <= 0.022;
+      Math.abs(leadSec - this.pendingHardSnapLead) <= 0.032;
     if (!instantOk && !confirmedOk) {
       // Only set/reset the pending anchor if absent, expired (> 5 s), or disagreed — never refresh timestamp every 350 ms!
       const samePending = this.pendingHardSnapLead != null &&
         snapGap <= 5000 &&
         Math.sign(leadSec) === Math.sign(this.pendingHardSnapLead) &&
-        Math.abs(leadSec - this.pendingHardSnapLead) <= 0.022;
+        Math.abs(leadSec - this.pendingHardSnapLead) <= 0.032;
       if (!samePending) {
         this.pendingHardSnapLead = leadSec;
         this.pendingHardSnapAt = now;
@@ -1024,10 +1038,6 @@ export class BeatLock {
               const prevBias = this.audioPhaseBias;
               this.audioPhaseBias = rawBias;
               if (this.hardSnapAudible(res.leadSec, res.confidence, { initialLock: isFirstAcousticLock })) {
-                // If bias stepped discontinuously (> 50 ms), clear OLS history so linear regression never fits a bogus tempo slope across the jump!
-                if (Math.abs(wrapSigned(rawBias - prevBias, beatSec)) > 0.05) {
-                  this.audioBiasHistory.length = 0;
-                }
                 return;
               }
               this.audioPhaseBias = prevBias;

@@ -239,6 +239,9 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     }
     return deck?.time || 0;
   };
+  // Decoded 100 Hz bands media time includes each deck's measured HLS/MP3 decode offset (`t_bands = speakerTime + decodeOffset`)
+  // so RGB waveforms, blue/yellow kick curves, white/yellow pins and drop pins match exact speaker timing!
+  const bandsTimeOf = (deck, isDeckB) => timeOf(deck, isDeckB) + (finite(deck?.decodeOffset) ? deck.decodeOffset : 0);
   const activeBias = snap.state === 'mixing'
     ? (smooth && finite(smooth.bias) ? smooth.bias : (snap.audioPhaseBiasSec || 0))
     : 0;
@@ -303,7 +306,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
   const drawDropPin = (deck, isDeckB, dropTime, label, color, top, laneH, shiftRealSec) => {
     if (!deck?.track || !finite(dropTime)) return;
     const rate = deck.rate || 1;
-    const dtDrop = (dropTime - timeOf(deck, isDeckB)) / rate - shiftRealSec;
+    const dtDrop = (dropTime - bandsTimeOf(deck, isDeckB)) / rate - shiftRealSec;
     if (dtDrop < -halfWin || dtDrop > halfWin) return;
     const dx = playheadX + dtDrop * pxPerSec;
     ctx.save();
@@ -561,7 +564,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     // DelayNode phase steps); never subtract beatgrid error (`audioPhaseBias`) from real audio waveforms!
     const shift = 0;
     const rate = deck.rate || 1;
-    const nowTime = timeOf(deck, isDeckB);
+    const nowTime = bandsTimeOf(deck, isDeckB);
 
     drawBeatgrid(deck, isDeckB, topY, laneH, gridShift);
 
@@ -729,7 +732,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     if (!deck.track) return;
     const shift = 0;
     const rate = deck.rate || 1;
-    const nowTime = timeOf(deck, isDeckB);
+    const nowTime = bandsTimeOf(deck, isDeckB);
     const maxAmp = cssH * 0.42;
     const startMedia = nowTime + (-halfWin + shift) * rate;
     const endMedia = nowTime + (halfWin + shift) * rate;
@@ -876,7 +879,7 @@ export function drawDualWaveforms(canvas, snap, style = settings.djWaveStyle || 
     const b = deck?.bands;
     if (!deck?.track || !b?.low?.length || !(b.rate > 0)) return false;
     const rate = deck.rate || 1;
-    const nowT = timeOf(deck, isDeckB);
+    const nowT = bandsTimeOf(deck, isDeckB);
     const startT = Math.max(0, nowT + (-halfWin - 0.35 + shiftRealSec) * rate);
     const endT = Math.min(b.duration, nowT + (halfWin + 0.35 + shiftRealSec) * rate);
     if (!(endT > startT)) return false;

@@ -23,7 +23,7 @@ import * as lab from './lab.js';
 import { genreTransition, mellowHint, doubleDropPlan, quickCutOptions, QUICK_CUT_BEATS, FILTER_MAX_SECONDS, FILTER_OPEN, lowpassHz, styleName } from './transitions.js';
 import { licenseXhrSetup } from './drm.js';
 import { isExternal, isAudius, isBandcamp, sourceLabel, audiusStreamUrl } from './sources.js';
-import { analyzeStream, refineGridOffsetToKicks, detectDropsFromBands, alignTransitionKicks } from './track-analyzer.js';
+import { analyzeStream, refineGridOffsetToKicks, detectDropsFromBands, alignTransitionKicks, measureDecodeOffset } from './track-analyzer.js';
 import { getCachedAnalysis, getCachedAnalyses, putCachedAnalysis } from './analysis-cache.js';
 
 /** The name of a transition style as the feed and the thumbs messages say it (learning keys: blend, dropcut and the genre styles) */
@@ -83,6 +83,7 @@ class Player extends Emitter {
     this.listening = new Map(); // Auto mix song memory: <audio> → { trackId, listener, after, duration }
     this.waves = new Map();     // track id → structure guessed from SoundCloud's waveform (first plays)
     this.trackAnalyses = new Map(); // track id → offline 3-band + BPM + drop profile (track-analyzer.js)
+    this.decodeOffsets = new Map(); // track id → { offsetSec, measuredAt, corr } (HTMLAudioElement vs bands.low HLS offset)
     this.analysisJobs = new Map();  // track id → in-flight offline analysis promise
     this.liveGridCache = new Map(); // track id → last confident live grid (never lose outgoing BPM on breaks)
     this.queueScanToken = 0;        // cancels stale background queue scans when queue/index changes
@@ -1012,6 +1013,44 @@ class Player extends Emitter {
   get autoMix() { return settings.autoMix === true && !!this.normalizer.ctx; }
 
   /**
+   * Measure & cache the exact timeline offset (`offsetSec`, ±1 ms) between live `HTMLAudioElement` audio
+   * (`hls.js` / MP3 decoder) and offline `decodeAudioData()` 100 Hz `bands.low` for `trackId`.
+   */
+  decodeOffsetFor(trackId, audio, bands, { samples = null, beatPeriod = 0.4, force = false } = {}) {
+    if (!trackId) return 0;
+    const cached = this.decodeOffsets.get(trackId);
+    const now = Date.now();
+    if (!force && cached && now - cached.measuredAt < 3500) return cached.offsetSec;
+    if (!bands?.low?.length) return cached?.offsetSec || 0;
+    let live = samples;
+    let delayMediaSec = 0;
+    if (!live && audio && this.beats.isWatching(audio)) {
+      const rate = audio.playbackRate || 1;
+      live = this.beats.since(audio, (audio.currentTime || 0) - 10 * rate);
+      delayMediaSec = (this.normalizer?.getPhaseDelay?.(audio) || 0) * rate;
+    }
+    const res = live?.length >= 120
+      ? measureDecodeOffset(live, bands, { delayMediaSec, beatPeriod })
+      : null;
+    if (res) {
+      const nextOffset = cached && Math.abs(res.offsetSec - cached.offsetSec) < 0.020
+        ? cached.offsetSec * 0.5 + res.offsetSec * 0.5
+        : res.offsetSec;
+      this.decodeOffsets.set(trackId, { offsetSec: nextOffset, measuredAt: now, corr: res.corr });
+      if (this.decodeOffsets.size > 64) {
+        const firstKey = this.decodeOffsets.keys().next().value;
+        if (firstKey !== trackId) this.decodeOffsets.delete(firstKey);
+      }
+      return nextOffset;
+    }
+    if (cached) {
+      cached.measuredAt = now;
+      return cached.offsetSec;
+    }
+    return 0;
+  }
+
+  /**
    * Rich real-time snapshot for the Serato-style DJ Deck & Booth (dj-deck.js).
    * Always maps Deck A = outgoing / currently playing track, Deck B = incoming / up-next track,
    * pulling live Web Audio EQ/fade/filter/VU values directly from normalizer.deckTelemetry().
@@ -1180,9 +1219,19 @@ class Player extends Emitter {
         ? masterBpmLock * (this.rate || 1)
         : (nativeBpmOut ? nativeBpmOut * rateOut : null));
 
+    const liveSamplesOut = activeLock && typeof L.liveBandSamples === 'function' ? L.liveBandSamples(false) : null;
+    const liveSamplesIn = activeLock && typeof L.liveBandSamples === 'function' ? L.liveBandSamples(true) : (pre?.kickSamples || null);
+    const decodeOffsetOut = trackOut
+      ? this.decodeOffsetFor(trackOut.id, liveSamplesOut ? null : audioOut, analysisOut?.bands, { samples: liveSamplesOut, beatPeriod: gridOut?.period || 0.4 })
+      : 0;
+    const decodeOffsetIn = trackIn
+      ? this.decodeOffsetFor(trackIn.id, null, analysisIn?.bands, { samples: liveSamplesIn, beatPeriod: gridIn?.period || 0.4 })
+      : 0;
+
     const outDeckObj = {
       track: trackOut,
       time: speakerTimeOut,
+      decodeOffset: decodeOffsetOut,
       duration: durOut,
       rate: rateOut,
       nativeBpm: nativeBpmOut,
@@ -1213,6 +1262,7 @@ class Player extends Emitter {
     const inDeckObj = {
       track: trackIn,
       time: preCue ? preCue.virtualTime : (audioIn ? speakerTimeIn : (pre?.staged || 0)),
+      decodeOffset: decodeOffsetIn,
       duration: durIn,
       rate: inRateEff,
       nativeBpm: nativeBpmIn,
@@ -2835,6 +2885,13 @@ class Player extends Emitter {
     if (pre.deck.track !== pre.track) return;
     // Merge offline full-track analysis grid when available (more accurate than a short intro listen)
     const offlineProfile = this.trackAnalyses.get(pre.track.id);
+    if (pre.kickSamples && offlineProfile?.bands?.low?.length) {
+      this.decodeOffsetFor(pre.track.id, null, offlineProfile.bands, {
+        samples: pre.kickSamples,
+        beatPeriod: offlineProfile.grid?.period || pre.grid?.period || 0.4,
+        force: true
+      });
+    }
     if (offlineProfile?.grid && (!pre.grid || offlineProfile.confidence > pre.grid.confidence)) {
       pre.grid = offlineProfile.grid;
     }
@@ -3939,19 +3996,23 @@ class Player extends Emitter {
       })
       : startAt;
     // Predictive 16-32 bar kick-to-kick alignment directly on both tracks' 100 Hz `< 200 Hz` envelopes:
-    // jointly optimizes stretch ratio (±3.5%, 0.04 BPM precision) and initial phase (±2 ms) across the entire
-    // upcoming transition BEFORE audio starts, eliminating mid-mix BPM drift and drumless-intro misalignment!
+    // compensates per-deck HLS/MP3 decode offsets first, then jointly optimizes stretch ratio (±3.5%, 0.04 BPM)
+    // and initial phase (±2 ms) across the entire upcoming transition BEFORE audio starts!
     if (selected.beatmatch && match && !dropcut && !manualDropPair) {
       const bandsOut = this.trackAnalyses.get(from.id)?.bands;
       const bandsIn = this.trackAnalyses.get(track.id)?.bands;
       if (bandsOut?.low?.length && bandsIn?.low?.length && match.gridOut?.period > 0 && match.gridIn?.period > 0) {
+        const decOffOut = this.decodeOffsetFor(from.id, audio, bandsOut, { beatPeriod: match.gridOut.period, force: true });
+        const decOffIn = this.decodeOffsetFor(track.id, null, bandsIn, { samples: pre?.kickSamples || null, beatPeriod: match.gridIn.period, force: true });
+        const kaDiag = {};
         const ka = alignTransitionKicks(bandsOut, bandsIn, {
-          startOut: speakerOutNow,
-          startIn: alignedLaunch,
+          startOut: Math.max(0, speakerOutNow + decOffOut),
+          startIn: Math.max(0, alignedLaunch + decOffIn),
           spanSec: seconds * outRateStart,
           nominalRatio: match.ratio,
           beatPeriodOut: match.gridOut.period,
-          maxRatioDelta: 0.035
+          maxRatioDelta: 0.035,
+          diag: kaDiag
         });
         if (ka) {
           const tBMatch = Math.max(0, alignedLaunch + ka.shiftInSec);
@@ -3984,9 +4045,17 @@ class Player extends Emitter {
             const bars = Math.round(ka.spanSec / (4 * match.gridOut.period));
             const pct = (ka.ratioDelta * 100).toFixed(2);
             const ms = Math.round(ka.shiftInSec * 1000);
-            this.writeDjLog(`KICK-ALIGN ${bars} bars | ratio=${ka.ratio.toFixed(4)} (${ka.ratioDelta >= 0 ? '+' : ''}${pct}% vs grid) shift=${ms >= 0 ? '+' : ''}${ms}ms contrast=${ka.contrast.toFixed(2)} kicks=${ka.matchedKicks}/${ka.totalKicks}`);
+            const dA = Math.round(decOffOut * 1000);
+            const dB = Math.round(decOffIn * 1000);
+            this.writeDjLog(`KICK-ALIGN ${bars} bars | ratio=${ka.ratio.toFixed(4)} (${ka.ratioDelta >= 0 ? '+' : ''}${pct}% vs grid) shift=${ms >= 0 ? '+' : ''}${ms}ms contrast=${ka.contrast.toFixed(2)} kicks=${ka.matchedKicks}/${ka.totalKicks} decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms`);
           }
+        } else {
+          const dA = Math.round(decOffOut * 1000);
+          const dB = Math.round(decOffIn * 1000);
+          this.writeDjLog(`KICK-ALIGN skip (${kaDiag.reason || 'unknown'}${kaDiag.contrast != null ? ` contrast=${kaDiag.contrast}` : ''}${kaDiag.hits != null ? ` hits=${kaDiag.hits}/${kaDiag.minHits}` : ''}) decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms`);
         }
+      } else {
+        this.writeDjLog(`KICK-ALIGN skip (bandsOut=${!!bandsOut?.low?.length} bandsIn=${!!bandsIn?.low?.length})`);
       }
     }
     // Arm 180 ms neutral DelayNode headroom on the incoming deck (while muted!) so BeatLock has +/-180 ms of
