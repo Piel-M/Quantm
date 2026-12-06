@@ -446,6 +446,28 @@ async function fetchHlsBuffer(url, { full, signal }) {
  * When `centerSec` is supplied, refines locally around `[centerSec - spanSec/2, centerSec + spanSec/2]`
  * so the transition window's kicks are superposed to < 5 ms even if a track drifts slightly over time.
  */
+/**
+ * Kick ATTACK weights for frames i0..i1 of 100 Hz bands (seamless28, ROADMAP H1.9), or null without mid/high bands.
+ * A kick's click rises in the mids (200-3500 Hz) and highs (> 3500 Hz) together; the < 200 Hz band often rises on the
+ * bass between kicks instead (31 analyzed tracks: low-band onsets > 40 ms away from the click in 47% of 30 s windows,
+ * a constant half-beat on some; mid x high in 2%). Weight = geometric mean of both rises, louder frames favored.
+ */
+export function attackEnvelope(bands, i0, i1) {
+  const mid = bands?.mid, high = bands?.high;
+  if (!mid?.length || !high?.length || mid.length !== high.length) return null;
+  const from = Math.max(3, i0), to = Math.min(mid.length - 1, i1);
+  const out = new Float32Array(Math.max(0, i1 - i0 + 1));
+  for (let i = from; i <= to; i++) {
+    const rm = mid[i] - Math.min(mid[i - 1], mid[i - 2], mid[i - 3]);
+    const rh = high[i] - Math.min(high[i - 1], high[i - 2], high[i - 3]);
+    if (rm <= 0 || rh <= 0) continue;
+    const att = Math.sqrt(rm * rh);
+    if (att < 4) continue;
+    out[i - i0] = att * (0.35 + 0.65 * (Math.max(mid[i], high[i]) / 255));
+  }
+  return out;
+}
+
 export function refineGridOffsetToKicks(grid, bands, { centerSec = null, spanSec = 40 } = {}) {
   if (!grid || !(grid.period > 0) || !bands?.low?.length || !(bands.rate > 0)) return grid;
   const low = bands.low;
@@ -467,21 +489,29 @@ export function refineGridOffsetToKicks(grid, bands, { centerSec = null, spanSec
   const kerHalf = 5; // +-5 ms triangular kernel absorbs 10 ms bin quantization cleanly
   let onsetEnergy = 0;
   let peakHits = 0;
+  // seamless28 (H1.9): phase on the kick's click (mids + highs), the low band only when those bands are missing
+  const attack = attackEnvelope(bands, i0, i1);
 
   for (let i = i0; i <= i1; i++) {
-    const curr = low[i];
-    if (curr < 48) continue;
-    const prevMin = Math.min(low[i - 1], low[i - 2], low[i - 3]);
-    const rise = curr - prevMin;
-    if (rise < 14) continue;
-    // Favor true rising kick transients (attack peak / inflection) rather than flat sustained sub tails
-    const isAttack = curr >= low[i - 1] && (low[i + 1] <= curr + 18);
-    if (!isAttack) continue;
+    let w;
+    if (attack) {
+      w = attack[i - i0];
+      if (!(w > 0)) continue;
+    } else {
+      const curr = low[i];
+      if (curr < 48) continue;
+      const prevMin = Math.min(low[i - 1], low[i - 2], low[i - 3]);
+      const rise = curr - prevMin;
+      if (rise < 14) continue;
+      // Favor true rising kick transients (attack peak / inflection) rather than flat sustained sub tails
+      const isAttack = curr >= low[i - 1] && (low[i + 1] <= curr + 18);
+      if (!isAttack) continue;
+      w = rise * (0.45 + 0.55 * (curr / 255));
+    }
     // Sub-bin timing: attack onset lies slightly before the peak bin (interpolated by rise slope)
     const tSec = (i - 0.35) / rate;
     const ph = ((tSec % period) + period) % period;
     const centerBin = (ph / period) * bins;
-    const w = rise * (0.45 + 0.55 * (curr / 255));
     onsetEnergy += w;
     peakHits++;
     const base = Math.round(centerBin);
@@ -601,8 +631,10 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   const a1 = Math.min(lowA.length - 2, Math.ceil((startOut + effSpan) * rateOut));
   if (a1 - a0 < 200) return fail('short-out-window');
 
-  const onsetA = new Float32Array(a1 - a0 + 1);
-  for (let i = a0; i <= a1; i++) {
+  // seamless28 (H1.9): both decks on the kick's click (mids + highs) when both have those bands, else both on < 200 Hz
+  const useAttack = !!(bandsOut.mid?.length && bandsOut.high?.length && bandsIn.mid?.length && bandsIn.high?.length);
+  const onsetA = useAttack ? attackEnvelope(bandsOut, a0, a1) : new Float32Array(a1 - a0 + 1);
+  for (let i = a0; i <= a1 && !useAttack; i++) {
     const v = lowA[i];
     if (v < 36) continue;
     const prevMin = Math.min(lowA[i - 1], lowA[i - 2], lowA[i - 3]);
@@ -637,8 +669,8 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   const lenB = b1 - b0 + 1;
   if (lenB < 200) return fail('short-in-window');
 
-  const rawB = new Float32Array(lenB);
-  for (let i = b0; i <= b1; i++) {
+  const rawB = useAttack ? attackEnvelope(bandsIn, b0, b1) : new Float32Array(lenB);
+  for (let i = b0; i <= b1 && !useAttack; i++) {
     const v = lowB[i];
     if (v < 36) continue;
     const prevMin = Math.min(lowB[i - 1], lowB[i - 2], lowB[i - 3]);
@@ -833,6 +865,7 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
     rejectedRatioDelta: ratioLocked ? first.dRatio : null,
     ratioConfirmed: !!selfTempo?.agrees,
     selfTempo,
+    signal: useAttack ? 'attack' : 'low',
     spanSec: effSpan
   };
 }

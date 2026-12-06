@@ -66,3 +66,23 @@ test('Player.captureReplay + flushReplay write a fiche that the replay bench can
   assert.ok(res.ka && Math.abs(res.ka.shiftInSec - 0.035) <= 0.010, 'captured windows replay to the same alignment');
   assert.equal(p.replayCapture, null, 'capture cleared after flush');
 });
+
+test('replay bench uses the kick attacks when a v2 fiche carries mids and highs', () => {
+  const P = 60 / 180;
+  const win = (clickSec, bassLag, from, to) => {
+    const rate = 100, low = [], mid = [], high = [];
+    for (let i = Math.floor(from * rate); i < Math.ceil(to * rate); i++) {
+      const t = i / rate, ph = (((t - clickSec) % P) + P) % P, pb = (((t - clickSec - bassLag) % P) + P) % P;
+      mid.push(ph < 0.03 ? Math.round(220 * Math.exp(-ph * 60)) : 20);
+      high.push(ph < 0.02 ? Math.round(200 * Math.exp(-ph * 90)) : 15);
+      low.push(pb < 0.12 ? Math.round(240 * Math.exp(-pb * 9)) : 30);
+    }
+    return { rate, origin: Math.floor(from * rate) / rate, low, mid, high };
+  };
+  const kaInput = { startOut: 120, startIn: 30, spanSec: 30, nominalRatio: 1, beatPeriodOut: P, maxRatioDelta: 0.035 };
+  const fiche = { v: 2, out: { grid: { period: P } }, in: { grid: { period: P } }, kaInput, ka: null, kaSkip: {}, decOff: null,
+    bandsOut: win(0, 0.02, 117, 153), bandsIn: win(0.04, 0.15, 27, 65), preIn: null, lock: [] };
+  const res = replayFiche(fiche);
+  assert.equal(res.ka.signal, 'attack');
+  assert.ok(Math.abs(res.ka.shiftInSec - 0.04) <= 0.012, `clicks aligned (+40 ms, got ${(res.ka.shiftInSec * 1000).toFixed(0)} ms)`);
+});

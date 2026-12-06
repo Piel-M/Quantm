@@ -1569,18 +1569,26 @@ class Player extends Emitter {
         const r = bands.rate;
         const i0 = Math.max(0, Math.floor(fromSec * r));
         const i1 = Math.min(bands.low.length, Math.ceil(toSec * r));
-        return { rate: r, origin: i0 / r, low: Array.from(bands.low.subarray ? bands.low.subarray(i0, i1) : bands.low.slice(i0, i1)) };
+        const part = arr => Array.from(arr.subarray ? arr.subarray(i0, i1) : arr.slice(i0, i1));
+        const w = { rate: r, origin: i0 / r, low: part(bands.low) };
+        // fiche v2 (seamless28): mids and highs too, so the bench replays the kick-attack alignment (H1.9)
+        if (bands.mid?.length === bands.low.length && bands.high?.length === bands.low.length) {
+          w.mid = part(bands.mid);
+          w.high = part(bands.high);
+        }
+        return w;
       };
       const spanIn = kaInput.spanSec * kaInput.nominalRatio * 1.04;
       const round = (v, d = 1000) => Math.round(v * d) / d;
       this.replayCapture = {
-        v: 1,
+        v: 2,
         at: new Date().toISOString(),
         out: { id: from.id, title: from.title || '', bpm: match.gridOut?.bpm || null, grid: match.gridOut || null },
         in: { id: track.id, title: track.title || '', bpm: match.gridIn?.bpm || null, grid: match.gridIn || null },
         kaInput,
         ka: ka ? { ratio: ka.ratio, ratioDelta: ka.ratioDelta, shiftInSec: ka.shiftInSec, contrast: ka.contrast,
-          matchedKicks: ka.matchedKicks, totalKicks: ka.totalKicks, hitSpanSec: ka.hitSpanSec, ratioLocked: ka.ratioLocked } : null,
+          matchedKicks: ka.matchedKicks, totalKicks: ka.totalKicks, hitSpanSec: ka.hitSpanSec, ratioLocked: ka.ratioLocked,
+          ratioConfirmed: !!ka.ratioConfirmed, signal: ka.signal || 'low' } : null,
         kaSkip: ka ? null : { ...kaDiag },
         decOff: { out: decOffOut, in: decOffIn, src: decSrc },
         bandsOut: cut(bandsOut, kaInput.startOut - 3, kaInput.startOut + kaInput.spanSec + 3),
@@ -4141,7 +4149,7 @@ class Player extends Emitter {
             const ms = Math.round(ka.shiftInSec * 1000);
             const dA = Math.round(decOffOut * 1000);
             const dB = Math.round(decOffIn * 1000);
-            this.writeDjLog(`KICK-ALIGN ${bars} bars | ratio=${ka.ratio.toFixed(4)} (${ka.ratioDelta >= 0 ? '+' : ''}${pct}% vs grid) shift=${ms >= 0 ? '+' : ''}${ms}ms contrast=${ka.contrast.toFixed(2)} kicks=${ka.matchedKicks}/${ka.totalKicks} hitSpan=${ka.hitSpanSec.toFixed(1)}s${ka.ratioLocked ? ` ratioLocked (rejected ${(ka.rejectedRatioDelta * 100).toFixed(2)}%)` : ''}${ka.ratioConfirmed ? ' ratioConfirmed' : ''}${selfTempoText(ka.selfTempo)} decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms(${decSrc})`);
+            this.writeDjLog(`KICK-ALIGN ${bars} bars | ratio=${ka.ratio.toFixed(4)} (${ka.ratioDelta >= 0 ? '+' : ''}${pct}% vs grid) shift=${ms >= 0 ? '+' : ''}${ms}ms contrast=${ka.contrast.toFixed(2)} kicks=${ka.matchedKicks}/${ka.totalKicks} hitSpan=${ka.hitSpanSec.toFixed(1)}s${ka.ratioLocked ? ` ratioLocked (rejected ${(ka.rejectedRatioDelta * 100).toFixed(2)}%)` : ''}${ka.ratioConfirmed ? ' ratioConfirmed' : ''}${selfTempoText(ka.selfTempo)} signal=${ka.signal || 'low'} decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms(${decSrc})`);
           }
         } else {
           const dA = Math.round(decOffOut * 1000);

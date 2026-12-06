@@ -7,6 +7,8 @@
 //   node scripts/replay-mixes.mjs <dir|file...>   # given folders / fiches
 //   node scripts/replay-mixes.mjs --last 10       # newest 10 fiches
 //
+// Flags after the ratio: L = ratio locked, C = ratio confirmed by both decks' own kick tempos, A = kick-attack alignment
+// (fiches v2 carry mids and highs; v1 fiches replay on the < 200 Hz band only).
 // Fiches are local data derived from the user's tracks: never commit them.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,7 +21,13 @@ export const DEFAULT_DIR = path.join(os.homedir(), '.config', 'Quantm', 'logs', 
 /** Bands window stored in a fiche -> bands object + origin (seconds) to shift absolute times. */
 function windowBands(w) {
   const low = Uint8Array.from(w.low);
-  return { bands: { rate: w.rate, duration: low.length / w.rate, low }, origin: w.origin };
+  const bands = { rate: w.rate, duration: low.length / w.rate, low };
+  // fiches v2 (seamless28) also carry mids and highs: the aligner then works on kick attacks (H1.9)
+  if (w.mid?.length === w.low.length && w.high?.length === w.low.length) {
+    bands.mid = Uint8Array.from(w.mid);
+    bands.high = Uint8Array.from(w.high);
+  }
+  return { bands, origin: w.origin };
 }
 
 /** Re-run the current aligner (and decoder-offset measurement when the preroll was captured) on one fiche. */
@@ -47,7 +55,7 @@ export function replayFiche(fiche) {
   return {
     ka: ka ? {
       ratioDelta: ka.ratioDelta, shiftInSec: ka.shiftInSec, matchedKicks: ka.matchedKicks, totalKicks: ka.totalKicks,
-      hitSpanSec: ka.hitSpanSec, ratioLocked: ka.ratioLocked, ratioConfirmed: !!ka.ratioConfirmed
+      hitSpanSec: ka.hitSpanSec, ratioLocked: ka.ratioLocked, ratioConfirmed: !!ka.ratioConfirmed, signal: ka.signal
     } : null,
     skip: ka ? null : diag.reason || 'unknown',
     decIn
@@ -57,7 +65,7 @@ export function replayFiche(fiche) {
 const pct = v => (v >= 0 ? '+' : '') + (v * 100).toFixed(2) + '%';
 const ms = v => (v >= 0 ? '+' : '') + Math.round(v * 1000) + 'ms';
 const short = (s, n = 22) => (s || '?').length > n ? (s || '?').slice(0, n - 1) + '…' : (s || '?');
-const kaText = ka => ka ? `${pct(ka.ratioDelta)} ${ms(ka.shiftInSec)} ${ka.matchedKicks}/${ka.totalKicks}${ka.ratioLocked ? ' L' : ''}${ka.ratioConfirmed ? ' C' : ''}` : null;
+const kaText = ka => ka ? `${pct(ka.ratioDelta)} ${ms(ka.shiftInSec)} ${ka.matchedKicks}/${ka.totalKicks}${ka.ratioLocked ? ' L' : ''}${ka.ratioConfirmed ? ' C' : ''}${ka.signal === 'attack' ? ' A' : ''}` : null;
 
 function listFiches(args) {
   const files = [];

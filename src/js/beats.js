@@ -403,20 +403,18 @@ export function tempoRatio(bpmOut, bpmIn, maxStretch = 0.08) {
 }
 
 /**
- * Measure the true acoustic phase lead (in real seconds) of Deck B's kicks over Deck A's kicks
- * from synchronous real-clock < 180 Hz energy samples `{ t, a, b }`.
- * Convention matches phaseError(): leadSec > 0 means B's kicks arrive EARLY (before A's);
- * leadSec < 0 means B's kicks arrive LATE (after A's, e.g. Chromium WSOLA decoder delay).
- * Returns { leadSec, confidence, correlation } or null when either deck lacks clear kicks.
+ * Resample synchronous real-clock samples `[{ t, ...keys }]` onto a regular `frameRate` grid (linear interpolation,
+ * gaps > 250 ms left at 0). Returns `{ length, values: { key: Float32Array } }` or null when too short.
  */
-export function measureKickLead(pairs, periodSec, frameRate = FRAME_RATE, maxLagSec = 0.24) {
+function resampleSamples(pairs, keys, periodSec, frameRate) {
   if (!Array.isArray(pairs) || pairs.length < 30 || !positive(periodSec) || !positive(frameRate)) return null;
   const pts = [];
   for (const p of pairs) {
-    if (!p || !Number.isFinite(p.t) || !Number.isFinite(p.a) || !Number.isFinite(p.b)) continue;
+    if (!p || !Number.isFinite(p.t) || keys.some(k => !Number.isFinite(p[k]))) continue;
     const last = pts.at(-1);
     if (last && p.t < last.t) continue;
-    const item = { t: p.t, a: clamp(p.a, 0, 3.4e38), b: clamp(p.b, 0, 3.4e38) };
+    const item = { t: p.t };
+    for (const k of keys) item[k] = clamp(p[k], 0, 3.4e38);
     if (last && p.t === last.t) pts[pts.length - 1] = item;
     else pts.push(item);
   }
@@ -425,26 +423,62 @@ export function measureKickLead(pairs, periodSec, frameRate = FRAME_RATE, maxLag
   if (span < Math.max(1.2, periodSec * 2.5)) return null;
   const length = Math.floor(span * frameRate + 1e-7) + 1;
   if (!Number.isSafeInteger(length) || length < 100 || length > 20000) return null;
-
-  const va = new Float32Array(length);
-  const vb = new Float32Array(length);
+  const values = {};
+  for (const k of keys) values[k] = new Float32Array(length);
   let j = 1;
   for (let i = 0; i < length; i++) {
     const t = start + i / frameRate;
     while (j < pts.length - 1 && pts[j].t < t) j++;
     const p0 = pts[j - 1], p1 = pts[j];
-    if (Math.abs(t - p0.t) < 1e-9) { va[i] = p0.a; vb[i] = p0.b; }
-    else if (Math.abs(t - p1.t) < 1e-9) { va[i] = p1.a; vb[i] = p1.b; }
+    if (Math.abs(t - p0.t) < 1e-9) { for (const k of keys) values[k][i] = p0[k]; }
+    else if (Math.abs(t - p1.t) < 1e-9) { for (const k of keys) values[k][i] = p1[k]; }
     else if (p1.t - p0.t <= 0.25) {
       const f = (t - p0.t) / (p1.t - p0.t);
-      va[i] = p0.a + (p1.a - p0.a) * f;
-      vb[i] = p0.b + (p1.b - p0.b) * f;
+      for (const k of keys) values[k][i] = p0[k] + (p1[k] - p0[k]) * f;
     }
   }
+  return { length, values };
+}
 
-  const oa = onsetStrength(va, frameRate);
-  const ob = onsetStrength(vb, frameRate);
+/**
+ * Kick attack strength (seamless28, ROADMAP H1.9): a kick's click rises in the mids AND the highs at once, while the
+ * < 180 Hz band often rises on the bass that comes back between kicks (sidechain release: Kaika 111-158 ms after
+ * the click). Geometric mean of both bands' onset strengths: a hi-hat (highs only) or a bass note (mids only) scores low.
+ */
+export function attackOnset(mid, high, frameRate = FRAME_RATE) {
+  const om = onsetStrength(mid, frameRate);
+  const oh = onsetStrength(high, frameRate);
+  const out = new Float32Array(Math.min(om.length, oh.length));
+  for (let i = 0; i < out.length; i++) out[i] = Math.sqrt(om[i] * oh[i]);
+  return out;
+}
 
+/**
+ * Measure the true acoustic phase lead (in real seconds) of Deck B's kicks over Deck A's kicks
+ * from synchronous real-clock < 180 Hz energy samples `{ t, a, b }`.
+ * Convention matches phaseError(): leadSec > 0 means B's kicks arrive EARLY (before A's);
+ * leadSec < 0 means B's kicks arrive LATE (after A's, e.g. Chromium WSOLA decoder delay).
+ * Returns { leadSec, confidence, correlation } or null when either deck lacks clear kicks.
+ */
+export function measureKickLead(pairs, periodSec, frameRate = FRAME_RATE, maxLagSec = 0.24) {
+  const r = resampleSamples(pairs, ['a', 'b'], periodSec, frameRate);
+  if (!r) return null;
+  return leadFromOnsets(onsetStrength(r.values.a, frameRate), onsetStrength(r.values.b, frameRate), r.length, periodSec, frameRate, maxLagSec);
+}
+
+/**
+ * Same as measureKickLead() on the kick ATTACKS (seamless28, ROADMAP H1.9): samples `{ t, am, ah, bm, bh }` carry
+ * each deck's mid-band (200-3500 Hz) and high-band (> 3500 Hz) energy; see attackOnset().
+ */
+export function measureAttackLead(pairs, periodSec, frameRate = FRAME_RATE, maxLagSec = 0.24) {
+  const r = resampleSamples(pairs, ['am', 'ah', 'bm', 'bh'], periodSec, frameRate);
+  if (!r) return null;
+  const v = r.values;
+  return leadFromOnsets(attackOnset(v.am, v.ah, frameRate), attackOnset(v.bm, v.bh, frameRate), r.length, periodSec, frameRate, maxLagSec);
+}
+
+/** Cross-correlate two decks' onset curves within ±maxLagSec (capped at 48% of a beat). */
+function leadFromOnsets(oa, ob, length, periodSec, frameRate, maxLagSec) {
   // Require real kick transients on both decks (reject silence, steady pads, or single-click glitches)
   const countPeaks = arr => {
     let max = 0;

@@ -238,6 +238,19 @@ export class Normalizer {
       snare.frequency.value = 2000;
       const hats = ctx.createAnalyser();
       hats.fftSize = 512;
+      // kick ATTACKS (seamless28, ROADMAP H1.9): the click rises in the mids and the highs together, while < 180 Hz
+      // often rises on the bass between kicks. Same split as the analyzed bands: 200-3500 Hz and > 3500 Hz
+      const attackMid = ctx.createBiquadFilter();
+      attackMid.type = 'bandpass';
+      attackMid.frequency.value = 840;
+      attackMid.Q.value = 0.25;
+      const attackMidLevel = ctx.createAnalyser();
+      attackMidLevel.fftSize = 512;
+      const attackHigh = ctx.createBiquadFilter();
+      attackHigh.type = 'highpass';
+      attackHigh.frequency.value = 3500;
+      const attackHighLevel = ctx.createAnalyser();
+      attackHighLevel.fftSize = 512;
       // and the whole signal, so Auto mix can compare two songs' loudness before mixing them. Its long
       // window is also the spectrum the song's key is read from (spectrum()); loudness uses only its newest 512 samples
       const full = ctx.createAnalyser();
@@ -255,8 +268,10 @@ export class Normalizer {
       source.connect(snap).connect(fade).connect(bass).connect(mid).connect(high).connect(level).connect(lowpass).connect(this.gain);
       source.connect(kick).connect(beats).connect(silent).connect(ctx.destination);
       source.connect(snare).connect(hats).connect(silent);
+      source.connect(attackMid).connect(attackMidLevel).connect(silent);
+      source.connect(attackHigh).connect(attackHighLevel).connect(silent);
       source.connect(full).connect(silent);
-      this.decks.set(audio, { source, tap, fade, snap, kick, snare, phaseDelay: null, delaySec: 0, bass, mid, high, level, lowpass, beats, hats, full, beatBuffer: new Float32Array(beats.fftSize),
+      this.decks.set(audio, { source, tap, fade, snap, kick, snare, attackMid, attackHigh, attackMidLevel, attackHighLevel, phaseDelay: null, delaySec: 0, bass, mid, high, level, lowpass, beats, hats, full, beatBuffer: new Float32Array(beats.fftSize),
         fullBuffer: new Float32Array(FULL_FFT), spectrumDb: null });
       return true;
     } catch (error) {
@@ -335,7 +350,7 @@ export class Normalizer {
       const delay = this.ctx.createDelay(0.5);
       delay.delayTime.value = 0;
       // Disconnect only the downstream targets we are inserting the DelayNode in front of (tap stays direct)
-      for (const target of [deck.snap, deck.kick, deck.snare, deck.full]) {
+      for (const target of [deck.snap, deck.kick, deck.snare, deck.attackMid, deck.attackHigh, deck.full]) {
         if (target && typeof deck.source.disconnect === 'function') {
           try { deck.source.disconnect(target); } catch { /* mock without targeted disconnect */ }
         }
@@ -344,6 +359,8 @@ export class Normalizer {
       if (deck.snap) delay.connect(deck.snap);
       if (deck.kick) delay.connect(deck.kick);
       if (deck.snare) delay.connect(deck.snare);
+      if (deck.attackMid) delay.connect(deck.attackMid);
+      if (deck.attackHigh) delay.connect(deck.attackHigh);
       if (deck.full) delay.connect(deck.full);
       deck.phaseDelay = delay;
       return delay;
@@ -580,7 +597,7 @@ export class Normalizer {
     if (incoming) this.setFade(echo.incoming, incoming.fade.gain.value);
   }
 
-  /** What the deck is playing right now for Auto mix: { low, high, full } energy, or null */
+  /** What the deck is playing right now for Auto mix: { low, high, full, attackMid, attackHigh } energy, or null */
   beatEnergy(audio) {
     const deck = this.decks.get(audio);
     if (!deck) return null;
@@ -593,7 +610,12 @@ export class Normalizer {
     deck.full.getFloatTimeDomainData(deck.fullBuffer);
     let full = 0;
     for (let i = FULL_FFT - LEVEL_SAMPLES; i < FULL_FFT; i++) full += deck.fullBuffer[i] * deck.fullBuffer[i];
-    return { low: energy(deck.beats), high: energy(deck.hats), full: full / LEVEL_SAMPLES };
+    const out = { low: energy(deck.beats), high: energy(deck.hats), full: full / LEVEL_SAMPLES };
+    if (deck.attackMidLevel && deck.attackHighLevel) {
+      out.attackMid = energy(deck.attackMidLevel);
+      out.attackHigh = energy(deck.attackHighLevel);
+    }
+    return out;
   }
 
   /**
