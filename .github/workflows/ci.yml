@@ -1,0 +1,29 @@
+name: CI
+
+# Lint + unit tests on every push to main and every pull request (docs/ROADMAP.md H2.7).
+# The test suite runs on plain Node (no Electron download): only ESLint is fetched.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Lint
+        run: npx --yes -p eslint@9.17.0 -p globals@15.14.0 sh -c 'NODE_PATH="$(dirname "$(which eslint)")/.." eslint .'
+
+      - name: Test
+        run: npm test
