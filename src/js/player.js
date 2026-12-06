@@ -72,6 +72,7 @@ class Player extends Emitter {
     this.normalizer.setVolume(this.volume, this.muted);
     this.beats = new BeatWatcher(this.normalizer);
     this.lock = null;       // Auto mix: keeps the incoming song on the beat (automix.js)
+    this.replayCapture = null; // replay bench fiche of the running transition (captureReplay / flushReplay)
     this.tempoRelease = null; // independent return to normal speed after phase locking ends
     this.masterGlideTimer = null; // smooth C2 glide when locking/unlocking/nudging Master BPM
     this.smartMasterBpm = null;   // auto-adapted Master BPM chosen by Smart Match ('smart' mode)
@@ -1547,6 +1548,60 @@ class Player extends Emitter {
     try {
       if (typeof window !== 'undefined') window.native?.dj?.log?.(line);
     } catch { /* non-fatal */ }
+  }
+
+  /**
+   * Replay bench (docs/ROADMAP.md H2.1): keep what the kick aligner saw for this transition — both decks'
+   * 100 Hz `bands.low` around the blend, its inputs/result, decoder offsets and the incoming preroll samples —
+   * then write it with the mix outcome to ~/.config/Quantm/logs/dj-replay/ (local only) for scripts/replay-mixes.js.
+   */
+  captureReplay({ from, track, bandsOut, bandsIn, kaInput, ka, kaDiag, decOffOut, decOffIn, decSrc, match, pre }) {
+    this.replayCapture = null;
+    try {
+      if (typeof window === 'undefined' || !window.native?.dj?.replay) return;
+      const cut = (bands, fromSec, toSec) => {
+        const r = bands.rate;
+        const i0 = Math.max(0, Math.floor(fromSec * r));
+        const i1 = Math.min(bands.low.length, Math.ceil(toSec * r));
+        return { rate: r, origin: i0 / r, low: Array.from(bands.low.subarray ? bands.low.subarray(i0, i1) : bands.low.slice(i0, i1)) };
+      };
+      const spanIn = kaInput.spanSec * kaInput.nominalRatio * 1.04;
+      const round = (v, d = 1000) => Math.round(v * d) / d;
+      this.replayCapture = {
+        v: 1,
+        at: new Date().toISOString(),
+        out: { id: from.id, title: from.title || '', bpm: match.gridOut?.bpm || null, grid: match.gridOut || null },
+        in: { id: track.id, title: track.title || '', bpm: match.gridIn?.bpm || null, grid: match.gridIn || null },
+        kaInput,
+        ka: ka ? { ratio: ka.ratio, ratioDelta: ka.ratioDelta, shiftInSec: ka.shiftInSec, contrast: ka.contrast,
+          matchedKicks: ka.matchedKicks, totalKicks: ka.totalKicks, hitSpanSec: ka.hitSpanSec, ratioLocked: ka.ratioLocked } : null,
+        kaSkip: ka ? null : { ...kaDiag },
+        decOff: { out: decOffOut, in: decOffIn, src: decSrc },
+        bandsOut: cut(bandsOut, kaInput.startOut - 3, kaInput.startOut + kaInput.spanSec + 3),
+        bandsIn: cut(bandsIn, kaInput.startIn - 3, kaInput.startIn + spanIn + 3),
+        preIn: pre?.calibSamples ? {
+          delaySec: pre.calibDelaySec || 0,
+          samples: pre.calibSamples.map(x => [round(x.t), round(x.v, 10)]),
+          bands: cut(bandsIn, pre.calibSamples[0].t - 1, pre.calibSamples.at(-1).t + 1)
+        } : null,
+        lock: []
+      };
+    } catch { this.replayCapture = null; }
+  }
+
+  flushReplay(lock, outcome) {
+    const cap = this.replayCapture;
+    this.replayCapture = null;
+    if (!cap) return;
+    try {
+      cap.outcome = {
+        kind: outcome,
+        snaps: lock?.hardSnapCount || 0,
+        maxAudioMs: Math.round(lock?.maxObservedAudioMs || 0),
+        finalBiasMs: Math.round((lock?.audioPhaseBias || 0) * 1000)
+      };
+      window.native?.dj?.replay?.(JSON.stringify(cap));
+    } catch { /* never disturb playback */ }
   }
 
   /** Add a line to the Auto mix activity log (kind: plan, listen, mix, memory, good, bad) */
@@ -4037,15 +4092,16 @@ class Player extends Emitter {
         });
         const decSrc = `${this.decodeOffsetSource(from.id)[0]}/${this.decodeOffsetSource(track.id)[0]}`;
         const kaDiag = {};
-        const ka = alignTransitionKicks(bandsOut, bandsIn, {
+        const kaInput = {
           startOut: Math.max(0, speakerOutNow + decOffOut),
           startIn: Math.max(0, alignedLaunch + decOffIn),
           spanSec: seconds * outRateStart,
           nominalRatio: match.ratio,
           beatPeriodOut: match.gridOut.period,
-          maxRatioDelta: 0.035,
-          diag: kaDiag
-        });
+          maxRatioDelta: 0.035
+        };
+        const ka = alignTransitionKicks(bandsOut, bandsIn, { ...kaInput, diag: kaDiag });
+        this.captureReplay({ from, track, bandsOut, bandsIn, kaInput, ka, kaDiag, decOffOut, decOffIn, decSrc, match, pre });
         if (ka) {
           const tBMatch = Math.max(0, alignedLaunch + ka.shiftInSec);
           const newPeriodEff = match.gridOut.period * ka.ratio;
@@ -4121,6 +4177,7 @@ class Player extends Emitter {
           this.emit('automix');
         },
         onTelemetry: (t) => {
+          if (this.replayCapture && this.replayCapture.lock.length < 40) this.replayCapture.lock.push(t);
           this.writeDjLog(`LOCK t=${t.elapsedSec}s | grid=${t.gridMs}ms raw=${t.rawMs}ms audio=${t.audioMs ?? '-'}ms bias=${t.biasMs}ms rateBias=${t.rateBiasPct}% int=${t.intPct}% delay=${t.delayInMs}ms snaps=${t.snaps}`);
         },
         onPrelockReady: () => {
@@ -4705,6 +4762,7 @@ class Player extends Emitter {
     const lock = this.lock;
     if (!lock) return;
     this.writeDjLog(`END mix | snaps=${lock.hardSnapCount || 0} maxAudio=${Math.round(lock.maxObservedAudioMs || 0)}ms finalBias=${Math.round((lock.audioPhaseBias || 0) * 1000)}ms rateBias=${((lock.audioBiasRate || 0) * 100).toFixed(2)}% int=${((lock.integral || 0) * 100).toFixed(2)}%`);
+    this.flushReplay(lock, 'end');
     this.lock = null;
     this.tempoRelease?.stop(this.rate);
     this.tempoRelease = lock;
@@ -4739,6 +4797,7 @@ class Player extends Emitter {
     if (lock) {
       const elapsed = Number.isFinite(lock.startedAt) ? ((performance.now() - lock.startedAt) / 1000).toFixed(1) : '?';
       this.writeDjLog(`ABORT mix | cause=${cause} t=${elapsed}s snaps=${lock.hardSnapCount || 0} maxAudio=${Math.round(lock.maxObservedAudioMs || 0)}ms`);
+      this.flushReplay(lock, `abort:${cause}`);
     }
     this.cancelMasterGlide();
     this.lock?.stop(this.rate);

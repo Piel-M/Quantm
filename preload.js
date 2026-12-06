@@ -70,7 +70,8 @@ contextBridge.exposeInMainWorld('native', {
   dj: {
     assets: () => ipcRenderer.invoke('dj:assets'),
     essentia: (pcm, sampleRate, full) => ipcRenderer.invoke('dj:essentia', { pcm, sampleRate, full }),
-    log: (line) => ipcRenderer.send('dj:log', line)
+    log: (line) => ipcRenderer.send('dj:log', line),
+    replay: (json) => ipcRenderer.send('dj:replay', json)
   },
   openCrashLogs: () => ipcRenderer.invoke('app:openCrashLogs')
 });

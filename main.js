@@ -1456,6 +1456,21 @@ ipcMain.on('dj:log', (event, line) => {
   if (!fromApp(event)) return;
   appendDjMixLog(line);
 });
+// Replay bench: one JSON file per transition in logs/dj-replay (local only, newest 300 kept)
+const DJ_REPLAY_MAX_FILES = 300;
+const DJ_REPLAY_MAX_BYTES = 2 * 1024 * 1024;
+ipcMain.on('dj:replay', (event, json) => {
+  if (!fromApp(event) || typeof json !== 'string' || json.length > DJ_REPLAY_MAX_BYTES) return;
+  try {
+    JSON.parse(json);
+    const dir = path.join(crashlog.folder(), 'dj-replay');
+    fs.mkdirSync(dir, { recursive: true });
+    const name = new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+    fs.writeFileSync(path.join(dir, name), json, 'utf8');
+    const files = fs.readdirSync(dir).filter(f => f.endsWith('.json')).sort();
+    for (const old of files.slice(0, Math.max(0, files.length - DJ_REPLAY_MAX_FILES))) fs.unlinkSync(path.join(dir, old));
+  } catch { /* disk full / read-only: never disturb playback */ }
+});
 handle('app:openCrashLogs', () => shell.openPath(crashlog.folder()));
 
 // resource usage of all Quantm processes (Settings → Performance shows it)

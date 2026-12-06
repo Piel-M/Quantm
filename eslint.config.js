@@ -33,6 +33,10 @@ module.exports = [
     languageOptions: { sourceType: 'commonjs', globals: globals.node }
   },
   {
+    files: ['scripts/**/*.mjs'],
+    languageOptions: { sourceType: 'module', globals: globals.node }
+  },
+  {
     files: ['check-preload.js'],
     languageOptions: { sourceType: 'commonjs', globals: { ...globals.node, ...globals.browser } }
   },
