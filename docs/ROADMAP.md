@@ -58,7 +58,7 @@ Statuts : `Fait` · `En cours` · `À faire` · `À valider à l'oreille` · `Re
 | H2.8 | Discipline : 1 sujet = 1 commit, préfixe `fix(dj):` / `feat(dj):` / `chore:` / `docs:` | En cours (permanent) |
 | H2.9 | `docs/DJ_ENGINE.md` (graphe audio, PLL, observateur, offsets, invariants) | À faire |
 | H2.10 | Suivi upstream : remote `upstream` (push désactivé) + `scripts/check-upstream.sh`, à lancer en début de chantier | Fait |
-| H2.11 | Test en direct, mode A : `QUANTM_DEBUG_PORT=9229 /opt/Quantm/quantm` ouvre le protocole DevTools sur ce port local (sans la variable, rien ne change) et expose `window.__quantm` ; `scripts/quantm-live.mjs status / watch / mix / eval` lit le verrouillage en cours, ligne par seconde, et lance une transition. Mode B (sons de test synthétiques, sortie coupée, écart audible mesuré après chaque `DelayNode`) en réserve | Mode A fait (seamless27), vérifié sur une page de test ; à vérifier sur l'app |
+| H2.11 | Test en direct, mode A : `env -u CHROME_DESKTOP QUANTM_DEBUG_PORT=9229 /opt/Quantm/quantm` (le terminal de l'app Claude exporte `CHROME_DESKTOP`, qui fait planter le zygote de Quantm au démarrage, quel que soit le build) ouvre le protocole DevTools sur ce port local (sans la variable, rien ne change) et expose `window.__quantm` ; `scripts/quantm-live.mjs status / watch / mix / eval` lit le verrouillage en cours, ligne par seconde, et lance une transition. Mode B (sons de test synthétiques, sortie coupée, écart audible mesuré après chaque `DelayNode`) en réserve | Mode A fait (seamless27), vérifié sur l'app : port sur 127.0.0.1 seulement, `status` lit le lecteur |
 
 ## 4. Horizon 3 — Moyen terme : fonctionnalités en cours
 

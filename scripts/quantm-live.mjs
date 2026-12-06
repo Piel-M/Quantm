@@ -2,7 +2,9 @@
 // Live test, mode A (docs/ROADMAP.md H2.11): read the RUNNING Quantm mix through Chromium's DevTools protocol,
 // in the listener's own session. No Playwright, no test instance: the app must be started with the debug port.
 //
-//   QUANTM_DEBUG_PORT=9229 /opt/Quantm/quantm          # start Quantm (quit it first)
+//   env -u CHROME_DESKTOP QUANTM_DEBUG_PORT=9229 /opt/Quantm/quantm   # start Quantm (quit it first)
+//     (a terminal opened from the Claude app exports CHROME_DESKTOP=com.anthropic.Claude.desktop, which makes
+//      Quantm's Chromium zygote crash at start-up whatever the build: `env -u` drops it)
 //   node scripts/quantm-live.mjs status                 # song, rate, next song, Smart master, running mix lock
 //   node scripts/quantm-live.mjs watch [seconds]        # one line per second (default 90 s), lock details during a mix
 //   node scripts/quantm-live.mjs mix                    # start the mix into the next queued song now (DJ Deck "Mix now")
@@ -63,7 +65,7 @@ async function connect(port) {
   try {
     targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
   } catch {
-    throw new Error(`Quantm is not listening on 127.0.0.1:${port}. Quit Quantm, then start it with: QUANTM_DEBUG_PORT=${port} /opt/Quantm/quantm`);
+    throw new Error(`Quantm is not listening on 127.0.0.1:${port}. Quit Quantm, then start it with: env -u CHROME_DESKTOP QUANTM_DEBUG_PORT=${port} /opt/Quantm/quantm`);
   }
   const page = pickPage(targets);
   if (!page) throw new Error('No Quantm window found among the DevTools targets');
