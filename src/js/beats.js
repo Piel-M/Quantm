@@ -461,9 +461,14 @@ export function attackOnset(mid, high, frameRate = FRAME_RATE) {
  * Returns { leadSec, confidence, correlation } or null when either deck lacks clear kicks.
  */
 export function measureKickLead(pairs, periodSec, frameRate = FRAME_RATE, maxLagSec = 0.24) {
-  const r = resampleSamples(pairs, ['a', 'b'], periodSec, frameRate);
+  return measureEnergyLead(pairs, 'a', 'b', periodSec, frameRate, maxLagSec);
+}
+
+/** measureKickLead() on any pair of energy fields, e.g. `af` / `bf` = each deck's full-band level (ROADMAP H2.12 'rms'). */
+export function measureEnergyLead(pairs, keyA, keyB, periodSec, frameRate = FRAME_RATE, maxLagSec = 0.24) {
+  const r = resampleSamples(pairs, [keyA, keyB], periodSec, frameRate);
   if (!r) return null;
-  return leadFromOnsets(onsetStrength(r.values.a, frameRate), onsetStrength(r.values.b, frameRate), r.length, periodSec, frameRate, maxLagSec);
+  return leadFromOnsets(onsetStrength(r.values[keyA], frameRate), onsetStrength(r.values[keyB], frameRate), r.length, periodSec, frameRate, maxLagSec);
 }
 
 /**

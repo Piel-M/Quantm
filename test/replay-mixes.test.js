@@ -67,7 +67,7 @@ test('Player.captureReplay + flushReplay write a fiche that the replay bench can
   assert.equal(p.replayCapture, null, 'capture cleared after flush');
 });
 
-test('replay bench uses the kick attacks when a v2 fiche carries mids and highs', () => {
+test('replay bench replays the kick attacks when a v2 fiche carries mids and highs', () => {
   const P = 60 / 180;
   const win = (clickSec, bassLag, from, to) => {
     const rate = 100, low = [], mid = [], high = [];
@@ -82,7 +82,7 @@ test('replay bench uses the kick attacks when a v2 fiche carries mids and highs'
   const kaInput = { startOut: 120, startIn: 30, spanSec: 30, nominalRatio: 1, beatPeriodOut: P, maxRatioDelta: 0.035 };
   const fiche = { v: 2, out: { grid: { period: P } }, in: { grid: { period: P } }, kaInput, ka: null, kaSkip: {}, decOff: null,
     bandsOut: win(0, 0.02, 117, 153), bandsIn: win(0.04, 0.15, 27, 65), preIn: null, lock: [] };
-  const res = replayFiche(fiche);
+  const res = replayFiche(fiche, { signal: 'attack' });
   assert.equal(res.ka.signal, 'attack');
   assert.ok(Math.abs(res.ka.shiftInSec - 0.04) <= 0.012, `clicks aligned (+40 ms, got ${(res.ka.shiftInSec * 1000).toFixed(0)} ms)`);
 });

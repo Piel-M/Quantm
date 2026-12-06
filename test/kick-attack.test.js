@@ -25,11 +25,11 @@ function trackBands(clickSec, bassLagSec, dur = 90) {
   return { rate: RATE, duration: dur, low, mid, high };
 }
 
-test('attack aligner lands the clicks together when the bass comes back 150 ms after B\'s kick (Kaika case)', () => {
+test('attack signal (signal: \'attack\') lands the clicks together when the bass comes back 150 ms after B\'s kick (Kaika case)', () => {
   const bandsOut = trackBands(0, 0.02);          // A: bass right on the kick
   const bandsIn = trackBands(0.04, 0.15);         // B: click 40 ms after the grid, bass 150 ms after its click
   const opts = { startOut: 10, startIn: 0, spanSec: 32, nominalRatio: 1, beatPeriodOut: P, maxRatioDelta: 0.035 };
-  const res = alignTransitionKicks(bandsOut, bandsIn, opts);
+  const res = alignTransitionKicks(bandsOut, bandsIn, { ...opts, signal: 'attack' });
   assert.ok(res, 'aligner succeeds');
   assert.equal(res.signal, 'attack');
   assert.ok(Math.abs(res.shiftInSec - 0.04) <= 0.012, `B's click found at +40 ms (got ${(res.shiftInSec * 1000).toFixed(0)} ms)`);
@@ -41,13 +41,13 @@ test('attack aligner lands the clicks together when the bass comes back 150 ms a
   assert.ok(Math.abs(wrap(old.shiftInSec - 0.04)) > 0.09, `low band misaligns the clicks (${(wrap(old.shiftInSec - 0.04) * 1000).toFixed(0)} ms)`);
 });
 
-test('grid phase refines onto the click, not onto the bass', () => {
+test('grid phase refines onto the click with signal \'attack\', onto the low band with \'low\'', () => {
   const bands = trackBands(0.05, 0.15);
   const grid = { bpm: BPM, period: P, offset: 0, downbeat: 0 };
-  const refined = refineGridOffsetToKicks(grid, bands, { centerSec: 40, spanSec: 30 });
+  const refined = refineGridOffsetToKicks(grid, bands, { centerSec: 40, spanSec: 30, signal: 'attack' });
   const ph = ((refined.offset % P) + P) % P;
   assert.ok(Math.abs(ph - 0.05) <= 0.008, `grid beat on the click at 50 ms (got ${(ph * 1000).toFixed(1)} ms)`);
-  const lowOnly = refineGridOffsetToKicks(grid, { rate: RATE, duration: 90, low: bands.low }, { centerSec: 40, spanSec: 30 });
+  const lowOnly = refineGridOffsetToKicks(grid, bands, { centerSec: 40, spanSec: 30, signal: 'low' });
   const phLow = ((lowOnly.offset % P) + P) % P;
   assert.ok(Math.abs(phLow - 0.05) > 0.09, `without mid/high bands the low band lands on the bass (${(phLow * 1000).toFixed(0)} ms)`);
 });

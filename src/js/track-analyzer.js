@@ -468,7 +468,32 @@ export function attackEnvelope(bands, i0, i1) {
   return out;
 }
 
-export function refineGridOffsetToKicks(grid, bands, { centerSec = null, spanSec = 40 } = {}) {
+/**
+ * Full-band level rise weights for frames i0..i1 (`signal: 'rms'`, ROADMAP H1.9/H2.12), or null without the rms band:
+ * the kick is usually the loudest event of each beat. Same rise detector as the < 200 Hz band.
+ */
+export function levelEnvelope(bands, i0, i1) {
+  const rms = bands?.rms;
+  if (!rms?.length) return null;
+  const from = Math.max(3, i0), to = Math.min(rms.length - 1, i1);
+  const out = new Float32Array(Math.max(0, i1 - i0 + 1));
+  for (let i = from; i <= to; i++) {
+    const v = rms[i];
+    if (v < 30) continue;
+    const rise = v - Math.min(rms[i - 1], rms[i - 2], rms[i - 3]);
+    if (rise >= 8) out[i - i0] = rise * (0.35 + 0.65 * (v / 255));
+  }
+  return out;
+}
+
+/** Kick onset weights for `signal` ('attack' | 'rms'), or null when the bands lack what it needs (callers use the low band). */
+function kickEnvelope(bands, i0, i1, signal) {
+  if (signal === 'attack') return attackEnvelope(bands, i0, i1);
+  if (signal === 'rms') return levelEnvelope(bands, i0, i1);
+  return null;
+}
+
+export function refineGridOffsetToKicks(grid, bands, { centerSec = null, spanSec = 40, signal = 'low' } = {}) {
   if (!grid || !(grid.period > 0) || !bands?.low?.length || !(bands.rate > 0)) return grid;
   const low = bands.low;
   const rate = bands.rate;
@@ -489,8 +514,8 @@ export function refineGridOffsetToKicks(grid, bands, { centerSec = null, spanSec
   const kerHalf = 5; // +-5 ms triangular kernel absorbs 10 ms bin quantization cleanly
   let onsetEnergy = 0;
   let peakHits = 0;
-  // seamless28 (H1.9): phase on the kick's click (mids + highs), the low band only when those bands are missing
-  const attack = attackEnvelope(bands, i0, i1);
+  // `signal` (dj-tuning.js): 'low' = < 200 Hz rises; 'attack' / 'rms' when the bands carry them, else 'low'
+  const attack = kickEnvelope(bands, i0, i1, signal);
 
   for (let i = i0; i <= i1; i++) {
     let w;
@@ -601,6 +626,7 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   minRatioHitRate = 0.45,
   weakMaxRatioDelta = 0.0015,
   selfTempoAgree = 0.0025,
+  signal = 'low',
   diag = null
 } = {}) {
   const fail = (reason, extra = null) => {
@@ -631,9 +657,12 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   const a1 = Math.min(lowA.length - 2, Math.ceil((startOut + effSpan) * rateOut));
   if (a1 - a0 < 200) return fail('short-out-window');
 
-  // seamless28 (H1.9): both decks on the kick's click (mids + highs) when both have those bands, else both on < 200 Hz
-  const useAttack = !!(bandsOut.mid?.length && bandsOut.high?.length && bandsIn.mid?.length && bandsIn.high?.length);
-  const onsetA = useAttack ? attackEnvelope(bandsOut, a0, a1) : new Float32Array(a1 - a0 + 1);
+  // `signal` (dj-tuning.js, ROADMAP H1.9/H2.12): both decks on the same kick event, 'low' when either deck lacks its bands
+  const envA = signal === 'low' ? null : kickEnvelope(bandsOut, a0, a1, signal);
+  const envB = envA ? kickEnvelope(bandsIn, 0, 0, signal) : null;
+  const usedSignal = envA && envB ? signal : 'low';
+  const useAttack = usedSignal !== 'low';
+  const onsetA = useAttack ? envA : new Float32Array(a1 - a0 + 1);
   for (let i = a0; i <= a1 && !useAttack; i++) {
     const v = lowA[i];
     if (v < 36) continue;
@@ -669,7 +698,7 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   const lenB = b1 - b0 + 1;
   if (lenB < 200) return fail('short-in-window');
 
-  const rawB = useAttack ? attackEnvelope(bandsIn, b0, b1) : new Float32Array(lenB);
+  const rawB = useAttack ? kickEnvelope(bandsIn, b0, b1, usedSignal) : new Float32Array(lenB);
   for (let i = b0; i <= b1 && !useAttack; i++) {
     const v = lowB[i];
     if (v < 36) continue;
@@ -865,7 +894,7 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
     rejectedRatioDelta: ratioLocked ? first.dRatio : null,
     ratioConfirmed: !!selfTempo?.agrees,
     selfTempo,
-    signal: useAttack ? 'attack' : 'low',
+    signal: usedSignal,
     spanSec: effSpan
   };
 }

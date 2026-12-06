@@ -12,6 +12,15 @@
 import * as beats from './beats.js';
 import { ChromaAccumulator, estimateKey } from './keys.js';
 import { bridgeRatesAt, computePhaseResnap, glideDuration, hermiteGlide, smootherstep, findCalmWindow, GLIDE_PROFILES, normalizeGlideProfile, DEFAULT_GLIDE_PROFILE } from './beatmatch.js';
+import { djTuning } from './dj-tuning.js';
+
+/** Live kick lead between the decks on the kick event chosen in dj-tuning.js; falls back to < 180 Hz when a deck lacks it. */
+export function measureLeadFor(signal, slice, beatSec) {
+  const last = slice.at(-1);
+  if (signal === 'attack' && Number.isFinite(last?.am) && Number.isFinite(last?.bm)) return beats.measureAttackLead(slice, beatSec);
+  if (signal === 'rms' && Number.isFinite(last?.af) && Number.isFinite(last?.bf)) return beats.measureEnergyLead(slice, 'af', 'bf', beatSec);
+  return beats.measureKickLead(slice, beatSec);
+}
 
 const POLL_MS = 10;
 const KEEP_SECONDS = 40;          // how much of each deck's recent playing is kept for analysis
@@ -612,7 +621,7 @@ export class BeatLock {
     const ahead = beats.phaseError(match.gridOut, spkOut, match.gridIn, spkIn);
     const outRate = outgoing.playbackRate || 1;
     const gridRaw = Number.isFinite(ahead) ? ahead * match.gridOut.period / outRate : 0;
-    list.push({ t, a: eA.low, b: eB.low, am: eA.attackMid, ah: eA.attackHigh, bm: eB.attackMid, bh: eB.attackHigh, gridRaw, tA: spkOut, tB: spkIn });
+    list.push({ t, a: eA.low, b: eB.low, af: eA.full, bf: eB.full, am: eA.attackMid, ah: eA.attackHigh, bm: eB.attackMid, bh: eB.attackHigh, gridRaw, tA: spkOut, tB: spkIn });
     const cutoff = t - AUDIO_RING_SEC;
     if (list[0].t < cutoff - 0.5) {
       const keep = list.findIndex(s => s.t >= cutoff);
@@ -933,9 +942,8 @@ export class BeatLock {
         const winSec = inPrelock ? 2.0 : 2.2;
         const winStart = this.audioSamples.at(-1).t - winSec;
         const slice = this.audioSamples[0].t >= winStart ? this.audioSamples : this.audioSamples.filter(s => s.t >= winStart);
-        // seamless28 (H1.9): measure the kick ATTACKS (mids x highs) when both decks report them, else < 180 Hz
-        const attacks = Number.isFinite(slice.at(-1)?.am) && Number.isFinite(slice.at(-1)?.bm);
-        const res = attacks ? beats.measureAttackLead(slice, beatSec) : beats.measureKickLead(slice, beatSec);
+        // kick event per dj-tuning.js (ROADMAP H1.9/H2.12): < 180 Hz, mid x high attacks, or full-band level
+        const res = measureLeadFor(djTuning.kickSignal, slice, beatSec);
         if (res && res.confidence >= 0.40) {
           // Off-beat / pumping-bass rejection: once kicks are locked (|audioLeadMs| < 25 ms), a sudden
           // >= 32%-beat jump (~112-175 ms at 170 BPM) is almost always an off-beat bassline or fill!

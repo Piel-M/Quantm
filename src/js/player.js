@@ -23,6 +23,7 @@ import * as lab from './lab.js';
 import { genreTransition, mellowHint, doubleDropPlan, quickCutOptions, QUICK_CUT_BEATS, FILTER_MAX_SECONDS, FILTER_OPEN, lowpassHz, styleName } from './transitions.js';
 import { licenseXhrSetup } from './drm.js';
 import { isExternal, isAudius, isBandcamp, sourceLabel, audiusStreamUrl } from './sources.js';
+import { djTuning } from './dj-tuning.js';
 import { analyzeStream, refineGridOffsetToKicks, detectDropsFromBands, alignTransitionKicks, measureDecodeOffset } from './track-analyzer.js';
 import { getCachedAnalysis, getCachedAnalyses, putCachedAnalysis } from './analysis-cache.js';
 
@@ -1210,8 +1211,8 @@ class Player extends Emitter {
       mixInSec != null && mixInSec > 0 && mixInSec <= PRECUE_LEAD_SEC && (!pre || pre.done || !!gridIn)
       ? (() => {
         const baseStart = pre?.staged ?? pre?.startAt ?? this.autoStartAt(trackIn, cuesIn?.in || 0);
-        const localGridOut = gridOut && analysisOut?.bands ? refineGridOffsetToKicks(gridOut, analysisOut.bands, { centerSec: this.mixAt.at + 8, spanSec: 32 }) : gridOut;
-        const localGridIn = gridIn && analysisIn?.bands ? refineGridOffsetToKicks(gridIn, analysisIn.bands, { centerSec: baseStart + 12, spanSec: 32 }) : gridIn;
+        const localGridOut = gridOut && analysisOut?.bands ? refineGridOffsetToKicks(gridOut, analysisOut.bands, { centerSec: this.mixAt.at + 8, spanSec: 32, signal: djTuning.kickSignal }) : gridOut;
+        const localGridIn = gridIn && analysisIn?.bands ? refineGridOffsetToKicks(gridIn, analysisIn.bands, { centerSec: baseStart + 12, spanSec: 32, signal: djTuning.kickSignal }) : gridIn;
         return computePreCueState({
           outTime: audioOut?.currentTime || 0,
           mixAt: this.mixAt.at,
@@ -1571,18 +1572,20 @@ class Player extends Emitter {
         const i1 = Math.min(bands.low.length, Math.ceil(toSec * r));
         const part = arr => Array.from(arr.subarray ? arr.subarray(i0, i1) : arr.slice(i0, i1));
         const w = { rate: r, origin: i0 / r, low: part(bands.low) };
-        // fiche v2 (seamless28): mids and highs too, so the bench replays the kick-attack alignment (H1.9)
+        // fiche v2 (seamless28): mids and highs too, v3 (seamless29): full-band level; the bench replays any kick signal (H1.9, H2.12)
         if (bands.mid?.length === bands.low.length && bands.high?.length === bands.low.length) {
           w.mid = part(bands.mid);
           w.high = part(bands.high);
         }
+        if (bands.rms?.length === bands.low.length) w.rms = part(bands.rms);
         return w;
       };
       const spanIn = kaInput.spanSec * kaInput.nominalRatio * 1.04;
       const round = (v, d = 1000) => Math.round(v * d) / d;
       this.replayCapture = {
-        v: 2,
+        v: 3,
         at: new Date().toISOString(),
+        tuning: { ...djTuning },
         out: { id: from.id, title: from.title || '', bpm: match.gridOut?.bpm || null, grid: match.gridOut || null },
         in: { id: track.id, title: track.title || '', bpm: match.gridIn?.bpm || null, grid: match.gridIn || null },
         kaInput,
@@ -3861,10 +3864,10 @@ class Player extends Emitter {
       // Locally refine both beatgrid offsets directly onto the actual 100 Hz kick attacks in the transition zone
       // so kicks start superposed to < 5 ms even if a track drifted slightly over 4-5 minutes!
       if (gridOut && analysisOut?.bands?.low?.length) {
-        gridOut = refineGridOffsetToKicks(gridOut, analysisOut.bands, { centerSec: audio.currentTime + Math.min(14, seconds * 0.5), spanSec: 36 });
+        gridOut = refineGridOffsetToKicks(gridOut, analysisOut.bands, { centerSec: audio.currentTime + Math.min(14, seconds * 0.5), spanSec: 36, signal: djTuning.kickSignal });
       }
       if (gridIn && analysisIn?.bands?.low?.length) {
-        gridIn = refineGridOffsetToKicks(gridIn, analysisIn.bands, { centerSec: startAt + Math.min(16, seconds * 0.5), spanSec: 36 });
+        gridIn = refineGridOffsetToKicks(gridIn, analysisIn.bands, { centerSec: startAt + Math.min(16, seconds * 0.5), spanSec: 36, signal: djTuning.kickSignal });
       }
       // Normalize half-time cached grids (e.g. 91.4 BPM Tekno cached under old 180 BPM ceiling) onto the
       // true fast-kick octave when the partner track is clearly at double-time (~180 BPM), so BeatLock
@@ -4114,7 +4117,7 @@ class Player extends Emitter {
           beatPeriodOut: match.gridOut.period,
           maxRatioDelta: 0.035
         };
-        const ka = alignTransitionKicks(bandsOut, bandsIn, { ...kaInput, diag: kaDiag });
+        const ka = alignTransitionKicks(bandsOut, bandsIn, { ...kaInput, signal: djTuning.kickSignal, diag: kaDiag });
         this.captureReplay({ from, track, bandsOut, bandsIn, kaInput, ka, kaDiag, decOffOut, decOffIn, decSrc, match, pre });
         if (ka) {
           const tBMatch = Math.max(0, alignedLaunch + ka.shiftInSec);

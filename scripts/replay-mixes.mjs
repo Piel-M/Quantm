@@ -6,6 +6,7 @@
 //   node scripts/replay-mixes.mjs                 # every fiche in the default folder
 //   node scripts/replay-mixes.mjs <dir|file...>   # given folders / fiches
 //   node scripts/replay-mixes.mjs --last 10       # newest 10 fiches
+//   node scripts/replay-mixes.mjs --signal rms    # replay with another kick event (low | attack | rms, dj-tuning.js)
 //
 // Flags after the ratio: L = ratio locked, C = ratio confirmed by both decks' own kick tempos, A = kick-attack alignment
 // (fiches v2 carry mids and highs; v1 fiches replay on the < 200 Hz band only).
@@ -15,6 +16,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { alignTransitionKicks, measureDecodeOffset } from '../src/js/track-analyzer.js';
+import { djTuning, KICK_SIGNALS } from '../src/js/dj-tuning.js';
 
 export const DEFAULT_DIR = path.join(os.homedir(), '.config', 'Quantm', 'logs', 'dj-replay');
 
@@ -27,11 +29,15 @@ function windowBands(w) {
     bands.mid = Uint8Array.from(w.mid);
     bands.high = Uint8Array.from(w.high);
   }
+  if (w.rms?.length === w.low.length) bands.rms = Uint8Array.from(w.rms);
   return { bands, origin: w.origin };
 }
 
-/** Re-run the current aligner (and decoder-offset measurement when the preroll was captured) on one fiche. */
-export function replayFiche(fiche) {
+/**
+ * Re-run the current aligner (and decoder-offset measurement when the preroll was captured) on one fiche.
+ * `signal`: kick event to align ('low' | 'attack' | 'rms', dj-tuning.js); default the engine's shipped default.
+ */
+export function replayFiche(fiche, { signal = djTuning.kickSignal } = {}) {
   const out = windowBands(fiche.bandsOut);
   const inn = windowBands(fiche.bandsIn);
   const input = fiche.kaInput;
@@ -40,6 +46,7 @@ export function replayFiche(fiche) {
     ...input,
     startOut: input.startOut - out.origin,
     startIn: input.startIn - inn.origin,
+    signal,
     diag
   });
   let decIn = null;
@@ -81,9 +88,14 @@ function listFiches(args) {
 
 function main(argv) {
   let last = 0;
+  let signal = djTuning.kickSignal;
   const args = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--last') last = Number(argv[++i]) || 0;
+    else if (argv[i] === '--signal') {
+      signal = argv[++i];
+      if (!KICK_SIGNALS.includes(signal)) { console.log(`--signal must be one of ${KICK_SIGNALS.join(', ')}`); return; }
+    }
     else args.push(argv[i]);
   }
   let files = listFiches(args);
@@ -97,7 +109,7 @@ function main(argv) {
   for (const file of files) {
     let fiche;
     try { fiche = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { console.log(`${path.basename(file)}: unreadable`); continue; }
-    const now = replayFiche(fiche);
+    const now = replayFiche(fiche, { signal });
     const played = kaText(fiche.ka) || `skip ${fiche.kaSkip?.reason || '?'}`;
     const replayed = kaText(now.ka) || `skip ${now.skip}`;
     if (played !== replayed) changed++;

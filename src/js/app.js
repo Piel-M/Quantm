@@ -5,6 +5,7 @@ import { settings } from './store.js';
 import { icon } from './icons.js';
 import { store } from './store.js';
 import { player } from './player.js';
+import { djTuning, setDjTuning } from './dj-tuning.js';
 import { offline } from './offline.js';
 import { probeDrm, retryDrmProbe } from './drm.js';
 import { applyTheme } from './theme.js';
@@ -26,7 +27,7 @@ import { statusDecision, errorDecision, KEEP_SCREENS } from './boot-decision.js'
 
 bindServices(store, player, api);
 // live test mode (QUANTM_DEBUG_PORT): scripts/quantm-live.mjs reads the player through this handle
-if (window.native?.debug) window.__quantm = { player, settings };
+if (window.native?.debug) window.__quantm = { player, settings, tuning: { get: () => ({ ...djTuning }), set: setDjTuning } };
 applyTheme();
 
 const views = {
