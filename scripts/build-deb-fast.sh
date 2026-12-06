@@ -49,7 +49,7 @@ rm -rf "$res/app.asar" "$res/app.asar.unpacked"
 npx --yes @electron/asar pack "$work/app" "$res/app.asar" --unpack-dir "node_modules/koffi"
 # updates come from the fork (docs/ROADMAP.md §0)
 [ -f "$res/app-update.yml" ] && sed -i 's/^owner: .*/owner: Piel-M/' "$res/app-update.yml"
-for sym in captureReplay decodeOffsetPrior ratioLocked kickTempoDelta quantm-debug "Piel-M/Quantm" "\"version\": \"$version\""; do
+for sym in captureReplay decodeOffsetPrior ratioLocked kickTempoDelta quantm-debug measureAttackLead attackEnvelope "Piel-M/Quantm" "\"version\": \"$version\""; do
   grep -a -q -- "$sym" "$res/app.asar" || { echo "Symbole absent de app.asar : $sym"; exit 1; }
 done
 chmod 4755 "$root/opt/Quantm/chrome-sandbox"

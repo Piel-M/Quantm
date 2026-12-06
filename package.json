@@ -1,7 +1,7 @@
 {
   "name": "quantm",
   "productName": "Quantm",
-  "version": "1.3.0-seamless.27",
+  "version": "1.3.0-seamless.28",
   "description": "Quantm",
   "main": "main.js",
   "scripts": {
