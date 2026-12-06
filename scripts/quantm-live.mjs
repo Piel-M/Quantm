@@ -60,7 +60,7 @@ export function formatLine(s, at = new Date()) {
     ` snaps=${l.snaps} max=${l.maxAudioMs}ms rates ${l.rateOut}/${l.rateIn}`;
 }
 
-async function connect(port) {
+export async function connect(port) {
   let targets;
   try {
     targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
