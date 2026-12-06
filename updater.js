@@ -9,8 +9,13 @@ const { app, net, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
-const RELEASES_PAGE = 'https://github.com/quantm-app/Quantm/releases/latest';
-const LATEST_API = 'https://api.github.com/repos/quantm-app/Quantm/releases/latest';
+const { newer } = require('./version-compare');
+
+// Quantm Seamless DJ is a personal fork (docs/ROADMAP.md §0): updates come from the fork's releases,
+// never from quantm-app/Quantm, whose builds would replace Seamless DJ.
+const UPDATE_REPO = 'Piel-M/Quantm';
+const RELEASES_PAGE = `https://github.com/${UPDATE_REPO}/releases/latest`;
+const LATEST_API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`;
 const FIRST_CHECK = 15 * 1000;
 const CHECK_EVERY = 6 * 60 * 60 * 1000;
 
@@ -45,16 +50,6 @@ function friendly(error) {
 function notesText(notes) {
   const text = Array.isArray(notes) ? notes.map(n => n.note || '').join('\n') : String(notes || '');
   return text.replace(/<[^>]+>/g, '').replace(/\n{3,}/g, '\n\n').trim().slice(0, 4000);
-}
-
-/** true when version a is newer than b (x.y.z) */
-function newer(a, b) {
-  const pa = String(a).split('.').map(n => parseInt(n, 10) || 0);
-  const pb = String(b).split('.').map(n => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
-    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
-  }
-  return false;
 }
 
 function setupAutoUpdater() {
@@ -93,6 +88,8 @@ async function checkGitHub() {
       headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Quantm' },
       signal: AbortSignal.timeout(15000)
     });
+    // 404: the fork has no published release yet, so nothing newer exists
+    if (response.status === 404) { set({ status: 'current', version: null }); return; }
     if (!response.ok) throw new Error('GitHub answered ' + response.status);
     const release = await response.json();
     const latest = String(release.tag_name || '').replace(/^v/, '');

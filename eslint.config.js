@@ -29,7 +29,7 @@ module.exports = [
     languageOptions: { sourceType: 'module', globals: globals.worker }
   },
   {
-    files: ['main.js', 'preload.js', 'human-check.js', 'tag-page.js', 'updater.js', 'offline.js', 'crashlog.js', 'auth-store.js', 'import-sources.js', 'window-snap.js', 'discord.js', 'dj-essentia.js', 'eslint.config.js', '.github/scripts/**/*.js', 'scripts/**/*.js'],
+    files: ['main.js', 'preload.js', 'human-check.js', 'tag-page.js', 'updater.js', 'offline.js', 'crashlog.js', 'auth-store.js', 'import-sources.js', 'window-snap.js', 'discord.js', 'dj-essentia.js', 'version-compare.js', 'eslint.config.js', '.github/scripts/**/*.js', 'scripts/**/*.js'],
     languageOptions: { sourceType: 'commonjs', globals: globals.node }
   },
   {

@@ -38,6 +38,7 @@
       "window-snap.js",
       "discord.js",
       "dj-essentia.js",
+      "version-compare.js",
       "src/**/*",
       "build/icon.png",
       "LICENSE"
@@ -113,10 +114,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/quantm-app/Quantm.git"
+    "url": "https://github.com/Piel-M/Quantm.git"
   },
-  "homepage": "https://github.com/quantm-app/Quantm",
+  "homepage": "https://github.com/Piel-M/Quantm",
   "bugs": {
-    "url": "https://github.com/quantm-app/Quantm/issues"
+    "url": "https://github.com/Piel-M/Quantm/issues"
   }
 }
