@@ -1412,6 +1412,7 @@ handle('lab:recipes', () => {
 // Rolling Seamless DJ diagnostic log (~/.config/Quantm/logs/dj-mix.log, capped at 200 KB) so kick-lock
 // offsets, hard snaps, and Smart Match decisions can be inspected directly from disk.
 const DJ_LOG_MAX_BYTES = 200 * 1024;
+let djLogSessionWritten = false;
 function appendDjMixLog(line) {
   try {
     const dir = crashlog.folder();
@@ -1420,9 +1421,16 @@ function appendDjMixLog(line) {
     try {
       if (fs.statSync(file).size > DJ_LOG_MAX_BYTES) fs.renameSync(file, file + '.old');
     } catch { /* file does not exist yet */ }
-    const clean = String(line ?? '').replace(/[\r\n]+/g, ' ').slice(0, 500);
+    let clean = String(line ?? '').replace(/[\r\n]+/g, ' ').slice(0, 500);
     if (!clean) return;
-    fs.appendFileSync(file, `[${new Date().toISOString()}] ${clean}\n`, 'utf8');
+    // Every log line can be attributed to the build that wrote it (scripts/mixlog-stats.sh groups by build)
+    if (clean.startsWith('START ')) clean += ` | build=${app.getVersion()}`;
+    const stamp = `[${new Date().toISOString()}] `;
+    if (!djLogSessionWritten) {
+      djLogSessionWritten = true;
+      fs.appendFileSync(file, `${stamp}SESSION build=${app.getVersion()} electron=${process.versions.electron}\n`, 'utf8');
+    }
+    fs.appendFileSync(file, `${stamp}${clean}\n`, 'utf8');
   } catch { /* disk full / read-only: never disturb playback */ }
 }
 

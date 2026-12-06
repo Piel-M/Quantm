@@ -137,11 +137,11 @@ class Player extends Emitter {
           this.cancelSmartOrganize();
           if (this.fading && (this.fading.style === 'dropcut' || this.fading.genre === 'beatmatch')) {
             this.cutFade();
-            this.stopLock();
+            this.stopLock('automix-off');
           } else if (this.fading) {
             this.breakSpecialFade('Auto mix was turned off');
           } else if (this.lock || this.tempoRelease) {
-            this.stopLock();
+            this.stopLock('automix-off');
           }
           if (this.prepared) {
             this.dropPreroll(this.prepared);
@@ -157,7 +157,7 @@ class Player extends Emitter {
           return;
         }
         if (this.fading?.style === 'dropcut') {
-          this.cutFade(); this.stopLock();
+          this.cutFade(); this.stopLock('dropcut-cut');
         } else {
           this.breakSpecialFade('the mix settings changed');
         }
@@ -294,7 +294,7 @@ class Player extends Emitter {
       if (this.deck === deck && this.mixOutcome?.mixEnd != null) this.clearMixOutcome();
       if (this.fading?.dropScheduled && (this.fading.incoming === deck || this.fading.outgoing === deck)) {
         this.cutFade();
-        this.stopLock();
+        this.stopLock('seek');
       }
       // a delay tail cannot be rewound: a seek ends an echo-out on the spot
       if (this.fading?.echoScheduled && (this.fading.incoming === deck || this.fading.outgoing === deck)) this.cutFade();
@@ -693,7 +693,7 @@ class Player extends Emitter {
     const loadId = ++this.loadId;
     this.mixNowPending = null;
     this.cutFade();
-    this.stopLock();
+    this.stopLock('new-song');
     if (this.mixOutcome && this.mixOutcome.trackId !== track.id) { clearTimeout(this.mixOutcome.timer); this.mixOutcome = null; }
     this.dropPreroll(this.prepared);
     this.decks.forEach(deck => { this.stopListening(deck.audio); this.beats.unwatch(deck.audio); });
@@ -853,7 +853,7 @@ class Player extends Emitter {
     if (this.fading?.incoming !== deck) return;
     this.clearMixOutcome();
     this.cutFade();
-    this.stopLock();
+    this.stopLock('skip-into-incoming');
     this.stopListening(deck.audio);
     this.beats.unwatch(deck.audio);
   }
@@ -4010,7 +4010,7 @@ class Player extends Emitter {
     fading.onPlaying = () => { if (this.fading === fading) this.beginFade(); };
     incoming.audio.addEventListener('playing', fading.onPlaying, { once: true });
     // Keep the outgoing rate fixed through the build, including a previous mix's tempo glide or Master BPM Lock.
-    this.stopLock();
+    this.stopLock('new-mix');
     const outRateStart = match?.outStart != null ? this.rate * match.outStart : this.rate;
     if (dropcut) audio.playbackRate = rate;
     else if (match) audio.playbackRate = outRateStart;
@@ -4383,7 +4383,7 @@ class Player extends Emitter {
     f.startedAt = null;
     f.progress = 0;
     clearTimeout(f.timer);
-    this.stopLock();
+    this.stopLock('incoming-stalled');
     norm.setFade(f.incoming.audio, 0);
     norm.holdBass(f.incoming.audio, true, f.bass ? 0 : null, f.bassWidth, f.bassOpts);
     norm.holdBass(out, false, f.bass ? 0 : null, f.bassWidth, f.bassOpts);
@@ -4546,7 +4546,7 @@ class Player extends Emitter {
     if (f.onPlaying) f.incoming.audio.removeEventListener('playing', f.onPlaying);
     // This emergency blend didn't use the sampled blend parameters or complete a drop cut.
     this.clearMixOutcome();
-    this.stopLock();
+    this.stopLock('emergency-blend');
     this.applySpeed(f.incoming.audio);
     this.normalizer.clearDropCut(f.outgoing.audio);
     this.normalizer.setFade(f.incoming.audio, 0);
@@ -4554,7 +4554,7 @@ class Player extends Emitter {
     if (f.incoming.audio.paused || f.incoming.audio.readyState < 3) {
       // Keep the playing deck when the silent pre-roll stalls. Retry this pair as a blend.
       this.fading = null;
-      this.stopLock();
+      this.stopLock('preroll-stalled');
       this.stopListening(f.incoming.audio);
       this.releaseDeck(f.incoming);
       this.beats.unwatch(f.incoming.audio);
@@ -4733,7 +4733,13 @@ class Player extends Emitter {
   }
 
   /** Drop Auto mix's beat lock straight away (a skip or a new song) */
-  stopLock() {
+  stopLock(cause = 'stop') {
+    const lock = this.lock;
+    // A running mix lock that never reached releaseLock() (no END mix line): trace why in dj-mix.log
+    if (lock) {
+      const elapsed = Number.isFinite(lock.startedAt) ? ((performance.now() - lock.startedAt) / 1000).toFixed(1) : '?';
+      this.writeDjLog(`ABORT mix | cause=${cause} t=${elapsed}s snaps=${lock.hardSnapCount || 0} maxAudio=${Math.round(lock.maxObservedAudioMs || 0)}ms`);
+    }
     this.cancelMasterGlide();
     this.lock?.stop(this.rate);
     this.tempoRelease?.stop(this.rate);
