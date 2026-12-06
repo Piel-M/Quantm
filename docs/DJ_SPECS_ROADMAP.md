@@ -79,6 +79,8 @@
 
 ## 4. Roadmap priorisée
 
+> **Historique figé à seamless15.** La feuille de route suivie est désormais [`ROADMAP.md`](ROADMAP.md) (4 horizons, statuts, journal des builds). Les points non faits ci-dessous y sont repris (H3.2 à H3.6, H4.4 à H4.6).
+
 ### Immédiat (Livré dans `seamless14`)
 - [x] **P0** Correction bug Auto mix / Seamless DJ impossible à désactiver proprement (barre `DJ`, Settings réactif, nettoyage complet état `player.js`, `styleLabel` honnête).
 - [x] **P0** Correction Smart Match / `Up next` / waveforms (suppression totale des faux BPM 5 Hz, garde `prepared` vs `queue[index+1]`, garde durée `bands` 55 s, chaîne upgrade `full: true`, correction décalage `Up next` pendant `fading`).

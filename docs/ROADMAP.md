@@ -33,26 +33,26 @@ Statuts : `Fait` · `En cours` · `À faire` · `À valider à l'oreille` · `Re
 
 | # | Point | Statut |
 | --- | --- | --- |
-| H1.1 | Garde-fou ratio `alignTransitionKicks` : si étendue des kicks appariés `< 14 s` ou taux de hits `< 0,45`, ratio borné à ±0,15 % et seule la phase est optimisée | À faire |
-| H1.2 | `decOffB` : ne garder `pre.kickSamples` que s'ils contiennent de vrais kicks ; recalibrage live du deck entrant après l'entrée des kicks | À faire |
-| H1.3 | Logs : build dans `START`, ligne `ABORT mix`, `span`/`hitRate` dans `KICK-ALIGN` | À faire |
-| H1.4 | Écoute : 10 transitions 165–185 BPM dont 3 intros sans kick. Sortie : ≥ 7/10 sans snap, maxAudio médian ≤ 30 ms | À valider à l'oreille |
-| H1.5 | Invariants (§6) intacts : tests + relecture | À faire |
+| H1.1 | Garde-fou ratio `alignTransitionKicks` : si étendue des kicks appariés `< 14 s` ou taux de hits `< 0,45`, ratio borné à ±0,15 % et seule la phase est optimisée (`test/kick-align.test.js` : sans garde-fou −1,44 % sur un paquet de 8 s, avec : ratio conservé) | Fait (seamless26) · À valider à l'oreille |
+| H1.2 | `decOffB` : calibrage sur tout ce que le pré-roll a entendu (intro ou sonde avant), et à défaut médiane des dernières mesures (prior) au lieu de +0 ms ; source loguée `decOff=…(m/p/n)` (`test/decode-offset.test.js`) | Fait (seamless26) · À valider à l'oreille |
+| H1.3 | Logs : `build=` dans `START` + ligne `SESSION`, ligne `ABORT mix \| cause=…`, `hitSpan`/`ratioLocked` dans `KICK-ALIGN` | Fait (seamless26) |
+| H1.4 | Écoute : 10 transitions 165–185 BPM dont 3 intros sans kick. Sortie : ≥ 7/10 sans snap, maxAudio médian ≤ 30 ms. Mesure : `scripts/mixlog-stats.sh` + `node scripts/replay-mixes.mjs` | En attente du retour d'écoute seamless26 |
+| H1.5 | Invariants (§7) intacts : tests + relecture (`automix.js`, `normalizer.js`, `beatmatch.js` non modifiés) | Fait (seamless26) |
 
 ## 3. Horizon 2 — Court terme : bases solides
 
 | # | Point | Statut |
 | --- | --- | --- |
-| H2.1 | Banc de rejeu : capture auto d'une fiche par transition (`dj-replay/*.json`) + `scripts/replay-mixes.js` | À faire |
-| H2.2 | Indicateurs par build : `scripts/mixlog-stats.sh` | À faire |
+| H2.1 | Banc de rejeu : capture auto d'une fiche par transition (`~/.config/Quantm/logs/dj-replay/*.json`, 300 max) + `scripts/replay-mixes.mjs` (rejoue l'aligneur et l'offset décodeur actuels). Simulation BeatLock sur fiches réelles : à faire | Fait (seamless26) · premières fiches au prochain mix |
+| H2.2 | Indicateurs par build : `scripts/mixlog-stats.sh` | Fait |
 | H2.3 | Découper `player.js` (`seamless-transition.js`, `preroll.js`, `decode-offset.js`), sans changement de comportement | Reporté après retour seamless26 |
 | H2.4 | Tests par comportement, `beatmatch-dj.test.js` découpé, `test/dj-invariants.test.js` | Reporté après retour seamless26 |
-| H2.5 | Build reproductible : `scripts/build-deb-fast.sh`, version semver `1.3.0-seamless.N`, tag git par build | À faire |
-| H2.6 | Mise à jour auto pointée sur le fork | À faire |
-| H2.7 | CI GitHub Actions `npm run check` | À faire |
+| H2.5 | Build reproductible : `scripts/build-deb-fast.sh` (~30 s), version semver `1.3.0-seamless.N` (Debian `1.3.0~seamlessN`), tag git `seamlessN` par build (jamais `v*`, qui déclenche `release.yml`) | Fait |
+| H2.6 | Mise à jour auto pointée sur le fork (`updater.js`, `version-compare.js`, `app-update.yml` réécrit au build) | Fait |
+| H2.7 | CI GitHub Actions (`.github/workflows/ci.yml` : ESLint + `npm test`) | Fait |
 | H2.8 | Discipline : 1 sujet = 1 commit, préfixe `fix(dj):` / `feat(dj):` / `chore:` / `docs:` | En cours (permanent) |
 | H2.9 | `docs/DJ_ENGINE.md` (graphe audio, PLL, observateur, offsets, invariants) | À faire |
-| H2.10 | Suivi upstream : remote `upstream` + `scripts/check-upstream.sh` | À faire |
+| H2.10 | Suivi upstream : remote `upstream` (push désactivé) + `scripts/check-upstream.sh`, à lancer en début de chantier | Fait |
 
 ## 4. Horizon 3 — Moyen terme : fonctionnalités en cours
 
@@ -78,7 +78,16 @@ Statuts : `Fait` · `En cours` · `À faire` · `À valider à l'oreille` · `Re
 | H4.5 | Stems locaux optionnels (Demucs ONNX), coût CPU à chiffrer avant | À faire |
 | H4.6 | Moteur sans DOM réutilisable pour le portage Android (`ANDROID_PORT.md`) | À faire |
 
-## 6. Invariants du moteur (ne jamais réintroduire)
+## 6. Procédure de livraison
+
+1. `scripts/check-upstream.sh` (rattrapage upstream).
+2. Code + tests (`npm test`) + ESLint, 1 sujet = 1 commit.
+3. Version `1.3.0-seamless.N` dans `package.json` / `package-lock.json`, statuts et journal de ce document.
+4. `scripts/build-deb-fast.sh` puis `sudo dpkg -i /tmp/quantm_1.3.0~seamlessN_amd64.deb` (quitter Quantm avant).
+5. Tag `seamlessN`, push.
+6. Après écoute : `scripts/mixlog-stats.sh` et `node scripts/replay-mixes.mjs --last 20`, mesures reportées au journal.
+
+## 7. Invariants du moteur (ne jamais réintroduire)
 
 1. Ne jamais réinitialiser `this.integral` lors d'un `hardSnapAudible`.
 2. Ne jamais exécuter `resnapIfSilent()` après `audioCalibrated || audioResnapCount > 0`.
@@ -87,8 +96,9 @@ Statuts : `Fait` · `En cours` · `À faire` · `À valider à l'oreille` · `Re
 5. Ne jamais monter `minConf` de `INITIAL_SNAP_CONFIRM_MS` au-dessus de `0.48`.
 6. Ne jamais effacer `audioBiasHistory` lors d'un snap continu (seul `prevStep > 0.055` dans `tick()` purge l'OLS).
 
-## 7. Journal des versions
+## 8. Journal des versions
 
 | Build | Commit | Contenu | Mesures |
 | --- | --- | --- | --- |
 | seamless25 | `79b8a2f` | Offset HLS par deck, 1 kick/beat, snaps confirmés | 5 mixes, 60 % sans snap, maxAudio médian 54 ms |
+| seamless26 (`1.3.0-seamless.26`) | tag `seamless26` | H1.1–H1.3, banc de rejeu, stats par build, updater sur le fork, CI, build reproductible | À mesurer (écoute H1.4) |
