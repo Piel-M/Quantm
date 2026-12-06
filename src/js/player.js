@@ -84,6 +84,7 @@ class Player extends Emitter {
     this.waves = new Map();     // track id → structure guessed from SoundCloud's waveform (first plays)
     this.trackAnalyses = new Map(); // track id → offline 3-band + BPM + drop profile (track-analyzer.js)
     this.decodeOffsets = new Map(); // track id → { offsetSec, measuredAt, corr } (HTMLAudioElement vs bands.low HLS offset)
+    this.decodeOffsetHistory = [];  // last fresh measurements (any track): median = prior for tracks never measured yet
     this.analysisJobs = new Map();  // track id → in-flight offline analysis promise
     this.liveGridCache = new Map(); // track id → last confident live grid (never lose outgoing BPM on breaks)
     this.queueScanToken = 0;        // cancels stale background queue scans when queue/index changes
@@ -1016,14 +1017,14 @@ class Player extends Emitter {
    * Measure & cache the exact timeline offset (`offsetSec`, ±1 ms) between live `HTMLAudioElement` audio
    * (`hls.js` / MP3 decoder) and offline `decodeAudioData()` 100 Hz `bands.low` for `trackId`.
    */
-  decodeOffsetFor(trackId, audio, bands, { samples = null, beatPeriod = 0.4, force = false } = {}) {
+  decodeOffsetFor(trackId, audio, bands, { samples = null, beatPeriod = 0.4, force = false, delayMediaSec: samplesDelay = 0 } = {}) {
     if (!trackId) return 0;
     const cached = this.decodeOffsets.get(trackId);
     const now = Date.now();
     if (!force && cached && now - cached.measuredAt < 3500) return cached.offsetSec;
-    if (!bands?.low?.length) return cached?.offsetSec || 0;
+    if (!bands?.low?.length) return cached?.offsetSec ?? this.decodeOffsetPrior();
     let live = samples;
-    let delayMediaSec = 0;
+    let delayMediaSec = samples ? samplesDelay : 0;
     if (!live && audio && this.beats.isWatching(audio)) {
       const rate = audio.playbackRate || 1;
       live = this.beats.since(audio, (audio.currentTime || 0) - 10 * rate);
@@ -1041,13 +1042,33 @@ class Player extends Emitter {
         const firstKey = this.decodeOffsets.keys().next().value;
         if (firstKey !== trackId) this.decodeOffsets.delete(firstKey);
       }
+      this.decodeOffsetHistory.push(res.offsetSec);
+      if (this.decodeOffsetHistory.length > 24) this.decodeOffsetHistory.shift();
       return nextOffset;
     }
     if (cached) {
       cached.measuredAt = now;
       return cached.offsetSec;
     }
-    return 0;
+    return this.decodeOffsetPrior();
+  }
+
+  /**
+   * Decoder offset for a track never measured yet: median of the last fresh measurements on other tracks
+   * (seamless25 logs: outgoing decks measured -10..-13 ms while never-measured incoming decks used +0 ms).
+   */
+  decodeOffsetPrior() {
+    const h = this.decodeOffsetHistory;
+    if (!h || h.length < 2) return 0;
+    const sorted = [...h].sort((a, b) => a - b);
+    const mid = sorted.length >> 1;
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+
+  /** 'measured' (this track), 'prior' (median of other tracks) or 'none' — for dj-mix.log */
+  decodeOffsetSource(trackId) {
+    if (trackId && this.decodeOffsets.has(trackId)) return 'measured';
+    return this.decodeOffsetHistory.length >= 2 ? 'prior' : 'none';
   }
 
   /**
@@ -2881,13 +2902,18 @@ class Player extends Emitter {
     const rawPreKicks = this.beats.since(pre.deck.audio, -Infinity);
     pre.kickSamples = rawPreKicks.length >= 2 && rawPreKicks[0].t <= pre.startAt + 3
       ? rawPreKicks.map(s => ({ t: s.t, v: s.v })) : null;
+    // Decoder-offset calibration uses EVERYTHING heard (intro or forward probe), not only samples covering the
+    // blend start: a drumless intro or a probe past the start used to leave the incoming deck at +0 ms.
+    pre.calibSamples = rawPreKicks.length >= 120 ? rawPreKicks.map(s => ({ t: s.t, v: s.v })) : null;
+    pre.calibDelaySec = (this.normalizer?.getPhaseDelay?.(pre.deck.audio) || 0) * (pre.deck.audio.playbackRate || 1);
     this.beats.unwatch(pre.deck.audio);
     if (pre.deck.track !== pre.track) return;
     // Merge offline full-track analysis grid when available (more accurate than a short intro listen)
     const offlineProfile = this.trackAnalyses.get(pre.track.id);
-    if (pre.kickSamples && offlineProfile?.bands?.low?.length) {
+    if (pre.calibSamples && offlineProfile?.bands?.low?.length) {
       this.decodeOffsetFor(pre.track.id, null, offlineProfile.bands, {
-        samples: pre.kickSamples,
+        samples: pre.calibSamples,
+        delayMediaSec: pre.calibDelaySec,
         beatPeriod: offlineProfile.grid?.period || pre.grid?.period || 0.4,
         force: true
       });
@@ -4003,7 +4029,13 @@ class Player extends Emitter {
       const bandsIn = this.trackAnalyses.get(track.id)?.bands;
       if (bandsOut?.low?.length && bandsIn?.low?.length && match.gridOut?.period > 0 && match.gridIn?.period > 0) {
         const decOffOut = this.decodeOffsetFor(from.id, audio, bandsOut, { beatPeriod: match.gridOut.period, force: true });
-        const decOffIn = this.decodeOffsetFor(track.id, null, bandsIn, { samples: pre?.kickSamples || null, beatPeriod: match.gridIn.period, force: true });
+        const decOffIn = this.decodeOffsetFor(track.id, null, bandsIn, {
+          samples: pre?.calibSamples || pre?.kickSamples || null,
+          delayMediaSec: pre?.calibSamples ? (pre.calibDelaySec || 0) : 0,
+          beatPeriod: match.gridIn.period,
+          force: true
+        });
+        const decSrc = `${this.decodeOffsetSource(from.id)[0]}/${this.decodeOffsetSource(track.id)[0]}`;
         const kaDiag = {};
         const ka = alignTransitionKicks(bandsOut, bandsIn, {
           startOut: Math.max(0, speakerOutNow + decOffOut),
@@ -4047,12 +4079,12 @@ class Player extends Emitter {
             const ms = Math.round(ka.shiftInSec * 1000);
             const dA = Math.round(decOffOut * 1000);
             const dB = Math.round(decOffIn * 1000);
-            this.writeDjLog(`KICK-ALIGN ${bars} bars | ratio=${ka.ratio.toFixed(4)} (${ka.ratioDelta >= 0 ? '+' : ''}${pct}% vs grid) shift=${ms >= 0 ? '+' : ''}${ms}ms contrast=${ka.contrast.toFixed(2)} kicks=${ka.matchedKicks}/${ka.totalKicks} decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms`);
+            this.writeDjLog(`KICK-ALIGN ${bars} bars | ratio=${ka.ratio.toFixed(4)} (${ka.ratioDelta >= 0 ? '+' : ''}${pct}% vs grid) shift=${ms >= 0 ? '+' : ''}${ms}ms contrast=${ka.contrast.toFixed(2)} kicks=${ka.matchedKicks}/${ka.totalKicks} hitSpan=${ka.hitSpanSec.toFixed(1)}s${ka.ratioLocked ? ` ratioLocked (rejected ${(ka.rejectedRatioDelta * 100).toFixed(2)}%)` : ''} decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms(${decSrc})`);
           }
         } else {
           const dA = Math.round(decOffOut * 1000);
           const dB = Math.round(decOffIn * 1000);
-          this.writeDjLog(`KICK-ALIGN skip (${kaDiag.reason || 'unknown'}${kaDiag.contrast != null ? ` contrast=${kaDiag.contrast}` : ''}${kaDiag.hits != null ? ` hits=${kaDiag.hits}/${kaDiag.minHits}` : ''}) decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms`);
+          this.writeDjLog(`KICK-ALIGN skip (${kaDiag.reason || 'unknown'}${kaDiag.contrast != null ? ` contrast=${kaDiag.contrast}` : ''}${kaDiag.hits != null ? ` hits=${kaDiag.hits}/${kaDiag.minHits}` : ''}${kaDiag.ratioLocked ? ' ratioLocked' : ''}) decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms(${decSrc})`);
         }
       } else {
         this.writeDjLog(`KICK-ALIGN skip (bandsOut=${!!bandsOut?.low?.length} bandsIn=${!!bandsIn?.low?.length})`);
