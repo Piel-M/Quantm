@@ -4,6 +4,8 @@ const { contextBridge, ipcRenderer, webFrame } = require('electron');
 
 // The only bridge between the page and the main process
 contextBridge.exposeInMainWorld('native', {
+  // live test mode (QUANTM_DEBUG_PORT, docs/ROADMAP.md H2.11)
+  debug: process.argv.includes('--quantm-debug'),
   auth: {
     status: () => ipcRenderer.invoke('auth:status'),
     login: (force) => ipcRenderer.invoke('auth:login', force === true),

@@ -33,6 +33,12 @@ crashlog.start();
 // SoundCloud rejects requests whose user agent mentions Electron
 app.userAgentFallback = CHROME_UA;
 
+// Live test (docs/ROADMAP.md H2.11): QUANTM_DEBUG_PORT=9229 opens Chromium's DevTools protocol on that local port
+// so scripts/quantm-live.mjs can read the running mix. Without the variable nothing changes.
+const debugPort = Number(process.env.QUANTM_DEBUG_PORT);
+const debugLive = Number.isInteger(debugPort) && debugPort >= 1024 && debugPort <= 65535;
+if (debugLive) app.commandLine.appendSwitch('remote-debugging-port', String(debugPort));
+
 // Keep the app light: skip Chromium features a music player never uses
 app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,InterestFeedContentSuggestions');
 
@@ -1064,7 +1070,8 @@ function createMainWindow() {
       nodeIntegration: false,
       sandbox: true,
       backgroundThrottling: false,
-      spellcheck: false
+      spellcheck: false,
+      additionalArguments: debugLive ? ['--quantm-debug'] : []
     }
   }, chrome));
   mainWindow.seeThrough = seeThrough;

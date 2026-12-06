@@ -25,6 +25,8 @@ import { formatCueTime } from './cue-time.js';
 import { statusDecision, errorDecision, KEEP_SCREENS } from './boot-decision.js';
 
 bindServices(store, player, api);
+// live test mode (QUANTM_DEBUG_PORT): scripts/quantm-live.mjs reads the player through this handle
+if (window.native?.debug) window.__quantm = { player, settings };
 applyTheme();
 
 const views = {
