@@ -1998,3 +1998,15 @@ test('seamless25: measureDecodeOffset recovers +78 ms HLS offset, alignTransitio
   now += 1200; // total 1.7 s >= 1.6 s independent window -> confirms cleanly!
   assert.equal(lock.hardSnapAudible(0.070, 0.85), true, 'confirmed independent reading (>= 1.6 s) snaps cleanly');
 });
+
+test('Smart Master BPM never pulls the set more than ±3 % away from the song playing now (H1.7)', () => {
+  // seamless26 log: Neurotribe 175.1 BPM, queue mostly ~165 BPM -> master 165.3, then a 179 BPM song played at -7.7 %
+  const cur = { id: 1, bpm: 175.1 };
+  const queue = [165, 165.5, 164.8, 166, 179].map((bpm, i) => ({ id: i + 2, bpm }));
+  const unclamped = computeSmartMasterBpm(cur, queue, { maxShift: 1 });
+  assert.ok(unclamped < 170, `test is sensitive: median alone goes to ${unclamped}`);
+  const master = computeSmartMasterBpm(cur, queue);
+  assert.equal(master, Math.round(175.1 * 0.97 * 10) / 10, `clamped to -3 % (${master})`);
+  // within ±3 % nothing changes
+  assert.equal(computeSmartMasterBpm({ id: 1, bpm: 170 }, [{ id: 2, bpm: 172 }, { id: 3, bpm: 172.5 }, { id: 4, bpm: 173 }]), 172);
+});

@@ -849,7 +849,7 @@ export function findCalmWindow(bands, nowSec, maxAheadSec = 45) {
  * onto the current track's exact native BPM when the cluster sits within +/-0.6 BPM so solo playback
  * runs at exact 1.000x (zero resampling / zero WSOLA!).
  */
-export function computeSmartMasterBpm(currentFeat, upcomingFeats = [], { maxSpread = 0.08 } = {}) {
+export function computeSmartMasterBpm(currentFeat, upcomingFeats = [], { maxSpread = 0.08, maxShift = 0.03 } = {}) {
   const baseBpm = currentFeat?.bpm;
   if (!(baseBpm >= 60 && baseBpm <= 220)) return null;
   const round1 = (x) => Math.round(x * 10) / 10;
@@ -875,7 +875,10 @@ export function computeSmartMasterBpm(currentFeat, upcomingFeats = [], { maxSpre
     acc += v.w;
     if (acc >= halfW) { median = v.bpm; break; }
   }
-  return Math.abs(median - baseBpm) <= 0.6 ? round1(baseBpm) : round1(median);
+  if (Math.abs(median - baseBpm) <= 0.6) return round1(baseBpm);
+  // seamless27 (ROADMAP H1.7): never pull the set more than ±maxShift away from the song playing now
+  // (Neurotribe 175.1 BPM was slowed to a 165.3 queue median, then Darkness Symphony 179 BPM played at -7.7 %)
+  return round1(Math.max(baseBpm * (1 - maxShift), Math.min(baseBpm * (1 + maxShift), median)));
 }
 
 /**
