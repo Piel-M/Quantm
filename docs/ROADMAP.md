@@ -13,6 +13,8 @@ Statuts : `Fait` · `En cours` · `À faire` · `À valider à l'oreille` · `Re
 3. **Rattrapage upstream** : surveiller `quantm-app/Quantm` (remote `upstream`) et fusionner ses évolutions dans le fork (`scripts/check-upstream.sh`).
 4. **Données du banc de rejeu** : restent en local (`~/.config/Quantm/logs/dj-replay/`), hors git. Raison : elles sont dérivées de titres SoundCloud protégés et pèsent ~100 Ko par transition ; seules des fixtures synthétiques sont versionnées.
 5. **Ordre** : seamless26 livre H1 + l'outillage H2 sans toucher à l'architecture ; le découpage de `player.js` (H2.3/H2.4) vient **après** le retour d'écoute de seamless26, pour ne pas mélanger correctif et refactor dans un même test d'oreille.
+6. **Test en direct (2026-12-06)** : mode A seulement (l'app réelle de Piel, port de débogage local, `scripts/quantm-live.mjs`). Mode B (sons de test synthétiques, sortie coupée) gardé en réserve : le reproposer si on bloque.
+7. **Master BPM Smart (2026-12-06)** : les écarts de tempo modérés sont acceptables, les gros écarts non : borne de ±3 % autour du titre en cours.
 
 ## 1. Constats de départ (seamless25)
 
@@ -33,19 +35,20 @@ Statuts : `Fait` · `En cours` · `À faire` · `À valider à l'oreille` · `Re
 
 | # | Point | Statut |
 | --- | --- | --- |
-| H1.1 | Garde-fou ratio `alignTransitionKicks` : si étendue des kicks appariés `< 14 s` ou taux de hits `< 0,45`, ratio borné à ±0,15 % et seule la phase est optimisée (`test/kick-align.test.js` : sans garde-fou −1,44 % sur un paquet de 8 s, avec : ratio conservé) | Fait (seamless26) · À valider à l'oreille |
+| H1.1 | Garde-fou ratio `alignTransitionKicks` : si étendue des kicks appariés `< 14 s` ou taux de hits `< 0,45`, ratio borné à ±0,15 % et seule la phase est optimisée (`test/kick-align.test.js` : sans garde-fou −1,44 % sur un paquet de 8 s, avec : ratio conservé). Trop strict : sur seamless26 il a bloqué 3 corrections justes, assoupli par H1.6 | Fait (seamless26), revu en seamless27 |
 | H1.2 | `decOffB` : calibrage sur tout ce que le pré-roll a entendu (intro ou sonde avant), et à défaut médiane des dernières mesures (prior) au lieu de +0 ms ; source loguée `decOff=…(m/p/n)` (`test/decode-offset.test.js`) | Fait (seamless26) · À valider à l'oreille |
 | H1.3 | Logs : `build=` dans `START` + ligne `SESSION`, ligne `ABORT mix \| cause=…`, `hitSpan`/`ratioLocked` dans `KICK-ALIGN` | Fait (seamless26) |
-| H1.4 | Écoute : 10 transitions 165–185 BPM dont 3 intros sans kick. Sortie : ≥ 7/10 sans snap, maxAudio médian ≤ 30 ms. Mesure : `scripts/mixlog-stats.sh` + `node scripts/replay-mixes.mjs` | Non atteint (seamless26 : 1/5 sans snap, maxAudio médian 80 ms ; « du mieux » à l'oreille) |
-| H1.6 | Demi-temps audible (Neurotribe → Darkness Symphony, 2026-12-06 15:34) : `KICK-ALIGN skip` (10 kicks côté A), une seule lecture audio de 2 s pendant le pré-calage fixe `bias=-97ms`, puis aucune lecture pendant 48 s (`audio=0ms`) : le biais n'est jamais recontrôlé et l'invariant 2 interdit le recalage grille. Piste : exiger 2 lectures concordantes avant un calage audio silencieux, ou le défaire si rien ne le confirme. Diagnostic sur la fiche de rejeu avant tout correctif | En cours |
-| H1.7 | Master BPM Smart : après Neurotribe (175 BPM), glissement vers 165,3 BPM (médiane de la file d'attente) puis B (179 BPM) joué à −7,7 %. Conforme au réglage, mais à décider : borne d'écart par titre | À décider |
+| H1.4 | Écoute : 10 transitions 165–185 BPM dont 3 intros sans kick. Sortie : ≥ 7/10 sans snap, maxAudio médian ≤ 30 ms. Mesure : `scripts/mixlog-stats.sh` + `node scripts/replay-mixes.mjs` | Non atteint (seamless26 : 2/6 sans snap, maxAudio médian 80 ms ; « du mieux » à l'oreille). Rejouer le protocole sur seamless27 |
+| H1.6 | Demi-temps audible (Neurotribe → Darkness Symphony, 2026-12-06 15:34). **Cause (fiche de rejeu)** : la grille de B est à 178,98 BPM, ses kicks à 180,0 BPM (concentration de phase 0,87 contre 0,61 à la grille) ; verrouillé sur la grille, B dérive d'environ 260 ms en 48 s et passe par le demi-temps. Les kicks de A sont noyés dans une basse continue (concentration 0,30) : l'observateur audio n'a rien mesuré (`audio=0ms`) et le garde-fou H1.1 a bloqué la correction de l'aligneur (−0,79 %). Les 6 fiches montrent des grilles fausses de 0,3 à 0,8 % (kicks à 170,0 / 175,0 / 180,0 BPM). **Correctif** : `kickTempoDelta` mesure le tempo de chaque deck sur ses propres kicks ; un ratio à preuve faible est gardé s'il concorde (±0,25 %) avec le ratio que ces tempos impliquent (`ratioConfirmed`, `selfTempo` dans `KICK-ALIGN`). Rejeu : 3 transitions sur 5 changent (Kinnaj −0,69 %, Neurotribe +0,43 %, Darkness −0,79 %), les autres identiques. Le calage audio silencieux sur une seule lecture reste une piste non prouvée | Fait (seamless27) · À valider à l'oreille |
+| H1.8 | Précision BPM de l'analyse : corriger la grille globale par le tempo des kicks (`kickTempoDelta` sur tout le titre) et le mémoriser, pour que la grille soit juste avant même la transition | À faire |
+| H1.7 | Master BPM Smart : après Neurotribe (175 BPM), glissement vers 165,3 BPM (médiane de la file d'attente) puis B (179 BPM) joué à −7,7 %. Correctif : `computeSmartMasterBpm` borné à ±3 % du titre en cours (ici 169,8 BPM, B à −5,1 %) | Fait (seamless27) |
 | H1.5 | Invariants (§7) intacts : tests + relecture (`automix.js`, `normalizer.js`, `beatmatch.js` non modifiés) | Fait (seamless26) |
 
 ## 3. Horizon 2 — Court terme : bases solides
 
 | # | Point | Statut |
 | --- | --- | --- |
-| H2.1 | Banc de rejeu : capture auto d'une fiche par transition (`~/.config/Quantm/logs/dj-replay/*.json`, 300 max) + `scripts/replay-mixes.mjs` (rejoue l'aligneur et l'offset décodeur actuels). Simulation BeatLock sur fiches réelles : à faire | Fait (seamless26) · premières fiches au prochain mix |
+| H2.1 | Banc de rejeu : capture auto d'une fiche par transition (`~/.config/Quantm/logs/dj-replay/*.json`, 300 max) + `scripts/replay-mixes.mjs` (rejoue l'aligneur et l'offset décodeur actuels, `C` = ratio confirmé par le tempo propre). Simulation BeatLock sur fiches réelles : à faire. Écart connu : un `skip short-overlap` en direct se rejoue en `missing-bands` (fenêtres capturées vides) | Fait (seamless26) · 6 fiches |
 | H2.2 | Indicateurs par build : `scripts/mixlog-stats.sh` | Fait |
 | H2.3 | Découper `player.js` (`seamless-transition.js`, `preroll.js`, `decode-offset.js`), sans changement de comportement | Reporté après retour seamless26 |
 | H2.4 | Tests par comportement, `beatmatch-dj.test.js` découpé, `test/dj-invariants.test.js` | En cours : `test/dj-invariants.test.js` fait (6 invariants lus dans `automix.js`, vérifiés par mutation) ; découpage après H1.6 |
@@ -55,7 +58,7 @@ Statuts : `Fait` · `En cours` · `À faire` · `À valider à l'oreille` · `Re
 | H2.8 | Discipline : 1 sujet = 1 commit, préfixe `fix(dj):` / `feat(dj):` / `chore:` / `docs:` | En cours (permanent) |
 | H2.9 | `docs/DJ_ENGINE.md` (graphe audio, PLL, observateur, offsets, invariants) | À faire |
 | H2.10 | Suivi upstream : remote `upstream` (push désactivé) + `scripts/check-upstream.sh`, à lancer en début de chantier | Fait |
-| H2.11 | Test en direct : port de débogage local sur option (`QUANTM_DEBUG_PORT`), client CDP `scripts/quantm-live.mjs` (lire `player.lock`, télémétrie, déclencher une transition), mesure de l'écart audible par prise sur chaque deck après son `DelayNode`, sons de test synthétiques à kicks connus (intro sans kick, écart de tempo, piège demi-temps) avec sortie coupée | À décider (méthode proposée le 2026-12-06) |
+| H2.11 | Test en direct, mode A : `QUANTM_DEBUG_PORT=9229 /opt/Quantm/quantm` ouvre le protocole DevTools sur ce port local (sans la variable, rien ne change) et expose `window.__quantm` ; `scripts/quantm-live.mjs status / watch / mix / eval` lit le verrouillage en cours, ligne par seconde, et lance une transition. Mode B (sons de test synthétiques, sortie coupée, écart audible mesuré après chaque `DelayNode`) en réserve | Mode A fait (seamless27), vérifié sur une page de test ; à vérifier sur l'app |
 
 ## 4. Horizon 3 — Moyen terme : fonctionnalités en cours
 
@@ -69,6 +72,7 @@ Statuts : `Fait` · `En cours` · `À faire` · `À valider à l'oreille` · `Re
 | H3.6 | Passe-haut doux sur la sortante | À faire |
 | H3.7 | Cas limites : sans kick, ternaire, > 205 BPM, 2:3, 429/HLS en plein mix (repli crossfade) | À faire |
 | H3.8 | Perf : mesurer Canvas 60 fps du Booth et mémoire du cache 2 500 titres avant d'optimiser | À faire |
+| H3.9 | Observateur audio aveugle quand la basse de A sature la bande < 200 Hz (Neurotribe : `audio=0ms` pendant 48 s) : chercher l'attaque du kick dans une bande plus haute ou sur la dérivée | À faire |
 
 ## 5. Horizon 4 — Long terme : version finalisée
 
@@ -104,4 +108,5 @@ Statuts : `Fait` · `En cours` · `À faire` · `À valider à l'oreille` · `Re
 | Build | Commit | Contenu | Mesures |
 | --- | --- | --- | --- |
 | seamless25 | `79b8a2f` | Offset HLS par deck, 1 kick/beat, snaps confirmés | 5 mixes, 60 % sans snap, maxAudio médian 54 ms |
-| seamless26 (`1.3.0-seamless.26`) | tag `seamless26` | H1.1–H1.3, banc de rejeu, stats par build, updater sur le fork, CI, build reproductible | 5 mixes, 20 % sans snap, maxAudio médian 80 ms (p90 144 ms) ; KICK-ALIGN 2 appliqués / 2 ratio verrouillé / 2 skip ; demi-temps audible sur 1 transition (H1.6) |
+| seamless26 (`1.3.0-seamless.26`) | tag `seamless26` | H1.1–H1.3, banc de rejeu, stats par build, updater sur le fork, CI, build reproductible | 6 mixes, 33 % sans snap (2/6), maxAudio médian 80 ms (p90 144 ms) ; KICK-ALIGN 2 appliqués / 2 ratio verrouillé / 2 skip ; demi-temps audible sur 1 transition (H1.6) ; « du mieux » à l'oreille |
+| seamless27 (`1.3.0-seamless.27`) | tag `seamless27` | H1.6 tempo propre des decks (`kickTempoDelta`, `ratioConfirmed`), H1.7 Master Smart ±3 %, H2.11 test en direct mode A, tests d'invariants | À mesurer |
