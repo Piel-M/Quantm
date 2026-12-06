@@ -528,6 +528,8 @@ export function refineGridOffsetToKicks(grid, bands, { centerSec = null, spanSec
  * Jointly optimizes playback tempo ratio (`±3.5%`, fine step `0.025%` ≈ 0.04 BPM) and initial phase shift
  * (`±0.5 beat`, fine step `2 ms`) so Deck B's kicks land maximally on top of Deck A's kicks across the
  * entire transition window — even when Deck B starts with a long drumless intro or drifts slightly in BPM.
+ * Ratio guard: when matched kicks span `< minRatioSpanSec` or cover `< minRatioHitRate` of A's kicks, the ratio
+ * stays within `±weakMaxRatioDelta` of `nominalRatio` (`ratioLocked: true`) and only the phase is optimized.
  */
 export function alignTransitionKicks(bandsOut, bandsIn, {
   startOut = 0,
@@ -536,6 +538,9 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   nominalRatio = 1,
   beatPeriodOut = 0.36,
   maxRatioDelta = 0.035,
+  minRatioSpanSec = 14,
+  minRatioHitRate = 0.45,
+  weakMaxRatioDelta = 0.0015,
   diag = null
 } = {}) {
   const fail = (reason, extra = null) => {
@@ -642,10 +647,12 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   }
 
   const hitThresh = maxCleanB * 0.14;
-  const evalPair = (arr, ratio, lagOut) => {
+  const evalPair = (arr, ratio, lagOut, trackSpan = false) => {
     const shiftIn = lagOut * ratio;
     let sum = 0;
     let hits = 0;
+    let firstHit = Infinity;
+    let lastHit = -Infinity;
     for (let p = 0; p < peaksA.length; p++) {
       const pk = peaksA[p];
       const pos = (startIn + shiftIn + pk.dt * ratio) * rateIn - b0 + 0.35;
@@ -653,68 +660,103 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
       if (idx < 0 || idx >= lenB - 1) continue;
       const f = pos - idx;
       const v = arr[idx] * (1 - f) + arr[idx + 1] * f;
-      if (v >= hitThresh) hits++;
+      if (v >= hitThresh) {
+        hits++;
+        if (trackSpan) {
+          if (pk.dt < firstHit) firstHit = pk.dt;
+          if (pk.dt > lastHit) lastHit = pk.dt;
+        }
+      }
       sum += pk.w * v;
     }
-    return { raw: sum, hits };
+    return { raw: sum, hits, hitSpan: hits >= 2 ? lastHit - firstHit : 0 };
   };
 
-  // 3) Pass 1: coarse 2D search (0.25% ratio step x 10 ms lag step)
-  const coarseRStep = 0.0025;
-  const coarseLStep = 0.010;
-  let bestCoarse = { score: -1, raw: 0, hits: 0, dRatio: 0, lagOut: 0 };
-  let sumCoarse = 0;
-  let countCoarse = 0;
-  for (let dRatio = -maxD; dRatio <= maxD + 1e-9; dRatio += coarseRStep) {
-    const ratio = nominalRatio * (1 + dRatio);
-    const reg = 1 - 0.012 * (Math.abs(dRatio) / maxD);
-    for (let lagOut = -halfBeat; lagOut <= halfBeat + 1e-9; lagOut += coarseLStep) {
-      const r = evalPair(coarseB, ratio, lagOut);
-      sumCoarse += r.raw;
-      countCoarse++;
-      const sc = r.raw * reg;
-      if (sc > bestCoarse.score) {
-        bestCoarse = { score: sc, raw: r.raw, hits: r.hits, dRatio, lagOut };
+  // 3) + 4) Coarse (0.25% x 10 ms) then fine (0.025% ≈ 0.04 BPM x 2 ms) 2D search over [dMin, dMax]
+  const search = (dMin, dMax, dRef) => {
+    const coarseRStep = 0.0025;
+    const coarseLStep = 0.010;
+    let bestCoarse = { score: -1, raw: 0, hits: 0, dRatio: 0, lagOut: 0 };
+    let sumCoarse = 0;
+    let countCoarse = 0;
+    const rSpan = Math.max(1e-6, dRef);
+    // Always include dRatio = 0 exactly (step grid anchored on 0, not on dMin)
+    const kMin = Math.ceil(dMin / coarseRStep - 1e-9);
+    const kMax = Math.floor(dMax / coarseRStep + 1e-9);
+    const coarseRatios = [];
+    for (let k = kMin; k <= kMax; k++) coarseRatios.push(k * coarseRStep);
+    if (!coarseRatios.length) coarseRatios.push(0);
+    for (const dRatio of coarseRatios) {
+      const ratio = nominalRatio * (1 + dRatio);
+      const reg = 1 - 0.012 * (Math.abs(dRatio) / rSpan);
+      for (let lagOut = -halfBeat; lagOut <= halfBeat + 1e-9; lagOut += coarseLStep) {
+        const r = evalPair(coarseB, ratio, lagOut);
+        sumCoarse += r.raw;
+        countCoarse++;
+        const sc = r.raw * reg;
+        if (sc > bestCoarse.score) {
+          bestCoarse = { score: sc, raw: r.raw, hits: r.hits, dRatio, lagOut };
+        }
       }
     }
-  }
-  const meanCoarse = countCoarse > 0 ? sumCoarse / countCoarse : 0;
-  const contrast = meanCoarse > 1e-9 ? bestCoarse.raw / meanCoarse : 0;
+    const meanCoarse = countCoarse > 0 ? sumCoarse / countCoarse : 0;
+    const contrast = meanCoarse > 1e-9 ? bestCoarse.raw / meanCoarse : 0;
+
+    const fineRMin = Math.max(dMin, bestCoarse.dRatio - 0.0032);
+    const fineRMax = Math.min(dMax, bestCoarse.dRatio + 0.0032);
+    const fineLMin = Math.max(-halfBeat, bestCoarse.lagOut - 0.018);
+    const fineLMax = Math.min(halfBeat, bestCoarse.lagOut + 0.018);
+    let bestFine = { score: -1, raw: 0, hits: 0, dRatio: bestCoarse.dRatio, lagOut: bestCoarse.lagOut };
+    for (let dRatio = fineRMin; dRatio <= fineRMax + 1e-9; dRatio += 0.00025) {
+      const ratio = nominalRatio * (1 + dRatio);
+      const reg = 1 - 0.010 * (Math.abs(dRatio) / rSpan);
+      for (let lagOut = fineLMin; lagOut <= fineLMax + 1e-9; lagOut += 0.002) {
+        const r = evalPair(fineB, ratio, lagOut);
+        const sc = r.raw * reg;
+        if (sc > bestFine.score) {
+          bestFine = { score: sc, raw: r.raw, hits: r.hits, dRatio, lagOut };
+        }
+      }
+    }
+
+    // Anti-half-beat tie-break: only pick an extreme ±half-beat lag if it clearly beats near-zero lag (> 18%)
+    if (Math.abs(bestFine.lagOut) > beatPeriodOut * 0.38) {
+      const ratio = nominalRatio * (1 + bestFine.dRatio);
+      let bestZero = { raw: -1, hits: 0, lagOut: 0 };
+      for (let lagOut = -0.032; lagOut <= 0.032 + 1e-9; lagOut += 0.004) {
+        const r = evalPair(fineB, ratio, lagOut);
+        if (r.raw > bestZero.raw) bestZero = { raw: r.raw, hits: r.hits, lagOut };
+      }
+      if (bestZero.raw > 0 && bestFine.raw < bestZero.raw * 1.18) {
+        bestFine = { ...bestFine, raw: bestZero.raw, hits: bestZero.hits, lagOut: bestZero.lagOut };
+      }
+    }
+    const span = evalPair(fineB, nominalRatio * (1 + bestFine.dRatio), bestFine.lagOut, true);
+    return { ...bestFine, contrast, hitSpanSec: span.hitSpan };
+  };
+
+  const first = search(-maxD, maxD, maxD);
+  const contrast = first.contrast;
   if (!(contrast >= 1.50)) return fail('low-contrast', { contrast: Math.round(contrast * 100) / 100, peaksA: peaksA.length });
 
-  // 4) Pass 2: fine 2D refinement (0.025% ≈ 0.04 BPM ratio step x 2 ms lag step)
-  const fineRMin = Math.max(-maxD, bestCoarse.dRatio - 0.0032);
-  const fineRMax = Math.min(maxD, bestCoarse.dRatio + 0.0032);
-  const fineLMin = Math.max(-halfBeat, bestCoarse.lagOut - 0.018);
-  const fineLMax = Math.min(halfBeat, bestCoarse.lagOut + 0.018);
-  let bestFine = { score: -1, raw: 0, hits: 0, dRatio: bestCoarse.dRatio, lagOut: bestCoarse.lagOut };
-  for (let dRatio = fineRMin; dRatio <= fineRMax + 1e-9; dRatio += 0.00025) {
-    const ratio = nominalRatio * (1 + dRatio);
-    const reg = 1 - 0.010 * (Math.abs(dRatio) / maxD);
-    for (let lagOut = fineLMin; lagOut <= fineLMax + 1e-9; lagOut += 0.002) {
-      const r = evalPair(fineB, ratio, lagOut);
-      const sc = r.raw * reg;
-      if (sc > bestFine.score) {
-        bestFine = { score: sc, raw: r.raw, hits: r.hits, dRatio, lagOut };
-      }
-    }
-  }
-
-  // Anti-half-beat tie-break: only pick an extreme ±half-beat lag if it clearly beats near-zero lag (> 18%)
-  if (Math.abs(bestFine.lagOut) > beatPeriodOut * 0.38) {
-    const ratio = nominalRatio * (1 + bestFine.dRatio);
-    let bestZero = { raw: -1, hits: 0, lagOut: 0 };
-    for (let lagOut = -0.032; lagOut <= 0.032 + 1e-9; lagOut += 0.004) {
-      const r = evalPair(fineB, ratio, lagOut);
-      if (r.raw > bestZero.raw) bestZero = { raw: r.raw, hits: r.hits, lagOut };
-    }
-    if (bestZero.raw > 0 && bestFine.raw < bestZero.raw * 1.18) {
-      bestFine = { ...bestFine, raw: bestZero.raw, hits: bestZero.hits, lagOut: bestZero.lagOut };
-    }
+  // 5) Ratio guard (seamless26): a tempo ratio is only trustworthy when matched kicks cover a long lever arm.
+  // When B's kicks only overlap A on a short cluster (drumless intro, drop-swap), a ±3.5% ratio fits noise
+  // (e.g. 26/102 kicks moved Black Owl 168.1 -> 169.7 BPM and drifted +170 ms). Keep the analyzed grid ratio
+  // (±weakMaxRatioDelta) and only optimize the phase; BeatLock's live observer trims any residual tempo error.
+  let bestFine = first;
+  let ratioLocked = false;
+  const firstHitRate = peaksA.length ? first.hits / peaksA.length : 0;
+  const weakEvidence = first.hitSpanSec < minRatioSpanSec || firstHitRate < minRatioHitRate;
+  const weakD = clamp(weakMaxRatioDelta, 0, maxD);
+  if (weakEvidence && Math.abs(first.dRatio) > weakD + 1e-9) {
+    bestFine = search(-weakD, weakD, maxD);
+    ratioLocked = true;
   }
 
   const minHits = Math.max(6, Math.min(10, Math.floor(peaksA.length * 0.30)));
-  if (bestFine.hits < minHits) return fail('few-matched-kicks', { hits: bestFine.hits, minHits, peaksA: peaksA.length });
+  if (bestFine.hits < minHits) {
+    return fail('few-matched-kicks', { hits: bestFine.hits, minHits, peaksA: peaksA.length, ratioLocked });
+  }
 
   const ratio = nominalRatio * (1 + bestFine.dRatio);
   return {
@@ -725,6 +767,10 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
     contrast,
     matchedKicks: bestFine.hits,
     totalKicks: peaksA.length,
+    hitRate: peaksA.length ? bestFine.hits / peaksA.length : 0,
+    hitSpanSec: bestFine.hitSpanSec,
+    ratioLocked,
+    rejectedRatioDelta: ratioLocked ? first.dRatio : null,
     spanSec: effSpan
   };
 }
