@@ -524,6 +524,35 @@ export function refineGridOffsetToKicks(grid, bands, { centerSec = null, spanSec
 }
 
 /**
+ * Self-tempo of one deck from its own kick peaks (seamless27, ROADMAP H1.6): scans the beat period within
+ * ±maxDelta of the grid period and returns the one where the peaks' phases concentrate best (weighted
+ * circular mean length R). `delta` is the relative period error: true period = gridPeriod * (1 + delta).
+ * Analyzed grids are often 0.3-0.8% off (Darkness Symphony: grid 178.98 BPM, kicks 180.0 BPM), which drifts
+ * ~150-260 ms over a 45 s blend.
+ * @param {{t:number,w:number}[]} peaks kick peaks (seconds, weight), one per beat at most
+ */
+export function kickTempoDelta(peaks, gridPeriod, { maxDelta = 0.012, step = 0.00025 } = {}) {
+  if (!(gridPeriod > 0) || !peaks?.length) return { delta: 0, R: 0, R0: 0, kicks: 0, spanSec: 0 };
+  const conc = (P) => {
+    let c = 0, s = 0, W = 0;
+    for (const p of peaks) {
+      const a = (2 * Math.PI * p.t) / P;
+      c += p.w * Math.cos(a);
+      s += p.w * Math.sin(a);
+      W += p.w;
+    }
+    return W > 0 ? Math.hypot(c, s) / W : 0;
+  };
+  const R0 = conc(gridPeriod);
+  let best = { delta: 0, R: R0 };
+  for (let d = -maxDelta; d <= maxDelta + 1e-12; d += step) {
+    const R = conc(gridPeriod * (1 + d));
+    if (R > best.R) best = { delta: d, R };
+  }
+  return { delta: best.delta, R: best.R, R0, kicks: peaks.length, spanSec: peaks.at(-1).t - peaks[0].t };
+}
+
+/**
  * Predictive 16-32 bar kick-to-kick aligner operating directly on both tracks' decoded 100 Hz `< 200 Hz` bands.
  * Jointly optimizes playback tempo ratio (`±3.5%`, fine step `0.025%` ≈ 0.04 BPM) and initial phase shift
  * (`±0.5 beat`, fine step `2 ms`) so Deck B's kicks land maximally on top of Deck A's kicks across the
@@ -541,6 +570,7 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   minRatioSpanSec = 14,
   minRatioHitRate = 0.45,
   weakMaxRatioDelta = 0.0015,
+  selfTempoAgree = 0.0025,
   diag = null
 } = {}) {
   const fail = (reason, extra = null) => {
@@ -748,14 +778,44 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
   const firstHitRate = peaksA.length ? first.hits / peaksA.length : 0;
   const weakEvidence = first.hitSpanSec < minRatioSpanSec || firstHitRate < minRatioHitRate;
   const weakD = clamp(weakMaxRatioDelta, 0, maxD);
+  // 6) Self-tempo cross-check (seamless27, H1.6): each deck's own kicks tell how far its analyzed grid period is off.
+  // When the weak-evidence ratio agrees with the ratio both self-tempos imply, it is a real grid tempo error
+  // (3 of 5 seamless26 transitions: Darkness Symphony -0.79% vs -1.0% implied), not noise: keep it.
+  let selfTempo = null;
   if (weakEvidence && Math.abs(first.dRatio) > weakD + 1e-9) {
-    bestFine = search(-weakD, weakD, maxD);
-    ratioLocked = true;
+    const periodIn = beatPeriodOut * nominalRatio;
+    const inFrom = startIn;
+    const inTo = startIn + effSpan * nominalRatio;
+    const peaksB = [];
+    for (let k = 0; k < lenB; k++) {
+      if (!(cleanB[k] > 0)) continue;
+      const t = (b0 + k - 0.35) / rateIn;
+      if (t >= inFrom && t <= inTo) peaksB.push({ t, w: cleanB[k] });
+    }
+    // a deck's self-tempo needs a long lever arm too: an 8 s kick cluster cannot resolve a 1 % period error
+    const usable = r => r.kicks >= 16 && r.spanSec >= 12 && r.R >= 0.25;
+    const tOut = kickTempoDelta(peaksA.map(p => ({ t: p.dt, w: p.w })), beatPeriodOut);
+    const tIn = kickTempoDelta(peaksB, periodIn);
+    const dOut = usable(tOut) ? tOut.delta : 0;
+    const dIn = usable(tIn) ? tIn.delta : 0;
+    const implied = (1 + dIn) / (1 + dOut) - 1;
+    const agrees = Math.abs(implied) > weakD && Math.abs(first.dRatio - implied) <= selfTempoAgree;
+    const round = v => Math.round(v * 1e4) / 1e4;
+    selfTempo = {
+      out: { delta: round(tOut.delta), R: round(tOut.R), R0: round(tOut.R0), kicks: tOut.kicks },
+      in: { delta: round(tIn.delta), R: round(tIn.R), R0: round(tIn.R0), kicks: tIn.kicks },
+      impliedRatioDelta: round(implied),
+      agrees
+    };
+    if (!agrees) {
+      bestFine = search(-weakD, weakD, maxD);
+      ratioLocked = true;
+    }
   }
 
   const minHits = Math.max(6, Math.min(10, Math.floor(peaksA.length * 0.30)));
   if (bestFine.hits < minHits) {
-    return fail('few-matched-kicks', { hits: bestFine.hits, minHits, peaksA: peaksA.length, ratioLocked });
+    return fail('few-matched-kicks', { hits: bestFine.hits, minHits, peaksA: peaksA.length, ratioLocked, selfTempo });
   }
 
   const ratio = nominalRatio * (1 + bestFine.dRatio);
@@ -771,6 +831,8 @@ export function alignTransitionKicks(bandsOut, bandsIn, {
     hitSpanSec: bestFine.hitSpanSec,
     ratioLocked,
     rejectedRatioDelta: ratioLocked ? first.dRatio : null,
+    ratioConfirmed: !!selfTempo?.agrees,
+    selfTempo,
     spanSec: effSpan
   };
 }

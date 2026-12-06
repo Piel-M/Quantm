@@ -47,7 +47,7 @@ export function replayFiche(fiche) {
   return {
     ka: ka ? {
       ratioDelta: ka.ratioDelta, shiftInSec: ka.shiftInSec, matchedKicks: ka.matchedKicks, totalKicks: ka.totalKicks,
-      hitSpanSec: ka.hitSpanSec, ratioLocked: ka.ratioLocked
+      hitSpanSec: ka.hitSpanSec, ratioLocked: ka.ratioLocked, ratioConfirmed: !!ka.ratioConfirmed
     } : null,
     skip: ka ? null : diag.reason || 'unknown',
     decIn
@@ -57,7 +57,7 @@ export function replayFiche(fiche) {
 const pct = v => (v >= 0 ? '+' : '') + (v * 100).toFixed(2) + '%';
 const ms = v => (v >= 0 ? '+' : '') + Math.round(v * 1000) + 'ms';
 const short = (s, n = 22) => (s || '?').length > n ? (s || '?').slice(0, n - 1) + '…' : (s || '?');
-const kaText = ka => ka ? `${pct(ka.ratioDelta)} ${ms(ka.shiftInSec)} ${ka.matchedKicks}/${ka.totalKicks}${ka.ratioLocked ? ' L' : ''}` : null;
+const kaText = ka => ka ? `${pct(ka.ratioDelta)} ${ms(ka.shiftInSec)} ${ka.matchedKicks}/${ka.totalKicks}${ka.ratioLocked ? ' L' : ''}${ka.ratioConfirmed ? ' C' : ''}` : null;
 
 function listFiches(args) {
   const files = [];

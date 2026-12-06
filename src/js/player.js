@@ -31,6 +31,12 @@ const styleLabel = (style) => ({ dropcut: 'drop cut', quickcut: 'quick cut', dou
 
 const mmss = (t) => { const s = Math.max(0, Math.round(t || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 const quote = (track) => '"' + ((track && track.title) || 'this song').slice(0, 60) + '"';
+// KICK-ALIGN log: each deck's own-kick tempo vs its grid (R = kick phase concentration) and the ratio they imply
+const selfTempoText = (st) => {
+  if (!st) return '';
+  const pc = v => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(2)}%`;
+  return ` selfTempo A=${pc(st.out.delta)}(R${st.out.R.toFixed(2)}) B=${pc(st.in.delta)}(R${st.in.R.toFixed(2)}) implied=${pc(st.impliedRatioDelta)}`;
+};
 
 /** Uniformly random order (Fisher-Yates), returns a new array */
 function randomOrder(list) {
@@ -4135,12 +4141,12 @@ class Player extends Emitter {
             const ms = Math.round(ka.shiftInSec * 1000);
             const dA = Math.round(decOffOut * 1000);
             const dB = Math.round(decOffIn * 1000);
-            this.writeDjLog(`KICK-ALIGN ${bars} bars | ratio=${ka.ratio.toFixed(4)} (${ka.ratioDelta >= 0 ? '+' : ''}${pct}% vs grid) shift=${ms >= 0 ? '+' : ''}${ms}ms contrast=${ka.contrast.toFixed(2)} kicks=${ka.matchedKicks}/${ka.totalKicks} hitSpan=${ka.hitSpanSec.toFixed(1)}s${ka.ratioLocked ? ` ratioLocked (rejected ${(ka.rejectedRatioDelta * 100).toFixed(2)}%)` : ''} decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms(${decSrc})`);
+            this.writeDjLog(`KICK-ALIGN ${bars} bars | ratio=${ka.ratio.toFixed(4)} (${ka.ratioDelta >= 0 ? '+' : ''}${pct}% vs grid) shift=${ms >= 0 ? '+' : ''}${ms}ms contrast=${ka.contrast.toFixed(2)} kicks=${ka.matchedKicks}/${ka.totalKicks} hitSpan=${ka.hitSpanSec.toFixed(1)}s${ka.ratioLocked ? ` ratioLocked (rejected ${(ka.rejectedRatioDelta * 100).toFixed(2)}%)` : ''}${ka.ratioConfirmed ? ' ratioConfirmed' : ''}${selfTempoText(ka.selfTempo)} decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms(${decSrc})`);
           }
         } else {
           const dA = Math.round(decOffOut * 1000);
           const dB = Math.round(decOffIn * 1000);
-          this.writeDjLog(`KICK-ALIGN skip (${kaDiag.reason || 'unknown'}${kaDiag.contrast != null ? ` contrast=${kaDiag.contrast}` : ''}${kaDiag.hits != null ? ` hits=${kaDiag.hits}/${kaDiag.minHits}` : ''}${kaDiag.ratioLocked ? ' ratioLocked' : ''}) decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms(${decSrc})`);
+          this.writeDjLog(`KICK-ALIGN skip (${kaDiag.reason || 'unknown'}${kaDiag.contrast != null ? ` contrast=${kaDiag.contrast}` : ''}${kaDiag.hits != null ? ` hits=${kaDiag.hits}/${kaDiag.minHits}` : ''}${kaDiag.ratioLocked ? ' ratioLocked' : ''}${selfTempoText(kaDiag.selfTempo)}) decOff=${dA >= 0 ? '+' : ''}${dA}/${dB >= 0 ? '+' : ''}${dB}ms(${decSrc})`);
         }
       } else {
         this.writeDjLog(`KICK-ALIGN skip (bandsOut=${!!bandsOut?.low?.length} bandsIn=${!!bandsIn?.low?.length})`);
