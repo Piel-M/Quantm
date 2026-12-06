@@ -1,0 +1,94 @@
+# Quantm Seamless DJ — Feuille de route évolutive
+
+> Document de pilotage vivant. **À suivre et à tenir à jour à chaque étape** : statut de chaque point, version livrée, mesures.
+> Établi le 2026-12-06 sur `79b8a2f` (seamless25) à partir des 181 commits, du code et de 118 mixes mesurés dans `~/.config/Quantm/logs/dj-mix.log`.
+> Les spécifications fonctionnelles et la veille restent dans [`DJ_SPECS_ROADMAP.md`](DJ_SPECS_ROADMAP.md) (état seamless14/15, section 4 remplacée par ce document).
+
+Statuts : `Fait` · `En cours` · `À faire` · `À valider à l'oreille` · `Reporté`
+
+## 0. Décisions prises (2026-12-06)
+
+1. **Fork perso** : Quantm Seamless DJ est un projet à part (`github.com/Piel-M/Quantm`), pas une contribution au dépôt d'origine.
+2. **Mise à jour automatique** pointée sur le fork, plus sur `quantm-app/Quantm`.
+3. **Rattrapage upstream** : surveiller `quantm-app/Quantm` (remote `upstream`) et fusionner ses évolutions dans le fork (`scripts/check-upstream.sh`).
+4. **Données du banc de rejeu** : restent en local (`~/.config/Quantm/logs/dj-replay/`), hors git. Raison : elles sont dérivées de titres SoundCloud protégés et pèsent ~100 Ko par transition ; seules des fixtures synthétiques sont versionnées.
+5. **Ordre** : seamless26 livre H1 + l'outillage H2 sans toucher à l'architecture ; le découpage de `player.js` (H2.3/H2.4) vient **après** le retour d'écoute de seamless26, pour ne pas mélanger correctif et refactor dans un même test d'oreille.
+
+## 1. Constats de départ (seamless25)
+
+1. Tests 947/947 (8,6 s), ESLint 0. Upstream figé à 1.2.7 (`33e5ee8`), fork en avance de 26 commits (+14 300 lignes).
+2. Fichiers concentrés : `player.js` 5 154 lignes, `dj-deck.js` 2 162, `track-analyzer.js` 1 187 ; tests nommés par version (`seamless21`…`25`) ; commits multi-sujets.
+3. Qualité mesurée (fenêtres approximatives par heure de commit) :
+
+| Build | Mixes | Sans snap | maxAudio médian |
+| --- | --- | --- | --- |
+| seamless19–20 | 73 | 19 % | 130 ms |
+| seamless21–23 | 31 | 26 % | 109 ms |
+| seamless24 | 9 | 56 % | 102 ms |
+| seamless25 | 5 | 60 % | 54 ms |
+
+4. Défauts : `KICK-ALIGN` impose un ratio sur 26/102 kicks ; `decOffB` = +0 ms ; 8 `START` sans `END` ; log sans numéro de build ; updater pointé sur upstream ; `DJ_SPECS_ROADMAP.md` périmé ; licence Essentia AGPL-3.0 (projet GPL-3.0).
+
+## 2. Horizon 1 — Immédiat : seamless26
+
+| # | Point | Statut |
+| --- | --- | --- |
+| H1.1 | Garde-fou ratio `alignTransitionKicks` : si étendue des kicks appariés `< 14 s` ou taux de hits `< 0,45`, ratio borné à ±0,15 % et seule la phase est optimisée | À faire |
+| H1.2 | `decOffB` : ne garder `pre.kickSamples` que s'ils contiennent de vrais kicks ; recalibrage live du deck entrant après l'entrée des kicks | À faire |
+| H1.3 | Logs : build dans `START`, ligne `ABORT mix`, `span`/`hitRate` dans `KICK-ALIGN` | À faire |
+| H1.4 | Écoute : 10 transitions 165–185 BPM dont 3 intros sans kick. Sortie : ≥ 7/10 sans snap, maxAudio médian ≤ 30 ms | À valider à l'oreille |
+| H1.5 | Invariants (§6) intacts : tests + relecture | À faire |
+
+## 3. Horizon 2 — Court terme : bases solides
+
+| # | Point | Statut |
+| --- | --- | --- |
+| H2.1 | Banc de rejeu : capture auto d'une fiche par transition (`dj-replay/*.json`) + `scripts/replay-mixes.js` | À faire |
+| H2.2 | Indicateurs par build : `scripts/mixlog-stats.sh` | À faire |
+| H2.3 | Découper `player.js` (`seamless-transition.js`, `preroll.js`, `decode-offset.js`), sans changement de comportement | Reporté après retour seamless26 |
+| H2.4 | Tests par comportement, `beatmatch-dj.test.js` découpé, `test/dj-invariants.test.js` | Reporté après retour seamless26 |
+| H2.5 | Build reproductible : `scripts/build-deb-fast.sh`, version semver `1.3.0-seamless.N`, tag git par build | À faire |
+| H2.6 | Mise à jour auto pointée sur le fork | À faire |
+| H2.7 | CI GitHub Actions `npm run check` | À faire |
+| H2.8 | Discipline : 1 sujet = 1 commit, préfixe `fix(dj):` / `feat(dj):` / `chore:` / `docs:` | En cours (permanent) |
+| H2.9 | `docs/DJ_ENGINE.md` (graphe audio, PLL, observateur, offsets, invariants) | À faire |
+| H2.10 | Suivi upstream : remote `upstream` + `scripts/check-upstream.sh` | À faire |
+
+## 4. Horizon 3 — Moyen terme : fonctionnalités en cours
+
+| # | Point | Statut |
+| --- | --- | --- |
+| H3.1 | Qualité cible : ≥ 80 % sans snap, maxAudio p90 ≤ 25 ms (banc + oreille) ; mémoire offset/ratio validés par paire ; recalibrage `decodeOffset` périodique | À faire |
+| H3.2 | Phrases 16/32 mesures par courbe de nouveauté (auto-similarité sur `bands`) | À faire |
+| H3.3 | Contrôles manuels Booth : nudge ±1/±5 ms, saut au prochain drop, boucle 4/8 mesures, override du point de transition par paire | À faire |
+| H3.4 | Set progressif : rampe de BPM par transition | À faire |
+| H3.5 | Export diagnostic « dernière transition » (presse-papiers) | À faire |
+| H3.6 | Passe-haut doux sur la sortante | À faire |
+| H3.7 | Cas limites : sans kick, ternaire, > 205 BPM, 2:3, 429/HLS en plein mix (repli crossfade) | À faire |
+| H3.8 | Perf : mesurer Canvas 60 fps du Booth et mémoire du cache 2 500 titres avant d'optimiser | À faire |
+
+## 5. Horizon 4 — Long terme : version finalisée
+
+| # | Point | Statut |
+| --- | --- | --- |
+| H4.1 | 1.3.0 stable : défauts figés, options avancées masquées, UI et logs dans une seule langue | À faire |
+| H4.2 | Packaging `electron-builder` complet (deb + AppImage), releases GitHub sur le fork | À faire |
+| H4.3 | Licence : vérifier la combinaison GPL-3.0 + Essentia AGPL-3.0 avant toute diffusion publique | À faire |
+| H4.4 | Profils de mix par genre (Tekno/Hardtek, Techno, DnB, House) | À faire |
+| H4.5 | Stems locaux optionnels (Demucs ONNX), coût CPU à chiffrer avant | À faire |
+| H4.6 | Moteur sans DOM réutilisable pour le portage Android (`ANDROID_PORT.md`) | À faire |
+
+## 6. Invariants du moteur (ne jamais réintroduire)
+
+1. Ne jamais réinitialiser `this.integral` lors d'un `hardSnapAudible`.
+2. Ne jamais exécuter `resnapIfSilent()` après `audioCalibrated || audioResnapCount > 0`.
+3. Ne jamais toucher (seek / `DelayNode`) au deck sortant en snap audible.
+4. Ne jamais monter `RATE_EPS` au-dessus de `0.0002`.
+5. Ne jamais monter `minConf` de `INITIAL_SNAP_CONFIRM_MS` au-dessus de `0.48`.
+6. Ne jamais effacer `audioBiasHistory` lors d'un snap continu (seul `prevStep > 0.055` dans `tick()` purge l'OLS).
+
+## 7. Journal des versions
+
+| Build | Commit | Contenu | Mesures |
+| --- | --- | --- | --- |
+| seamless25 | `79b8a2f` | Offset HLS par deck, 1 kick/beat, snaps confirmés | 5 mixes, 60 % sans snap, maxAudio médian 54 ms |
